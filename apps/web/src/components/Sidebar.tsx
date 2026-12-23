@@ -1,0 +1,1951 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+} from 'react';
+import { createPortal } from 'react-dom';
+import { AnimatePresence, motion } from 'framer-motion';
+import clsx from 'clsx';
+import {
+  Check,
+  CheckCheck,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  CircleDot,
+  Edit3,
+  GripVertical,
+  History,
+  LayoutGrid,
+  MessageSquare,
+  Pin,
+  Plus,
+  Search,
+  Server,
+  X,
+} from 'lucide-react';
+import {
+  renameSessionInOrder,
+  reorderSessionNames,
+  sortSessionsByOrder,
+  wouldSessionReorderChange,
+  type AttentionBucket,
+  type AttentionItem,
+  type HostTree,
+  type PaneInfo,
+  type SessionDropPosition,
+  type SessionOrderMap,
+} from '@agent-monitor/shared';
+import {
+  formatRelativeTime,
+  getPaneDisplayTitle,
+  matchesPaneSearch,
+} from '../utils/format';
+import { useI18n } from '../hooks/useI18n';
+import { localizeHostName, localizeServerText, localizeWindowName, type Locale } from '../i18n';
+import type { SelectedHostScope } from './TopBar';
+import {
+  AgentBadge,
+  GoalProgressChip,
+  GoalProgressCompact,
+  HostStatusDot,
+  StatusLamp,
+} from './StatusPrimitives';
+
+export interface PriorityQueueProps {
+  items: AttentionItem[];
+  recentCompletedPanes?: PaneInfo[];
+  selectedPaneKey: string | null;
+  showHostTag: boolean;
+  onSelectPane: (paneKey: string) => void;
+  onToggleRead: (paneKey: string, unread: boolean) => void;
+  onTogglePin: (paneKey: string, pinned: boolean) => void;
+  onMarkAllRead: () => void;
+  hasUnread: boolean;
+  compact?: boolean;
+  narrow?: boolean;
+}
+
+type QueueTabKey = 'attention' | 'recent';
+
+function resolveQueueBody(
+  pane: PaneInfo,
+  locale: Locale,
+  thinkingFallback: string,
+  bucket?: AttentionBucket,
+): {
+  kind: 'reply' | 'progress' | 'attention';
+  text: string;
+} | null {
+  const hasReplyForLatest = pane.hasReplyForLatestPrompt !== false;
+  const replyPreview = pane.latestReply?.preview?.trim() || '';
+  const promptHint = pane.latestReply?.promptHint?.trim() || '';
+  const isAttention = bucket === 'needs_attention' || pane.status === 'needs_attention';
+  const isActive =
+    pane.status === 'running' ||
+    pane.status === 'monitoring' ||
+    Boolean(pane.goalProgress?.active) ||
+    isAttention;
+
+  // When there is no reply to the latest question yet, never leak a stale previous reply
+  if (!hasReplyForLatest) {
+    const liveText =
+      localizeServerText(
+        pane.currentProgress?.trim() ||
+          pane.goalProgress?.currentStep?.trim() ||
+          pane.goalProgress?.phaseLabel?.trim() ||
+          pane.statusReason?.trim(),
+        locale,
+      ) || thinkingFallback;
+    return { kind: 'progress', text: liveText };
+  }
+
+  if (replyPreview) {
+    if (isAttention) {
+      return { kind: 'attention', text: localizeServerText(promptHint || replyPreview, locale) };
+    }
+    return { kind: 'reply', text: localizeServerText(replyPreview, locale) };
+  }
+
+  if (isAttention && promptHint) {
+    return { kind: 'attention', text: localizeServerText(promptHint, locale) };
+  }
+
+  const fallbackText =
+    localizeServerText(
+      pane.currentProgress?.trim() ||
+        pane.goalProgress?.currentStep?.trim() ||
+        pane.goalProgress?.phaseLabel?.trim() ||
+        pane.statusReason?.trim(),
+      locale,
+    ) || (isActive ? thinkingFallback : null);
+
+  if (!fallbackText) return null;
+  return { kind: 'progress', text: fallbackText };
+}
+
+function QueuePaneContext({
+  pane,
+  bucket,
+  indentClass,
+}: {
+  pane: PaneInfo;
+  bucket?: AttentionBucket;
+  indentClass: string;
+}) {
+  const { locale, t } = useI18n();
+  const latestPrompt = pane.latestPrompt?.trim() || null;
+  const body = resolveQueueBody(pane, locale, t('queue.thinkingFallback'), bucket);
+  const isAttentionTone = bucket === 'needs_attention' || pane.status === 'needs_attention';
+  const isMonitoringTone =
+    !isAttentionTone &&
+    (bucket === 'monitoring' || pane.status === 'monitoring' || Boolean(pane.goalProgress?.active));
+  const isRunningTone =
+    !isAttentionTone && !isMonitoringTone && (bucket === 'running' || pane.status === 'running');
+
+  return (
+    <>
+      {latestPrompt && (
+        <div
+          className={clsx('mt-1 flex min-w-0 items-center gap-1.5', indentClass)}
+          title={latestPrompt}
+          data-pane-prompt="true"
+        >
+          <span className="inline-flex shrink-0 items-center rounded border border-[var(--border-accent)]/45 bg-[var(--bg-accent-tint)]/75 px-1 py-[1px] text-[10px] font-semibold leading-none text-[var(--color-accent)]">
+            {t('queue.promptBadge')}
+          </span>
+          <span className="min-w-0 flex-1 truncate text-[11.5px] leading-snug font-medium text-[var(--text-primary)]/90">
+            {latestPrompt}
+          </span>
+        </div>
+      )}
+
+      {body && (
+        <p
+          data-pane-body-kind={body.kind}
+          className={clsx(
+            'mt-1 line-clamp-2 text-[12px] leading-[1.42]',
+            indentClass,
+            body.kind === 'attention'
+              ? 'text-[var(--color-attention)]'
+              : body.kind === 'progress'
+                ? 'text-[var(--text-muted)]'
+                : 'text-[var(--text-secondary)]',
+          )}
+        >
+          {body.kind === 'progress' && (
+            <span
+              className={clsx(
+                'mr-1.5 inline-block rounded border px-1 py-[1px] align-[1px] text-[10px] font-semibold leading-[1.15]',
+                isAttentionTone
+                  ? 'border-[var(--border-attention)] bg-[var(--bg-attention-tint)] text-[var(--color-attention)]'
+                  : isMonitoringTone
+                    ? 'border-[var(--border-monitoring)] bg-[var(--bg-monitoring-tint)] text-[var(--color-monitoring)]'
+                    : isRunningTone
+                      ? 'border-[var(--border-running)] bg-[var(--bg-running-tint)] text-[var(--color-running)]'
+                      : 'border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-[var(--text-muted)]',
+              )}
+            >
+              {t('queue.progressBadge')}
+            </span>
+          )}
+          {body.text}
+        </p>
+      )}
+    </>
+  );
+}
+
+export function PriorityQueueSection({
+  items,
+  recentCompletedPanes = [],
+  selectedPaneKey,
+  showHostTag,
+  onSelectPane,
+  onToggleRead,
+  onTogglePin,
+  onMarkAllRead,
+  hasUnread,
+  compact = false,
+  narrow = false,
+}: PriorityQueueProps) {
+  const { locale, t } = useI18n();
+  const [activeTab, setActiveTab] = useState<QueueTabKey>('attention');
+
+  // Periodic tick to keep relative timestamps fresh
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 5000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  return (
+    <section className="flex max-h-full min-h-0 flex-col">
+      <div
+        className={clsx(
+          'flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-header-strip)]',
+          narrow ? 'px-2' : 'px-2.5',
+        )}
+      >
+        {/* Compact Segmented Tab Switcher */}
+        <div
+          role="tablist"
+          aria-label={t('queue.tablistAria')}
+          className="inline-flex h-7 min-w-0 shrink-0 items-center gap-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-inset)] p-0.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            data-queue-tab="attention"
+            aria-selected={activeTab === 'attention'}
+            onClick={() => setActiveTab('attention')}
+            className={clsx(
+              'relative inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[4px] px-1.5 text-[11.5px] whitespace-nowrap transition-colors active:scale-[0.97]',
+              activeTab === 'attention'
+                ? 'font-semibold text-[var(--text-primary)]'
+                : 'font-medium text-[var(--text-muted)] hover:text-[var(--text-secondary)]',
+            )}
+          >
+            {activeTab === 'attention' && (
+              <motion.span
+                layoutId="am-queue-tab-pill"
+                transition={{ type: 'spring', stiffness: 520, damping: 38 }}
+                className="absolute inset-0 rounded-[4px] border border-[var(--border-hover)] bg-[var(--bg-surface-1)] shadow-[var(--shadow-card)]"
+              />
+            )}
+            <span className="relative z-10 inline-flex items-center gap-1">
+              <span
+                className={clsx(
+                  'h-1.5 w-1.5 shrink-0 rounded-full',
+                  items.length > 0 ? 'bg-[var(--color-attention)]' : 'bg-[var(--text-disabled)]',
+                )}
+              />
+              <span>{t('queue.tabAttention')}</span>
+              <span
+                className={clsx(
+                  'rounded-full px-1.5 py-[1px] text-[10.5px] leading-none font-semibold tabular-nums',
+                  items.length > 0
+                    ? 'bg-[var(--bg-accent-tint)] text-[var(--color-accent)]'
+                    : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]',
+                )}
+              >
+                {items.length}
+              </span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            data-queue-tab="recent"
+            aria-selected={activeTab === 'recent'}
+            onClick={() => setActiveTab('recent')}
+            className={clsx(
+              'relative inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[4px] px-1.5 text-[11.5px] whitespace-nowrap transition-colors active:scale-[0.97]',
+              activeTab === 'recent'
+                ? 'font-semibold text-[var(--text-primary)]'
+                : 'font-medium text-[var(--text-muted)] hover:text-[var(--text-secondary)]',
+            )}
+          >
+            {activeTab === 'recent' && (
+              <motion.span
+                layoutId="am-queue-tab-pill"
+                transition={{ type: 'spring', stiffness: 520, damping: 38 }}
+                className="absolute inset-0 rounded-[4px] border border-[var(--border-hover)] bg-[var(--bg-surface-1)] shadow-[var(--shadow-card)]"
+              />
+            )}
+            <span className="relative z-10 inline-flex items-center gap-1">
+              <History
+                className={clsx(
+                  'h-3 w-3 shrink-0',
+                  activeTab === 'recent'
+                    ? 'text-[var(--color-completed)]'
+                    : 'text-[var(--text-muted)]',
+                )}
+                strokeWidth={1.9}
+              />
+              <span>{t('queue.tabRecent')}</span>
+              <span
+                className={clsx(
+                  'rounded-full px-1.5 py-[1px] text-[10.5px] leading-none font-semibold tabular-nums',
+                  recentCompletedPanes.length > 0
+                    ? activeTab === 'recent'
+                      ? 'bg-[var(--bg-completed-tint)] text-[var(--color-completed)]'
+                      : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
+                    : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]',
+                )}
+              >
+                {recentCompletedPanes.length}
+              </span>
+            </span>
+          </button>
+        </div>
+
+        {activeTab === 'attention' && hasUnread && (
+          <button
+            type="button"
+            onClick={onMarkAllRead}
+            className={clsx(
+              'inline-flex h-6 shrink-0 items-center justify-center rounded text-[11px] font-medium whitespace-nowrap text-[var(--text-secondary)] transition-all hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.97]',
+              narrow ? 'w-6 px-0' : 'gap-1 px-1.5',
+            )}
+            title={t('queue.markAllReadTitle')}
+            aria-label={t('queue.markAllRead')}
+          >
+            <CheckCheck className="h-3.5 w-3.5 shrink-0" />
+            {!narrow && <span>{t('queue.markAllRead')}</span>}
+          </button>
+        )}
+      </div>
+
+      <AnimatePresence mode="wait" initial={false}>
+        {activeTab === 'attention' ? (
+          <motion.div
+            key="queue-tab-attention"
+            role="tabpanel"
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+            className="flex min-h-0 flex-col"
+          >
+            {items.length === 0 ? (
+              <div className="px-3.5 py-3 text-center text-[12px] text-[var(--text-muted)]">
+                {t('queue.emptyAttention')}
+              </div>
+            ) : (
+              <div className="min-h-0 divide-y divide-[var(--border-subtle)] overflow-y-auto">
+                <AnimatePresence initial={false}>
+                  {items.map((item) => {
+                    const { pane, bucket } = item;
+                    const isSelected = selectedPaneKey === pane.key;
+                    const title = getPaneDisplayTitle(pane, locale);
+                    const timeVal =
+                      bucket === 'unread_completed'
+                        ? pane.lastCompletedAt ?? pane.lastActivityAt
+                        : pane.lastActivityAt;
+
+                    return (
+                      <motion.div
+                        key={pane.key}
+                        layout="position"
+                        initial={{ opacity: 0, y: -4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, height: 0 }}
+                        transition={{ type: 'spring', stiffness: 480, damping: 36 }}
+                        onClick={() => onSelectPane(pane.key)}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            onSelectPane(pane.key);
+                          }
+                        }}
+                        className={clsx(
+                          'group relative cursor-pointer overflow-hidden border-l-[3px] px-3.5 text-left transition-colors',
+                          compact ? 'py-2.5' : 'py-3',
+                          bucket === 'needs_attention'
+                            ? 'border-l-[var(--color-attention)]'
+                            : bucket === 'unread_completed'
+                              ? 'border-l-[var(--color-completed)]'
+                              : bucket === 'running'
+                                ? 'border-l-[var(--color-running)]'
+                                : bucket === 'monitoring'
+                                  ? 'border-l-[var(--color-monitoring)]'
+                                  : 'border-l-[var(--color-accent)]',
+                          isSelected
+                            ? 'bg-[var(--bg-accent-tint)]'
+                            : 'hover:bg-[var(--bg-hover)]',
+                        )}
+                      >
+                        {pane.status === 'running' && (
+                          <div
+                            className="pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px] overflow-hidden"
+                            aria-hidden="true"
+                          >
+                            <div className="am-running-shimmer h-full w-2/5 bg-[var(--color-running)] opacity-70" />
+                          </div>
+                        )}
+                        {/* Line 1: Status lamp + title + relative time */}
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <StatusLamp
+                              status={pane.status}
+                              unread={pane.unread}
+                              pinned={pane.pinned}
+                              bucket={bucket}
+                            />
+                            <span
+                              className={clsx(
+                                'truncate text-[13px] leading-snug',
+                                isSelected || pane.unread || bucket === 'needs_attention'
+                                  ? 'font-semibold text-[var(--text-primary)]'
+                                  : 'font-medium text-[var(--text-primary)]',
+                              )}
+                              title={title}
+                            >
+                              {title}
+                            </span>
+                          </div>
+                          <span className="shrink-0 text-[11px] whitespace-nowrap text-[var(--text-muted)] tabular-nums">
+                            {formatRelativeTime(timeVal, now, locale)}
+                          </span>
+                        </div>
+
+                        {/* Optional Goal / supervisory progress bar when active or checklist exists */}
+                        {pane.goalProgress &&
+                          (pane.goalProgress.active || pane.goalProgress.totalSteps > 0) && (
+                            <div className="mt-1.5 pl-4">
+                              <GoalProgressCompact progress={pane.goalProgress} />
+                            </div>
+                          )}
+
+                        {/* 1-line prompt + 2-line reply/progress */}
+                        <QueuePaneContext pane={pane} bucket={bucket} indentClass="pl-4" />
+
+                        {/* Compact metadata + hover actions */}
+                        <div className="mt-1.5 flex items-center justify-between gap-2 pl-4">
+                          <div className="flex min-w-0 items-center gap-1.5 tabular-nums">
+                            <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+                            <span className="truncate font-mono-code text-[11px] text-[var(--text-muted)]">
+                              {pane.target}
+                            </span>
+                            {showHostTag && (
+                              <span className="truncate rounded bg-[var(--bg-surface-2)] px-1 py-0.5 text-[10px] text-[var(--text-muted)]">
+                                {localizeHostName(pane.hostName, pane.hostId === 'local', locale)}
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Quick actions: always slightly visible on mobile/touch, crisp hover on desktop */}
+                          <div
+                            className="flex shrink-0 items-center gap-0.5 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onToggleRead(pane.key, !pane.unread)}
+                              className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                              title={pane.unread ? t('queue.markRead') : t('queue.markUnread')}
+                              aria-label={pane.unread ? t('queue.markRead') : t('queue.markUnread')}
+                            >
+                              {pane.unread ? (
+                                <Check className="h-3.5 w-3.5 text-[var(--color-completed)]" />
+                              ) : (
+                                <CircleDot className="h-3 w-3" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onTogglePin(pane.key, !pane.pinned)}
+                              className={clsx(
+                                'flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-active)]',
+                                pane.pinned
+                                  ? 'text-[var(--color-accent)]'
+                                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                              )}
+                              title={pane.pinned ? t('queue.unpin') : t('queue.pin')}
+                              aria-label={pane.pinned ? t('queue.unpin') : t('queue.pin')}
+                            >
+                              <Pin className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </div>
+                      </motion.div>
+                    );
+                  })}
+                </AnimatePresence>
+              </div>
+            )}
+          </motion.div>
+        ) : (
+          <motion.div
+            key="queue-tab-recent"
+            role="tabpanel"
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+            className="flex min-h-0 flex-col"
+          >
+            {recentCompletedPanes.length === 0 ? (
+              <div className="px-3.5 py-3 text-center text-[12px] text-[var(--text-muted)]">
+                {t('queue.emptyRecent')}
+              </div>
+            ) : (
+              <div className="min-h-0 divide-y divide-[var(--border-subtle)] overflow-y-auto">
+                <AnimatePresence initial={false}>
+                  {recentCompletedPanes.map((pane) => {
+                    const isSelected = selectedPaneKey === pane.key;
+                    const title = getPaneDisplayTitle(pane, locale);
+                    const completedAt =
+                      pane.lastCompletedAt ?? pane.latestReply?.capturedAt ?? pane.lastActivityAt;
+
+                    return (
+                      <motion.div
+                        key={pane.key}
+                        layout="position"
+                        initial={{ opacity: 0, y: -4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, height: 0 }}
+                        transition={{ type: 'spring', stiffness: 480, damping: 36 }}
+                        onClick={() => onSelectPane(pane.key)}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            onSelectPane(pane.key);
+                          }
+                        }}
+                        className={clsx(
+                          'group relative cursor-pointer overflow-hidden border-l-[3px] px-3.5 text-left transition-colors',
+                          compact ? 'py-2.5' : 'py-3',
+                          pane.unread
+                            ? 'border-l-[var(--color-completed)]'
+                            : 'border-l-transparent',
+                          isSelected
+                            ? 'bg-[var(--bg-accent-tint)]'
+                            : 'hover:bg-[var(--bg-hover)]',
+                        )}
+                      >
+                        {/* Line 1: Completion status indicator + truncated title + relative completion time */}
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2">
+                            {pane.unread ? (
+                              <span
+                                className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
+                                title={t('queue.unreadReplyTitle')}
+                              >
+                                <span className="h-2 w-2 rounded-full bg-[var(--color-completed)]" />
+                              </span>
+                            ) : (
+                              <span
+                                className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
+                                title={t('queue.completedTitle')}
+                              >
+                                <CheckCircle2
+                                  className="h-3.5 w-3.5 text-[var(--color-completed)]/70"
+                                  strokeWidth={1.85}
+                                />
+                              </span>
+                            )}
+                            <span
+                              className={clsx(
+                                'truncate text-[13px] leading-snug',
+                                isSelected || pane.unread
+                                  ? 'font-semibold text-[var(--text-primary)]'
+                                  : 'font-medium text-[var(--text-primary)]',
+                              )}
+                              title={title}
+                            >
+                              {title}
+                            </span>
+                          </div>
+                          <span className="shrink-0 text-[11px] whitespace-nowrap text-[var(--text-muted)] tabular-nums">
+                            {formatRelativeTime(completedAt, now, locale)}
+                          </span>
+                        </div>
+
+                        {/* 1-line prompt + 2-line reply/progress */}
+                        <QueuePaneContext pane={pane} indentClass="pl-[22px]" />
+
+                        {/* Compact metadata + hover actions */}
+                        <div className="mt-1.5 flex items-center justify-between gap-2 pl-[22px]">
+                          <div className="flex min-w-0 items-center gap-1.5 tabular-nums">
+                            <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+                            <span className="truncate font-mono-code text-[11px] text-[var(--text-muted)]">
+                              {pane.target}
+                            </span>
+                            {showHostTag && (
+                              <span className="truncate rounded bg-[var(--bg-surface-2)] px-1 py-0.5 text-[10px] text-[var(--text-muted)]">
+                                {localizeHostName(pane.hostName, pane.hostId === 'local', locale)}
+                              </span>
+                            )}
+                          </div>
+
+                          <div
+                            className="flex shrink-0 items-center gap-0.5 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onToggleRead(pane.key, !pane.unread)}
+                              className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                              title={pane.unread ? t('queue.markRead') : t('queue.markUnread')}
+                              aria-label={pane.unread ? t('queue.markRead') : t('queue.markUnread')}
+                            >
+                              {pane.unread ? (
+                                <Check className="h-3.5 w-3.5 text-[var(--color-completed)]" />
+                              ) : (
+                                <CircleDot className="h-3 w-3" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onTogglePin(pane.key, !pane.pinned)}
+                              className={clsx(
+                                'flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-active)]',
+                                pane.pinned
+                                  ? 'text-[var(--color-accent)]'
+                                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                              )}
+                              title={pane.pinned ? t('queue.unpin') : t('queue.pin')}
+                              aria-label={pane.pinned ? t('queue.unpin') : t('queue.pin')}
+                            >
+                              <Pin className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </div>
+                      </motion.div>
+                    );
+                  })}
+                </AnimatePresence>
+              </div>
+            )}
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </section>
+  );
+}
+
+const SIDEBAR_COLLAPSED_STORAGE_KEY = 'am-sidebar-collapsed-sessions-v1';
+const SIDEBAR_SESSION_ORDER_STORAGE_KEY = 'am-sidebar-session-order-v1';
+const SIDEBAR_SESSION_ORDER_SYNC_EVENT = 'am-sidebar-session-order-sync';
+const SIDEBAR_QUEUE_RATIO_STORAGE_KEY = 'am-sidebar-queue-ratio-v1';
+const SIDEBAR_QUEUE_DEFAULT_RATIO = 0.38;
+const SIDEBAR_QUEUE_MIN_RATIO = 0.14;
+const SIDEBAR_QUEUE_MAX_RATIO = 0.78;
+const SIDEBAR_QUEUE_MIN_PX = 112;
+const SIDEBAR_TREE_MIN_PX = 160;
+const SIDEBAR_SPLITTER_PX = 12;
+
+function clampQueueRatio(ratio: number, asideHeight?: number): number {
+  if (!Number.isFinite(ratio)) return SIDEBAR_QUEUE_DEFAULT_RATIO;
+  let minR = SIDEBAR_QUEUE_MIN_RATIO;
+  let maxR = SIDEBAR_QUEUE_MAX_RATIO;
+  if (asideHeight && asideHeight > 0) {
+    minR = Math.max(minR, SIDEBAR_QUEUE_MIN_PX / asideHeight);
+    const maxByTree = (asideHeight - SIDEBAR_SPLITTER_PX - SIDEBAR_TREE_MIN_PX) / asideHeight;
+    maxR = Math.min(maxR, Math.max(minR, maxByTree));
+  }
+  return Math.min(maxR, Math.max(minR, ratio));
+}
+
+function readStoredQueueRatio(): number {
+  if (typeof window === 'undefined') return SIDEBAR_QUEUE_DEFAULT_RATIO;
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_QUEUE_RATIO_STORAGE_KEY);
+    if (!raw) return SIDEBAR_QUEUE_DEFAULT_RATIO;
+    return clampQueueRatio(Number(raw));
+  } catch {
+    return SIDEBAR_QUEUE_DEFAULT_RATIO;
+  }
+}
+
+function readCollapsedMap(storageKey: string): Record<string, boolean> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const next: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'boolean') next[k] = v;
+    }
+    return next;
+  } catch {
+    return {};
+  }
+}
+
+function usePersistedCollapsedSessions(storageKey: string) {
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() =>
+    readCollapsedMap(storageKey),
+  );
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(storageKey, JSON.stringify(collapsed));
+    } catch {
+      // Ignore storage quota or private mode errors
+    }
+  }, [collapsed, storageKey]);
+
+  return [collapsed, setCollapsed] as const;
+}
+
+function readSessionOrderMap(storageKey: string): SessionOrderMap {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const next: SessionOrderMap = {};
+    for (const [hostId, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (Array.isArray(value)) {
+        const names = value.filter((item): item is string => typeof item === 'string' && item.length > 0);
+        if (names.length > 0) {
+          next[hostId] = names;
+        }
+      }
+    }
+    return next;
+  } catch {
+    return {};
+  }
+}
+
+function usePersistedSessionOrder(storageKey: string) {
+  const [orderMap, setOrderMap] = useState<SessionOrderMap>(() => readSessionOrderMap(storageKey));
+
+  const updateOrderMap = useCallback(
+    (updater: (prev: SessionOrderMap) => SessionOrderMap) => {
+      setOrderMap((prev) => {
+        const next = updater(prev);
+        if (next === prev) return prev;
+        try {
+          window.localStorage.setItem(storageKey, JSON.stringify(next));
+        } catch {
+          // Ignore storage quota or private mode errors
+        }
+        window.dispatchEvent(
+          new CustomEvent<SessionOrderMap>(SIDEBAR_SESSION_ORDER_SYNC_EVENT, { detail: next }),
+        );
+        return next;
+      });
+    },
+    [storageKey],
+  );
+
+  useEffect(() => {
+    const handleSync = (event: Event) => {
+      const custom = event as CustomEvent<SessionOrderMap>;
+      if (custom.detail && typeof custom.detail === 'object') {
+        setOrderMap(custom.detail);
+      }
+    };
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === storageKey) {
+        setOrderMap(readSessionOrderMap(storageKey));
+      }
+    };
+    window.addEventListener(SIDEBAR_SESSION_ORDER_SYNC_EVENT, handleSync);
+    window.addEventListener('storage', handleStorage);
+    return () => {
+      window.removeEventListener(SIDEBAR_SESSION_ORDER_SYNC_EVENT, handleSync);
+      window.removeEventListener('storage', handleStorage);
+    };
+  }, [storageKey]);
+
+  return [orderMap, updateOrderMap] as const;
+}
+
+function findVerticalScrollContainer(node: HTMLElement | null): HTMLElement | null {
+  let current = node?.parentElement ?? null;
+  while (current) {
+    const style = window.getComputedStyle(current);
+    if (style.overflowY === 'auto' || style.overflowY === 'scroll') {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return null;
+}
+
+interface ActiveSessionDrag {
+  hostId: string;
+  sessionName: string;
+  isFeishuGroup: boolean;
+  attached: boolean;
+  pointerY: number;
+  ghostLeft: number;
+  ghostWidth: number;
+  offsetY: number;
+  targetSessionName: string | null;
+  dropPosition: SessionDropPosition | null;
+}
+
+function getSidebarSessionKey(hostId: string, sessionName: string, sessionId: string): string {
+  return `${hostId}::${sessionName || sessionId}`;
+}
+
+export interface HostTreeSectionProps {
+  trees: HostTree[];
+  selectedHostId: SelectedHostScope;
+  selectedPaneKey: string | null;
+  onlyAgents: boolean;
+  searchQuery: string;
+  onSelectPane: (paneKey: string) => void;
+  onNewWindow: (hostId: string, sessionName: string) => void;
+  onRenameSession?: (hostId: string, sessionName: string, newSessionName: string) => Promise<void>;
+  collapsedSessions?: Record<string, boolean>;
+  onToggleSession?: (sessionKey: string) => void;
+}
+
+export function HostTreeSection({
+  trees,
+  selectedHostId,
+  selectedPaneKey,
+  onlyAgents,
+  searchQuery,
+  onSelectPane,
+  onNewWindow,
+  onRenameSession,
+  collapsedSessions: controlledCollapsedSessions,
+  onToggleSession: controlledOnToggleSession,
+}: HostTreeSectionProps) {
+  const { locale, t } = useI18n();
+  const [internalCollapsedSessions, setInternalCollapsedSessions] = usePersistedCollapsedSessions(
+    SIDEBAR_COLLAPSED_STORAGE_KEY,
+  );
+  const [internalSearchCollapsedSessions, setInternalSearchCollapsedSessions] = useState<
+    Record<string, boolean>
+  >({});
+  const [sessionOrderMap, updateSessionOrderMap] = usePersistedSessionOrder(
+    SIDEBAR_SESSION_ORDER_STORAGE_KEY,
+  );
+  const [collapsedWindows, setCollapsedWindows] = useState<Record<string, boolean>>({});
+  const [searchCollapsedWindows, setSearchCollapsedWindows] = useState<Record<string, boolean>>({});
+  const [renamingSessionKey, setRenamingSessionKey] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renamingBusy, setRenamingBusy] = useState(false);
+  const [activeDrag, setActiveDrag] = useState<ActiveSessionDrag | null>(null);
+
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const sessionCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const activeDragRef = useRef<ActiveSessionDrag | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const suppressSessionClickRef = useRef(false);
+  const fullOrderedNamesByHostRef = useRef<Record<string, string[]>>({});
+  const visibleNamesByHostRef = useRef<Record<string, string[]>>({});
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
+
+  const commitSessionRename = useCallback(
+    async (hostId: string, oldName: string) => {
+      const next = renameDraft.trim();
+      setRenamingSessionKey(null);
+      if (!next || next === oldName || !onRenameSession) return;
+      setRenamingBusy(true);
+      try {
+        await onRenameSession(hostId, oldName, next);
+        updateSessionOrderMap((prev) => {
+          const renamed = renameSessionInOrder(prev[hostId], oldName, next);
+          if (!renamed) return prev;
+          return { ...prev, [hostId]: renamed };
+        });
+      } finally {
+        setRenamingBusy(false);
+      }
+    },
+    [onRenameSession, renameDraft, updateSessionOrderMap],
+  );
+
+  const showHostHeaders = selectedHostId === 'all' || trees.length > 1;
+  const trimmedSearch = searchQuery.trim();
+  const searching = trimmedSearch.length > 0;
+
+  useEffect(() => {
+    setInternalSearchCollapsedSessions({});
+    setSearchCollapsedWindows({});
+  }, [trimmedSearch]);
+
+  const collapsedSessions =
+    controlledCollapsedSessions ??
+    (searching ? internalSearchCollapsedSessions : internalCollapsedSessions);
+  const activeCollapsedWindows = searching ? searchCollapsedWindows : collapsedWindows;
+
+  const sortedTrees = useMemo(() => {
+    return trees.map((hostTree) => ({
+      ...hostTree,
+      sessions: sortSessionsByOrder(hostTree.sessions, sessionOrderMap[hostTree.host.id]),
+    }));
+  }, [sessionOrderMap, trees]);
+
+  const filteredTrees = useMemo(() => {
+    return sortedTrees.map((hostTree) => {
+      const sessions = hostTree.sessions
+        .map((session) => {
+          const windows = session.windows
+            .map((win) => {
+              const panes = win.panes.filter((p) => {
+                if (onlyAgents && !p.isAgent) return false;
+                return matchesPaneSearch(p, searchQuery);
+              });
+              return { ...win, panes };
+            })
+            .filter((w) => w.panes.length > 0);
+          return { ...session, windows };
+        })
+        .filter((s) => s.windows.length > 0 || (!searching && !onlyAgents));
+      return { ...hostTree, sessions };
+    });
+  }, [onlyAgents, searchQuery, searching, sortedTrees]);
+
+  fullOrderedNamesByHostRef.current = useMemo(() => {
+    const map: Record<string, string[]> = {};
+    for (const hostTree of sortedTrees) {
+      map[hostTree.host.id] = hostTree.sessions.map((s) => s.sessionName);
+    }
+    return map;
+  }, [sortedTrees]);
+
+  visibleNamesByHostRef.current = useMemo(() => {
+    const map: Record<string, string[]> = {};
+    for (const hostTree of filteredTrees) {
+      map[hostTree.host.id] = hostTree.sessions.map((s) => s.sessionName);
+    }
+    return map;
+  }, [filteredTrees]);
+
+  const handleSessionHeaderPointerDown = useCallback(
+    (
+      e: ReactPointerEvent<HTMLDivElement>,
+      meta: {
+        hostId: string;
+        sessionName: string;
+        isFeishuGroup: boolean;
+        attached: boolean;
+        canReorder: boolean;
+      },
+    ) => {
+      if (!meta.canReorder || renamingBusy) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+      const targetEl = e.target as HTMLElement | null;
+      if (targetEl?.closest('input, [data-session-no-drag="true"]')) return;
+
+      const fromGrip = Boolean(targetEl?.closest('[data-session-drag-handle="true"]'));
+      // On touch devices, require the dedicated grip handle so normal vertical scrolling never breaks
+      if (e.pointerType === 'touch' && !fromGrip) return;
+
+      if (fromGrip) {
+        e.preventDefault();
+      }
+
+      dragCleanupRef.current?.();
+
+      const headerRect = e.currentTarget.getBoundingClientRect();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const offsetY = Math.min(Math.max(e.clientY - headerRect.top, 6), headerRect.height - 6);
+      const scrollContainer = findVerticalScrollContainer(sectionRef.current);
+
+      let activated = false;
+      let latestPointerY = e.clientY;
+      let rafId: number | null = null;
+      let prevCursor = '';
+      let prevUserSelect = '';
+
+      const computeDropTarget = (
+        pointerY: number,
+      ): { targetSessionName: string | null; dropPosition: SessionDropPosition | null } => {
+        const visibleNames = visibleNamesByHostRef.current[meta.hostId] ?? [];
+        if (visibleNames.length <= 1) {
+          return { targetSessionName: null, dropPosition: null };
+        }
+
+        const cards: Array<{ name: string; rect: DOMRect }> = [];
+        for (const name of visibleNames) {
+          const el = sessionCardRefs.current.get(`${meta.hostId}::${name}`);
+          if (el) {
+            cards.push({ name, rect: el.getBoundingClientRect() });
+          }
+        }
+        if (cards.length <= 1) {
+          return { targetSessionName: null, dropPosition: null };
+        }
+
+        let targetName = cards[cards.length - 1].name;
+        let position: SessionDropPosition = 'after';
+        for (const card of cards) {
+          const midpoint = card.rect.top + card.rect.height / 2;
+          if (pointerY < midpoint) {
+            targetName = card.name;
+            position = 'before';
+            break;
+          }
+        }
+
+        if (!wouldSessionReorderChange(visibleNames, meta.sessionName, targetName, position)) {
+          return { targetSessionName: null, dropPosition: null };
+        }
+
+        return { targetSessionName: targetName, dropPosition: position };
+      };
+
+      const syncDragState = (pointerY: number) => {
+        const { targetSessionName, dropPosition } = computeDropTarget(pointerY);
+        const nextDrag: ActiveSessionDrag = {
+          hostId: meta.hostId,
+          sessionName: meta.sessionName,
+          isFeishuGroup: meta.isFeishuGroup,
+          attached: meta.attached,
+          pointerY,
+          ghostLeft: headerRect.left,
+          ghostWidth: headerRect.width,
+          offsetY,
+          targetSessionName,
+          dropPosition,
+        };
+        activeDragRef.current = nextDrag;
+        setActiveDrag(nextDrag);
+      };
+
+      const stepAutoScroll = () => {
+        if (!activated) return;
+        if (scrollContainer) {
+          const rect = scrollContainer.getBoundingClientRect();
+          const edgeThreshold = 44;
+          let delta = 0;
+          if (latestPointerY < rect.top + edgeThreshold) {
+            const ratio = Math.min(1, (rect.top + edgeThreshold - latestPointerY) / edgeThreshold);
+            delta = -Math.ceil(3 + ratio * 10);
+          } else if (latestPointerY > rect.bottom - edgeThreshold) {
+            const ratio = Math.min(1, (latestPointerY - (rect.bottom - edgeThreshold)) / edgeThreshold);
+            delta = Math.ceil(3 + ratio * 10);
+          }
+          if (delta !== 0) {
+            const prevTop = scrollContainer.scrollTop;
+            scrollContainer.scrollTop += delta;
+            if (scrollContainer.scrollTop !== prevTop) {
+              syncDragState(latestPointerY);
+            }
+          }
+        }
+        rafId = window.requestAnimationFrame(stepAutoScroll);
+      };
+
+      const finish = (commit: boolean) => {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerCancel);
+        window.removeEventListener('keydown', onKeyDown);
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        dragCleanupRef.current = null;
+
+        if (activated) {
+          document.body.style.cursor = prevCursor;
+          document.body.style.userSelect = prevUserSelect;
+
+          const current = activeDragRef.current;
+          if (commit && current?.targetSessionName && current.dropPosition) {
+            const fullNames = fullOrderedNamesByHostRef.current[meta.hostId] ?? [];
+            const reordered = reorderSessionNames(
+              fullNames,
+              meta.sessionName,
+              current.targetSessionName,
+              current.dropPosition,
+            );
+            updateSessionOrderMap((prev) => ({
+              ...prev,
+              [meta.hostId]: reordered,
+            }));
+          }
+
+          activeDragRef.current = null;
+          setActiveDrag(null);
+          window.setTimeout(() => {
+            suppressSessionClickRef.current = false;
+          }, 0);
+        }
+      };
+
+      const onPointerMove = (moveEv: PointerEvent) => {
+        latestPointerY = moveEv.clientY;
+        if (!activated) {
+          const dx = moveEv.clientX - startX;
+          const dy = moveEv.clientY - startY;
+          const shouldStart = fromGrip ? Math.hypot(dx, dy) >= 3 : Math.abs(dy) >= 6;
+          if (!shouldStart) return;
+
+          activated = true;
+          suppressSessionClickRef.current = true;
+          prevCursor = document.body.style.cursor;
+          prevUserSelect = document.body.style.userSelect;
+          document.body.style.cursor = 'grabbing';
+          document.body.style.userSelect = 'none';
+          syncDragState(moveEv.clientY);
+          rafId = window.requestAnimationFrame(stepAutoScroll);
+        } else {
+          moveEv.preventDefault();
+          syncDragState(moveEv.clientY);
+        }
+      };
+
+      const onPointerUp = () => finish(true);
+      const onPointerCancel = () => finish(false);
+      const onKeyDown = (keyEv: KeyboardEvent) => {
+        if (keyEv.key === 'Escape') {
+          keyEv.preventDefault();
+          finish(false);
+        }
+      };
+
+      dragCleanupRef.current = () => finish(false);
+      window.addEventListener('pointermove', onPointerMove, { passive: false });
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerCancel);
+      window.addEventListener('keydown', onKeyDown);
+    },
+    [renamingBusy, updateSessionOrderMap],
+  );
+
+  const totalMatchedPanes = filteredTrees.reduce(
+    (sum, ht) =>
+      sum +
+      ht.sessions.reduce(
+        (sSum, s) => sSum + s.windows.reduce((wSum, w) => wSum + w.panes.length, 0),
+        0,
+      ),
+    0,
+  );
+
+  const toggleSession = (key: string) => {
+    if (controlledOnToggleSession) {
+      controlledOnToggleSession(key);
+      return;
+    }
+    if (searching) {
+      setInternalSearchCollapsedSessions((prev) => ({ ...prev, [key]: !prev[key] }));
+      return;
+    }
+    setInternalCollapsedSessions((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const toggleWindow = (key: string) => {
+    if (searching) {
+      setSearchCollapsedWindows((prev) => ({ ...prev, [key]: !prev[key] }));
+      return;
+    }
+    setCollapsedWindows((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  return (
+    <section ref={sectionRef} className="flex flex-col pb-3">
+      {filteredTrees.length === 0 || (totalMatchedPanes === 0 && searching) ? (
+        <div className="px-3.5 py-6 text-center text-[12px] text-[var(--text-muted)]">
+          {searching ? t('tree.emptySearch') : t('tree.emptyScope')}
+        </div>
+      ) : (
+        <div className="space-y-2.5 p-2.5">
+          {filteredTrees.map((hostTree) => (
+            <div key={hostTree.host.id}>
+              {showHostHeaders && (
+                <div className="sticky top-0 z-20 -mx-2.5 mb-1.5 flex h-[34px] items-center bg-[var(--bg-surface-1)] px-2.5">
+                  <div className="flex h-[26px] w-full items-center justify-between rounded-md border border-[var(--border-subtle)] bg-[var(--bg-header-strip)] px-2.5 text-[11px] font-semibold text-[var(--text-secondary)]">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <HostStatusDot state={hostTree.host.connectionState} />
+                      <Server className="h-3 w-3 shrink-0" />
+                      <span className="truncate">
+                        {localizeHostName(hostTree.host.name, hostTree.host.isLocal, locale)}
+                      </span>
+                    </span>
+                    {hostTree.host.latencyMs != null && hostTree.host.connectionState === 'connected' && (
+                      <span className="font-mono-code tabular-nums text-[var(--text-muted)]">
+                        {hostTree.host.latencyMs}ms
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {hostTree.sessions.length === 0 ? (
+                <div className="px-3 py-2 text-[11px] text-[var(--text-muted)]">
+                  {hostTree.host.connectionState === 'error'
+                    ? hostTree.host.errorMessage || t('tree.connError')
+                    : onlyAgents
+                      ? t('tree.noActiveAgents')
+                      : t('tree.noActiveSessions')}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {hostTree.sessions.map((session) => {
+                    const sessionKey = getSidebarSessionKey(
+                      hostTree.host.id,
+                      session.sessionName,
+                      session.sessionId,
+                    );
+                    const cardRefKey = `${hostTree.host.id}::${session.sessionName}`;
+                    const isSessionCollapsed = Boolean(collapsedSessions[sessionKey]);
+                    const isFeishuGroup = session.sessionId === '$feishu-agent';
+                    const isRenamingThis = renamingSessionKey === sessionKey;
+                    const canReorder = hostTree.sessions.length > 1 && !isRenamingThis;
+                    const isBeingDragged =
+                      activeDrag?.hostId === hostTree.host.id &&
+                      activeDrag.sessionName === session.sessionName;
+                    const dropIndicator =
+                      activeDrag?.hostId === hostTree.host.id &&
+                      activeDrag.targetSessionName === session.sessionName
+                        ? activeDrag.dropPosition
+                        : null;
+                    const sAttention = session.attentionCount;
+                    const sUnread = session.unreadCount;
+                    const sRunning = session.runningCount;
+                    const sMonitoring = session.monitoringCount ?? 0;
+
+                    return (
+                      <div
+                        key={sessionKey}
+                        ref={(el) => {
+                          if (el) {
+                            sessionCardRefs.current.set(cardRefKey, el);
+                          } else {
+                            sessionCardRefs.current.delete(cardRefKey);
+                          }
+                        }}
+                        data-session-card={session.sessionName}
+                        className="relative"
+                      >
+                        {dropIndicator === 'before' && (
+                          <div
+                            data-session-drop-indicator="before"
+                            className="pointer-events-none absolute -top-[5px] right-0 left-0 z-30 flex items-center"
+                            aria-hidden="true"
+                          >
+                            <span className="-ml-0.5 h-2 w-2 shrink-0 rounded-full bg-[var(--color-accent)] shadow-[0_0_0_2px_var(--bg-surface-1)]" />
+                            <span className="h-[2px] flex-1 rounded-full bg-[var(--color-accent)]" />
+                          </div>
+                        )}
+
+                        <div
+                          className={clsx(
+                            'overflow-clip rounded-lg border bg-[var(--bg-inset)]/45 transition-opacity',
+                            isBeingDragged
+                              ? 'border-[var(--border-accent)] opacity-45'
+                              : 'border-[var(--border-subtle)]',
+                          )}
+                        >
+                          {/* Sticky Session Header Band */}
+                          <div
+                            data-session-header={session.sessionName}
+                            onPointerDown={(e) =>
+                              handleSessionHeaderPointerDown(e, {
+                                hostId: hostTree.host.id,
+                                sessionName: session.sessionName,
+                                isFeishuGroup,
+                                attached: session.attached,
+                                canReorder,
+                              })
+                            }
+                            className={clsx(
+                              'group sticky z-10 flex h-8 items-center justify-between gap-1 bg-[var(--bg-surface-2)] px-1.5 select-none hover:bg-[var(--bg-elevated)]',
+                              showHostHeaders ? 'top-[33px]' : 'top-0',
+                              !isSessionCollapsed &&
+                                'border-b border-[var(--border-subtle)] shadow-[var(--shadow-card)]',
+                              isBeingDragged && 'bg-[var(--bg-accent-tint)]',
+                            )}
+                          >
+                            {isRenamingThis ? (
+                              <div className="flex min-w-0 flex-1 items-center gap-1 pl-0.5">
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  value={renameDraft}
+                                  disabled={renamingBusy}
+                                  onChange={(e) => setRenameDraft(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      void commitSessionRename(hostTree.host.id, session.sessionName);
+                                    } else if (e.key === 'Escape') {
+                                      setRenamingSessionKey(null);
+                                    }
+                                  }}
+                                  onBlur={() =>
+                                    void commitSessionRename(hostTree.host.id, session.sessionName)
+                                  }
+                                  className="h-6 min-w-0 flex-1 rounded border border-[var(--color-accent)] bg-[var(--bg-surface-1)] px-1.5 font-mono-code text-[11.5px] font-semibold text-[var(--text-primary)] focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  data-session-no-drag="true"
+                                  onMouseDown={(e) => e.preventDefault()}
+                                  onClick={() => setRenamingSessionKey(null)}
+                                  className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-active)]"
+                                  aria-label={t('tree.cancelRename')}
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex min-w-0 flex-1 items-center gap-0.5">
+                                {canReorder && (
+                                  <span
+                                    data-session-drag-handle="true"
+                                    className="flex h-6 w-4 shrink-0 cursor-grab touch-none items-center justify-center rounded text-[var(--text-disabled)] transition-colors hover:bg-[var(--bg-active)] hover:text-[var(--text-secondary)] active:cursor-grabbing"
+                                    title={t('tree.dragHandleTitle')}
+                                    aria-label={t('tree.dragHandleAria', { name: session.sessionName })}
+                                  >
+                                    <GripVertical className="h-3.5 w-3.5" strokeWidth={1.8} />
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (suppressSessionClickRef.current) return;
+                                    toggleSession(sessionKey);
+                                  }}
+                                  className="flex min-w-0 flex-1 items-center gap-1.5 pl-0.5 text-left"
+                                  title={
+                                    canReorder
+                                      ? t('tree.sessionReorderTitle', { name: session.sessionName })
+                                      : session.sessionName
+                                  }
+                                >
+                                  {isSessionCollapsed ? (
+                                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                                  ) : (
+                                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                                  )}
+                                  {isFeishuGroup && (
+                                    <MessageSquare className="h-3 w-3 shrink-0 text-[var(--color-accent)]" />
+                                  )}
+                                  <span className="truncate font-mono-code text-[12px] font-semibold text-[var(--text-primary)]">
+                                    {session.sessionName}
+                                  </span>
+                                  {isFeishuGroup ? (
+                                    <span className="shrink-0 rounded border border-[var(--border-accent)]/35 bg-[var(--bg-accent-tint)] px-1 py-[1px] text-[9.5px] font-semibold leading-none text-[var(--color-accent)]">
+                                      {t('common.feishuTag')}
+                                    </span>
+                                  ) : (
+                                    session.attached && (
+                                      <span
+                                        className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--color-completed)]"
+                                        title={t('tree.attachedTitle')}
+                                      />
+                                    )
+                                  )}
+                                </button>
+                              </div>
+                            )}
+
+                            <div className="flex shrink-0 items-center gap-1 tabular-nums">
+                              {sAttention > 0 && (
+                                <span className="rounded bg-[var(--bg-attention-tint)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--color-attention)]">
+                                  {sAttention}
+                                </span>
+                              )}
+                              {sUnread > 0 && (
+                                <span className="rounded bg-[var(--bg-completed-tint)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--color-completed)]">
+                                  {sUnread}
+                                </span>
+                              )}
+                              {sRunning > 0 && (
+                                <span className="rounded bg-[var(--bg-running-tint)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--color-running)]">
+                                  {sRunning}
+                                </span>
+                              )}
+                              {sMonitoring > 0 && (
+                                <span
+                                  className="rounded bg-[var(--bg-monitoring-tint)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--color-monitoring)]"
+                                  title={t('tree.monitoringTitle', { count: sMonitoring })}
+                                >
+                                  {sMonitoring}
+                                </span>
+                              )}
+                              {!isFeishuGroup && onRenameSession && !isRenamingThis && (
+                                <button
+                                  type="button"
+                                  data-session-no-drag="true"
+                                  onClick={() => {
+                                    setRenameDraft(session.sessionName);
+                                    setRenamingSessionKey(sessionKey);
+                                  }}
+                                  className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] opacity-85 hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] sm:opacity-0 sm:group-hover:opacity-100"
+                                  title={t('tree.renameSessionTitle', { name: session.sessionName })}
+                                  aria-label={t('tree.renameSessionTitle', { name: session.sessionName })}
+                                >
+                                  <Edit3 className="h-3 w-3" />
+                                </button>
+                              )}
+                              {!isFeishuGroup && (
+                                <button
+                                  type="button"
+                                  data-session-no-drag="true"
+                                  onClick={() => onNewWindow(hostTree.host.id, session.sessionName)}
+                                  className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] opacity-85 hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] sm:opacity-0 sm:group-hover:opacity-100"
+                                  title={t('tree.newWindowTitle', { name: session.sessionName })}
+                                  aria-label={t('tree.newWindowAria', { name: session.sessionName })}
+                                >
+                                  <Plus className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Windows */}
+                          {!isSessionCollapsed && (
+                            <div className="space-y-1 p-1.5">
+                              {session.windows.map((win) => {
+                                const winKey = `${sessionKey}::${win.windowId}`;
+                                const isWinCollapsed = Boolean(activeCollapsedWindows[winKey]);
+                                return (
+                                  <div key={winKey}>
+                                    <button
+                                      type="button"
+                                      onClick={() => toggleWindow(winKey)}
+                                      className="flex h-7 w-full items-center justify-between gap-1.5 rounded-md px-2 text-left hover:bg-[var(--bg-hover)]"
+                                    >
+                                      <span className="flex min-w-0 items-center gap-1.5">
+                                        {isWinCollapsed ? (
+                                          <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                                        ) : (
+                                          <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                                        )}
+                                        <span className="font-mono-code text-[11px] font-medium text-[var(--text-muted)] tabular-nums">
+                                          {win.windowIndex}:
+                                        </span>
+                                        <span className="truncate text-[12px] font-medium text-[var(--text-secondary)]">
+                                          {localizeWindowName(win.windowName, locale)}
+                                        </span>
+                                      </span>
+
+                                      <span className="flex shrink-0 items-center gap-1 text-[10px] text-[var(--text-muted)] tabular-nums">
+                                        {win.attentionCount > 0 && (
+                                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-attention)]" />
+                                        )}
+                                        {win.unreadCount > 0 && (
+                                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-completed)]" />
+                                        )}
+                                        {(win.monitoringCount ?? 0) > 0 && (
+                                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-monitoring)]" />
+                                        )}
+                                        <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px]">
+                                          {win.panes.length}
+                                        </span>
+                                      </span>
+                                    </button>
+
+                                    {!isWinCollapsed && (
+                                      <div className="ml-3 mt-0.5 space-y-0.5 border-l border-[var(--border-subtle)] pl-2">
+                                        {win.panes.map((pane) => (
+                                          <TreePaneRow
+                                            key={pane.key}
+                                            pane={pane}
+                                            selected={selectedPaneKey === pane.key}
+                                            onSelect={() => onSelectPane(pane.key)}
+                                          />
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+
+                        {dropIndicator === 'after' && (
+                          <div
+                            data-session-drop-indicator="after"
+                            className="pointer-events-none absolute right-0 -bottom-[5px] left-0 z-30 flex items-center"
+                            aria-hidden="true"
+                          >
+                            <span className="-ml-0.5 h-2 w-2 shrink-0 rounded-full bg-[var(--color-accent)] shadow-[0_0_0_2px_var(--bg-surface-1)]" />
+                            <span className="h-[2px] flex-1 rounded-full bg-[var(--color-accent)]" />
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {activeDrag &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            data-session-drag-ghost="true"
+            className="pointer-events-none fixed z-50 flex h-8 items-center gap-1.5 rounded-lg border border-[var(--color-accent)] bg-[var(--bg-surface-2)] px-2 shadow-[var(--shadow-floating)] ring-2 ring-[var(--bg-accent-tint)]"
+            style={{
+              left: `${activeDrag.ghostLeft}px`,
+              top: `${activeDrag.pointerY - activeDrag.offsetY}px`,
+              width: `${activeDrag.ghostWidth}px`,
+            }}
+          >
+            <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]" />
+            {activeDrag.isFeishuGroup && (
+              <MessageSquare className="h-3 w-3 shrink-0 text-[var(--color-accent)]" />
+            )}
+            <span className="truncate font-mono-code text-[12px] font-semibold text-[var(--text-primary)]">
+              {activeDrag.sessionName}
+            </span>
+            {activeDrag.isFeishuGroup ? (
+              <span className="shrink-0 rounded border border-[var(--border-accent)]/35 bg-[var(--bg-accent-tint)] px-1 py-[1px] text-[9.5px] font-semibold leading-none text-[var(--color-accent)]">
+                {t('common.feishuTag')}
+              </span>
+            ) : (
+              activeDrag.attached && (
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--color-completed)]" />
+              )
+            )}
+          </div>,
+          document.body,
+        )}
+    </section>
+  );
+}
+
+function TreePaneRow({
+  pane,
+  selected,
+  onSelect,
+}: {
+  pane: PaneInfo;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  const { locale } = useI18n();
+  const title = getPaneDisplayTitle(pane, locale);
+  const isActive =
+    pane.status === 'running' || pane.status === 'monitoring' || Boolean(pane.goalProgress?.active);
+  const effectiveUnread = isActive ? false : pane.unread;
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      className={clsx(
+        'flex min-h-[34px] w-full items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-left',
+        selected
+          ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--text-primary)]'
+          : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+      )}
+      title={`${pane.target} · ${pane.currentCommand} · ${pane.currentPath}`}
+    >
+      <span className="flex min-w-0 items-center gap-2">
+        <StatusLamp status={pane.status} unread={effectiveUnread} pinned={pane.pinned} />
+        <span
+          className={clsx(
+            'truncate text-[12px]',
+            selected || effectiveUnread || pane.status === 'needs_attention'
+              ? 'font-medium text-[var(--text-primary)]'
+              : 'text-[var(--text-secondary)]',
+          )}
+        >
+          {title}
+        </span>
+      </span>
+
+      <span className="flex shrink-0 items-center gap-1.5 tabular-nums">
+        {pane.goalProgress?.active && <GoalProgressChip progress={pane.goalProgress} />}
+        <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+        <span className="font-mono-code text-[10px] text-[var(--text-muted)]">
+          {pane.sourceKind === 'feishu' ? `#${pane.paneIndex}` : `.${pane.paneIndex}`}
+        </span>
+      </span>
+    </button>
+  );
+}
+
+interface SidebarProps {
+  attentionItems: AttentionItem[];
+  recentCompletedPanes?: PaneInfo[];
+  width?: number;
+  trees: HostTree[];
+  selectedHostId: SelectedHostScope;
+  selectedPaneKey: string | null;
+  onlyAgents: boolean;
+  searchQuery: string;
+  onChangeSearch: (q: string) => void;
+  searchInputRef: RefObject<HTMLInputElement | null>;
+  onSelectOverview: () => void;
+  onSelectPane: (paneKey: string) => void;
+  onToggleRead: (paneKey: string, unread: boolean) => void;
+  onTogglePin: (paneKey: string, pinned: boolean) => void;
+  onMarkAllRead: () => void;
+  onNewWindow: (hostId: string, sessionName: string) => void;
+  onRenameSession?: (hostId: string, sessionName: string, newSessionName: string) => Promise<void>;
+  hasUnread: boolean;
+}
+
+export function Sidebar({
+  attentionItems,
+  recentCompletedPanes = [],
+  width,
+  trees,
+  selectedHostId,
+  selectedPaneKey,
+  onlyAgents,
+  searchQuery,
+  onChangeSearch,
+  searchInputRef,
+  onSelectOverview,
+  onSelectPane,
+  onToggleRead,
+  onTogglePin,
+  onMarkAllRead,
+  onNewWindow,
+  onRenameSession,
+  hasUnread,
+}: SidebarProps) {
+  const { t } = useI18n();
+  const [collapsedSessions, setCollapsedSessions] = usePersistedCollapsedSessions(
+    SIDEBAR_COLLAPSED_STORAGE_KEY,
+  );
+  const [searchCollapsedSessions, setSearchCollapsedSessions] = useState<Record<string, boolean>>(
+    {},
+  );
+  const [queueRatio, setQueueRatio] = useState<number>(readStoredQueueRatio);
+  const [isResizingQueue, setIsResizingQueue] = useState(false);
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const queuePanelRef = useRef<HTMLDivElement | null>(null);
+  const queueResizeCleanupRef = useRef<(() => void) | null>(null);
+  const trimmedSearch = searchQuery.trim();
+  const searching = trimmedSearch.length > 0;
+
+  useEffect(() => {
+    setSearchCollapsedSessions({});
+  }, [trimmedSearch]);
+
+  const activeCollapsedSessions = searching ? searchCollapsedSessions : collapsedSessions;
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        SIDEBAR_QUEUE_RATIO_STORAGE_KEY,
+        String(Math.round(queueRatio * 10000) / 10000),
+      );
+    } catch {
+      // Ignore storage quota or private mode errors
+    }
+  }, [queueRatio]);
+
+  useEffect(() => {
+    return () => {
+      queueResizeCleanupRef.current?.();
+    };
+  }, []);
+
+  const handleQueueSplitterPointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      const asideEl = sidebarRef.current;
+      if (!asideEl) return;
+      const asideRect = asideEl.getBoundingClientRect();
+      if (asideRect.height <= 0) return;
+
+      e.preventDefault();
+      queueResizeCleanupRef.current?.();
+
+      const startY = e.clientY;
+      const startHeightPx =
+        queuePanelRef.current?.getBoundingClientRect().height ?? asideRect.height * queueRatio;
+      setIsResizingQueue(true);
+
+      const prevCursor = document.body.style.cursor;
+      const prevUserSelect = document.body.style.userSelect;
+      document.body.style.cursor = 'row-resize';
+      document.body.style.userSelect = 'none';
+
+      const onMove = (moveEv: PointerEvent) => {
+        const nextHeightPx = startHeightPx + (moveEv.clientY - startY);
+        const nextRatio = clampQueueRatio(nextHeightPx / asideRect.height, asideRect.height);
+        setQueueRatio(nextRatio);
+      };
+
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', cleanup);
+        window.removeEventListener('pointercancel', cleanup);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevUserSelect;
+        setIsResizingQueue(false);
+        queueResizeCleanupRef.current = null;
+      };
+
+      queueResizeCleanupRef.current = cleanup;
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', cleanup);
+      window.addEventListener('pointercancel', cleanup);
+    },
+    [queueRatio],
+  );
+
+  const handleQueueSplitterDoubleClick = useCallback(() => {
+    const asideHeight = sidebarRef.current?.getBoundingClientRect().height;
+    setQueueRatio(clampQueueRatio(SIDEBAR_QUEUE_DEFAULT_RATIO, asideHeight));
+  }, []);
+
+  const { totalPaneCount, visibleSessionKeys } = useMemo(() => {
+    let n = 0;
+    const keys: string[] = [];
+    for (const ht of trees) {
+      for (const s of ht.sessions) {
+        let sessionHasPane = false;
+        for (const w of s.windows) {
+          for (const p of w.panes) {
+            if (onlyAgents && !p.isAgent) continue;
+            if (matchesPaneSearch(p, searchQuery)) {
+              n += 1;
+              sessionHasPane = true;
+            }
+          }
+        }
+        if (sessionHasPane || (!searching && !onlyAgents)) {
+          keys.push(getSidebarSessionKey(ht.host.id, s.sessionName, s.sessionId));
+        }
+      }
+    }
+    return { totalPaneCount: n, visibleSessionKeys: keys };
+  }, [onlyAgents, searchQuery, searching, trees]);
+
+  const allSessionsCollapsed =
+    visibleSessionKeys.length > 0 &&
+    visibleSessionKeys.every((k) => Boolean(activeCollapsedSessions[k]));
+
+  const handleToggleSession = useCallback(
+    (sessionKey: string) => {
+      if (searching) {
+        setSearchCollapsedSessions((prev) => ({ ...prev, [sessionKey]: !prev[sessionKey] }));
+        return;
+      }
+      setCollapsedSessions((prev) => ({ ...prev, [sessionKey]: !prev[sessionKey] }));
+    },
+    [searching, setCollapsedSessions],
+  );
+
+  const handleToggleAllSessions = useCallback(() => {
+    if (visibleSessionKeys.length === 0) return;
+    const setTarget = searching ? setSearchCollapsedSessions : setCollapsedSessions;
+    setTarget((prev) => {
+      const next = { ...prev };
+      const targetState = !allSessionsCollapsed;
+      for (const key of visibleSessionKeys) {
+        if (targetState) {
+          next[key] = true;
+        } else {
+          delete next[key];
+        }
+      }
+      return next;
+    });
+  }, [allSessionsCollapsed, searching, setCollapsedSessions, visibleSessionKeys]);
+
+  const effectiveWidth = width ?? 348;
+  const hasQueueContent = attentionItems.length > 0 || recentCompletedPanes.length > 0;
+  const queueHeightPct = `${Math.round(queueRatio * 1000) / 10}%`;
+
+  return (
+    <aside
+      ref={sidebarRef}
+      className="flex h-full shrink-0 flex-col"
+      style={{ width: `${effectiveWidth}px` }}
+    >
+      {/* Framed Panel 1: Priority Attention Queue & Recent Completed */}
+      <div
+        ref={queuePanelRef}
+        data-sidebar-queue-panel="true"
+        className={clsx(
+          'am-panel flex shrink-0 flex-col overflow-hidden',
+          hasQueueContent ? 'min-h-[112px] max-h-[calc(100%-172px)]' : '',
+        )}
+        style={hasQueueContent ? { height: queueHeightPct } : undefined}
+      >
+        <PriorityQueueSection
+          items={attentionItems}
+          recentCompletedPanes={recentCompletedPanes}
+          selectedPaneKey={selectedPaneKey}
+          showHostTag={selectedHostId === 'all'}
+          onSelectPane={onSelectPane}
+          onToggleRead={onToggleRead}
+          onTogglePin={onTogglePin}
+          onMarkAllRead={onMarkAllRead}
+          hasUnread={hasUnread}
+          compact
+          narrow={effectiveWidth < 305}
+        />
+      </div>
+
+      {/* Vertical Split Resize Handle between Queue Panel and tmux Session Tree */}
+      {hasQueueContent ? (
+        <div
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label={t('sidebar.resizeQueueAria')}
+          aria-valuenow={Math.round(queueRatio * 100)}
+          aria-valuemin={Math.round(SIDEBAR_QUEUE_MIN_RATIO * 100)}
+          aria-valuemax={Math.round(SIDEBAR_QUEUE_MAX_RATIO * 100)}
+          data-resize-sidebar-queue="true"
+          onPointerDown={handleQueueSplitterPointerDown}
+          onDoubleClick={handleQueueSplitterDoubleClick}
+          title={t('sidebar.resizeQueueTitle')}
+          className="group relative flex h-3 shrink-0 cursor-row-resize items-center justify-center select-none"
+        >
+          <div
+            className={clsx(
+              'pointer-events-none h-[2px] w-full rounded-full transition-colors duration-150',
+              isResizingQueue
+                ? 'bg-[var(--color-accent)]'
+                : 'bg-transparent group-hover:bg-[var(--color-accent)]/75',
+            )}
+          />
+          <div
+            className={clsx(
+              'pointer-events-none absolute top-1/2 left-1/2 h-1 w-9 -translate-x-1/2 -translate-y-1/2 rounded-full transition-colors duration-150',
+              isResizingQueue
+                ? 'bg-[var(--color-accent)]'
+                : 'bg-[var(--border-panel)] group-hover:bg-[var(--color-accent)]',
+            )}
+          />
+        </div>
+      ) : (
+        <div className="h-3 shrink-0" aria-hidden="true" />
+      )}
+
+      {/* Framed Panel 2: tmux Session · Window · Pane Tree */}
+      <div className="am-panel flex min-h-0 flex-1 flex-col overflow-hidden">
+        {/* Distinct Tree Header Strip */}
+        <div className="flex h-9 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-header-strip)] px-3.5">
+          <div className="flex items-center gap-2">
+            <span className="text-[12px] font-semibold tracking-wide text-[var(--text-primary)]">
+              {t('sidebar.treeTitle')}
+            </span>
+            <span className="rounded-full bg-[var(--bg-surface-2)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] tabular-nums">
+              {totalPaneCount}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5">
+            {visibleSessionKeys.length > 0 && (
+              <button
+                type="button"
+                onClick={handleToggleAllSessions}
+                className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-1)] text-[var(--text-secondary)] transition-all hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] active:scale-[0.97]"
+                title={allSessionsCollapsed ? t('sidebar.expandAllSessions') : t('sidebar.collapseAllSessions')}
+                aria-label={allSessionsCollapsed ? t('sidebar.expandAll') : t('sidebar.collapseAll')}
+              >
+                {allSessionsCollapsed ? (
+                  <ChevronsUpDown className="h-3.5 w-3.5" strokeWidth={1.75} />
+                ) : (
+                  <ChevronsDownUp className="h-3.5 w-3.5" strokeWidth={1.75} />
+                )}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onSelectOverview}
+              className={clsx(
+                'inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-all active:scale-[0.97]',
+                selectedPaneKey === null
+                  ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--color-accent)]'
+                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface-1)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]',
+              )}
+              title={t('sidebar.overviewTitle')}
+            >
+              <LayoutGrid className="h-3 w-3" strokeWidth={1.75} />
+              <span>{t('sidebar.overview')}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Search Input Row */}
+        <div className="shrink-0 border-b border-[var(--border-subtle)] px-2.5 py-2">
+          <div className="relative">
+            <Search
+              className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
+              strokeWidth={1.75}
+            />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={searchQuery}
+              onChange={(e) => onChangeSearch(e.target.value)}
+              placeholder={t('sidebar.searchPlaceholder')}
+              className="h-8 w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-inset)] pr-7 pl-8 text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--color-accent)] focus:outline-none"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => onChangeSearch('')}
+                className="absolute top-1/2 right-1.5 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                aria-label={t('sidebar.clearSearch')}
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Tree Scroll Viewport */}
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <HostTreeSection
+            trees={trees}
+            selectedHostId={selectedHostId}
+            selectedPaneKey={selectedPaneKey}
+            onlyAgents={onlyAgents}
+            searchQuery={searchQuery}
+            onSelectPane={onSelectPane}
+            onNewWindow={onNewWindow}
+            onRenameSession={onRenameSession}
+            collapsedSessions={activeCollapsedSessions}
+            onToggleSession={handleToggleSession}
+          />
+        </div>
+      </div>
+    </aside>
+  );
+}

@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en" data-theme="dark" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
+    />
+    <meta name="theme-color" content="#090B0E" id="am-theme-color" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Agent Monitor" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="description" content="Multi-host tmux AI Agent real-time monitoring & web console" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/icon.svg" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <title>Agent Monitor</title>
+    <script>
+      (function () {
+        try {
+          var stored = localStorage.getItem('am-theme');
+          var mode = stored === 'light' || stored === 'dark' || stored === 'system' ? stored : 'dark';
+          var resolved =
+            mode === 'system'
+              ? window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches
+                ? 'light'
+                : 'dark'
+              : mode;
+          var root = document.documentElement;
+          root.setAttribute('data-theme', resolved);
+          root.style.colorScheme = resolved;
+          if (resolved === 'dark') {
+            root.classList.add('dark');
+          } else {
+            root.classList.remove('dark');
+          }
+          var meta = document.getElementById('am-theme-color');
+          if (meta) {
+            meta.setAttribute('content', resolved === 'dark' ? '#090B0E' : '#F6F7FA');
+          }
+        } catch (_) {}
+        try {
+          var pick = function (raw) {
+            if (!raw) return null;
+            var v = String(raw).trim().toLowerCase().replace(/_/g, '-');
+            if (v === 'zh' || v.indexOf('zh-') === 0) return 'zh-CN';
+            if (v === 'en' || v.indexOf('en-') === 0) return 'en';
+            return null;
+          };
+          var params = new URLSearchParams(window.location.search || '');
+          var navLang = (navigator.languages && navigator.languages[0]) || navigator.language || '';
+          var lang =
+            pick(params.get('lang')) ||
+            pick(localStorage.getItem('am-lang')) ||
+            (pick(navLang) === 'zh-CN' ? 'zh-CN' : 'en');
+          document.documentElement.lang = lang;
+          var desc = document.querySelector('meta[name="description"]');
+          if (desc && lang === 'zh-CN') {
+            desc.setAttribute('content', '多主机 tmux AI Agent 实时监控与控制台');
+          }
+        } catch (_) {
+          document.documentElement.lang = 'en';
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,157 @@
+/* ============================================================================
+ * Agent Monitor Dual Theme Design System
+ * High-Clarity Framed Operational Workbench (inspired by Training Pulse)
+ * Clear surface elevation ladder, unmistakable panel borders, spacious rhythm
+ * ============================================================================ */
+
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Distinct Cool-Slate Surface Ladder (canvas -> framed panel -> header strip -> elevated) */
+  --bg-canvas: #090d14;
+  --bg-surface-1: #111824;
+  --bg-header-strip: #162030;
+  --bg-surface-2: #192436;
+  --bg-elevated: #212f45;
+  --bg-inset: #0b1019;
+  --bg-hover: rgba(148, 163, 184, 0.09);
+  --bg-active: rgba(148, 163, 184, 0.16);
+
+  /* Clearly Visible Structural Borders */
+  --border-subtle: #202d42;
+  --border-panel: #2b3c57;
+  --border-hover: #3d5375;
+  --border-strong: #526b91;
+
+  /* Crisp Text Hierarchy */
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #8b9bb4;
+  --text-disabled: #54647c;
+
+  /* Semantic Status Lamps & Accents */
+  --color-attention: #f59e0b;
+  --bg-attention-tint: rgba(245, 158, 11, 0.14);
+  --border-attention: rgba(251, 191, 36, 0.38);
+
+  --color-completed: #10b981;
+  --bg-completed-tint: rgba(16, 185, 129, 0.14);
+  --border-completed: rgba(52, 211, 153, 0.36);
+
+  --color-running: #38bdf8;
+  --bg-running-tint: rgba(56, 189, 248, 0.14);
+  --border-running: rgba(56, 189, 248, 0.36);
+
+  --color-monitoring: #a78bfa;
+  --bg-monitoring-tint: rgba(167, 139, 250, 0.15);
+  --border-monitoring: rgba(167, 139, 250, 0.40);
+
+  --color-error: #f43f5e;
+  --bg-error-tint: rgba(244, 63, 94, 0.15);
+  --border-error: rgba(251, 113, 133, 0.38);
+
+  --color-accent: #3b82f6;
+  --color-accent-hover: #2563eb;
+  --color-accent-fg: #ffffff;
+  --bg-accent-tint: rgba(59, 130, 246, 0.16);
+  --border-accent: rgba(96, 165, 250, 0.42);
+
+  --color-cyan: #38bdf8;
+
+  /* Panel & Overlay Depth */
+  --shadow-panel: 0 2px 10px rgba(0, 0, 0, 0.32), 0 1px 2px rgba(0, 0, 0, 0.22);
+  --shadow-card: 0 2px 6px rgba(0, 0, 0, 0.24);
+  --shadow-card-hover: 0 8px 20px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.28);
+  --shadow-floating: 0 14px 36px rgba(0, 0, 0, 0.58);
+  --backdrop-overlay: rgba(4, 7, 13, 0.72);
+
+  /* Scrollbar */
+  --scrollbar-thumb: rgba(148, 163, 184, 0.24);
+  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.40);
+}
+
+[data-theme='light'] {
+  color-scheme: light;
+
+  /* Crisp Daylight Engineering Console Ladder */
+  --bg-canvas: #eaf0f6;
+  --bg-surface-1: #ffffff;
+  --bg-header-strip: #f5f8fc;
+  --bg-surface-2: #edf2f7;
+  --bg-elevated: #e2e8f0;
+  --bg-inset: #f1f5f9;
+  --bg-hover: rgba(15, 23, 42, 0.045);
+  --bg-active: rgba(15, 23, 42, 0.085);
+
+  /* Unmistakable Section & Panel Boundaries */
+  --border-subtle: #dbe3ee;
+  --border-panel: #c2cfe0;
+  --border-hover: #9fb1c8;
+  --border-strong: #7b90ab;
+
+  /* Deep Slate Ink Hierarchy */
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+  --text-disabled: #94a3b8;
+
+  /* Calibrated High-Contrast Semantic Lamps */
+  --color-attention: #d97706;
+  --bg-attention-tint: #fffbeb;
+  --border-attention: #f59e0b;
+
+  --color-completed: #059669;
+  --bg-completed-tint: #ecfdf5;
+  --border-completed: #34d399;
+
+  --color-running: #0284c7;
+  --bg-running-tint: #f0f9ff;
+  --border-running: #38bdf8;
+
+  --color-monitoring: #7c3aed;
+  --bg-monitoring-tint: #f5f3ff;
+  --border-monitoring: #c4b5fd;
+
+  --color-error: #dc2626;
+  --bg-error-tint: #fef2f2;
+  --border-error: #f87171;
+
+  --color-accent: #2563eb;
+  --color-accent-hover: #1d4ed8;
+  --color-accent-fg: #ffffff;
+  --bg-accent-tint: #eff6ff;
+  --border-accent: #93c5fd;
+
+  --color-cyan: #0284c7;
+
+  /* Crisp Depth Shadows */
+  --shadow-panel: 0 2px 8px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-card: 0 1px 3px rgba(15, 23, 42, 0.07), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-card-hover: 0 6px 16px rgba(15, 23, 42, 0.11), 0 2px 4px rgba(15, 23, 42, 0.05);
+  --shadow-floating: 0 12px 32px rgba(15, 23, 42, 0.16);
+  --backdrop-overlay: rgba(15, 23, 42, 0.42);
+
+  /* Scrollbar */
+  --scrollbar-thumb: rgba(15, 23, 42, 0.22);
+  --scrollbar-thumb-hover: rgba(15, 23, 42, 0.36);
+}
+
+/* Crisp High-Contrast Terminal Surfaces (GitHub Dark #0D1117) */
+.am-terminal-dark {
+  --term-bg: #0d1117;
+  --term-fg: #e6edf3;
+  --term-toolbar-bg: #161b22;
+  --term-border: #2b3441;
+  --term-muted: #8b949e;
+  --term-selection: rgba(56, 139, 253, 0.35);
+}
+
+.am-terminal-light {
+  --term-bg: #fbfcfe;
+  --term-fg: #0f172a;
+  --term-toolbar-bg: #f1f5f9;
+  --term-border: #cbd5e1;
+  --term-muted: #64748b;
+  --term-selection: rgba(37, 99, 235, 0.20);
+}

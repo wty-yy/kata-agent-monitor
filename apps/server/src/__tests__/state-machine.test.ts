@@ -1,0 +1,1670 @@
+import { describe, expect, it } from 'vitest';
+import type { HostInfo, HostTree, PaneInfo } from '@agent-monitor/shared';
+import type { RawTmuxPane } from '../drivers/types.js';
+import {
+  assembleSnapshot,
+  buildAttentionQueue,
+  buildSessionTrees,
+  computeHostStats,
+  evaluatePaneTransition,
+  isPaneActivelyWorking,
+  type NativeEnrichmentSignal,
+} from '../engine/state-machine.js';
+
+function makeRawPane(overrides: Partial<RawTmuxPane> = {}): RawTmuxPane {
+  return {
+    sessionId: '$1',
+    sessionName: 'work',
+    sessionAttached: true,
+    windowId: '@1',
+    windowIndex: 1,
+    windowName: 'agent',
+    windowActive: true,
+    paneId: '%10',
+    paneIndex: 0,
+    width: 120,
+    height: 40,
+    active: true,
+    dead: false,
+    currentCommand: 'agy',
+    paneTitle: 'agy --conversation=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    currentPath: '/home/dev/project',
+    pid: 1000,
+    ...overrides,
+  };
+}
+
+function makePane(overrides: Partial<PaneInfo> = {}): PaneInfo {
+  const paneId = overrides.paneId ?? '%1';
+  const hostId = overrides.hostId ?? 'local';
+  return {
+    key: `${hostId}::${paneId}`,
+    hostId,
+    hostName: hostId === 'local' ? '本机' : hostId,
+    sessionId: '$1',
+    sessionName: 'work',
+    windowId: '@1',
+    windowIndex: 1,
+    windowName: 'win',
+    paneId,
+    paneIndex: 0,
+    target: 'work:1.0',
+    width: 120,
+    height: 40,
+    active: true,
+    dead: false,
+    currentCommand: 'agy',
+    paneTitle: 'agy',
+    currentPath: '/tmp',
+    pid: 100,
+    isAgent: true,
+    agentKind: 'agy',
+    conversationId: null,
+    conversationTitle: null,
+    customAlias: null,
+    status: 'idle',
+    statusReason: null,
+    unread: false,
+    pinned: false,
+    lastCompletedAt: null,
+    lastActivityAt: 1000,
+    lastReadAt: null,
+    latestReply: null,
+    enrichmentSource: 'tmux',
+    ...overrides,
+  };
+}
+
+describe('State machine & priority queue', () => {
+  it('sorts attentionQueue strictly by bucket (needs_attention > unread_completed > pinned > running) and recency', () => {
+    const panes: PaneInfo[] = [
+      makePane({ paneId: '%1', status: 'running', isAgent: true, lastActivityAt: 9000 }),
+      makePane({ paneId: '%2', status: 'idle', pinned: true, lastActivityAt: 8000 }),
+      makePane({
+        paneId: '%3',
+        status: 'completed',
+        unread: true,
+        lastCompletedAt: 5000,
+        lastActivityAt: 9500,
+      }),
+      makePane({
+        paneId: '%4',
+        status: 'completed',
+        unread: true,
+        lastCompletedAt: 7000,
+        lastActivityAt: 7000,
+      }),
+      makePane({ paneId: '%5', status: 'needs_attention', lastActivityAt: 4000, pinned: true }),
+      makePane({ paneId: '%6', status: 'needs_attention', lastActivityAt: 6000 }),
+      makePane({ paneId: '%7', status: 'idle', unread: false, pinned: false }),
+      // Non-agent running shell should not appear in running bucket unless pinned
+      makePane({ paneId: '%8', isAgent: false, agentKind: 'shell', status: 'running', lastActivityAt: 9999 }),
+    ];
+
+    const queue = buildAttentionQueue(panes);
+    expect(queue.map((q) => [q.paneKey, q.bucket])).toEqual([
+      ['local::%6', 'needs_attention'],
+      ['local::%5', 'needs_attention'],
+      ['local::%4', 'unread_completed'],
+      ['local::%3', 'unread_completed'],
+      ['local::%2', 'pinned'],
+      ['local::%1', 'running'],
+    ]);
+
+    // Priority scores strictly decrease down the queue
+    for (let i = 1; i < queue.length; i++) {
+      expect(queue[i - 1].priorityScore).toBeGreaterThanOrEqual(queue[i].priorityScore);
+    }
+  });
+
+  it('excludes routine scheduled cron/timer patrols from attentionQueue while keeping /goal, Swarm, and actively running or attention-needing schedules', () => {
+    const routineSchedule = {
+      mode: 'schedule' as const,
+      active: true,
+      goalTitle: '晚上 23:00 定时任务',
+      phaseLabel: '定时巡检 · 每 24h',
+      steps: [],
+      doneSteps: 0,
+      totalSteps: 0,
+      percent: null,
+      currentStep: null,
+      scheduleInfo: { kind: 'cron' as const, intervalText: '每 24h', prompt: null, nextWakeAt: null },
+      swarmInfo: null,
+      updatedAt: 5000,
+    };
+    const activeGoal = {
+      ...routineSchedule,
+      mode: 'goal' as const,
+      goalTitle: '监督训练直到收敛',
+      phaseLabel: 'Goal 巡检 · 1/3 步',
+      doneSteps: 1,
+      totalSteps: 3,
+      percent: 33,
+    };
+
+    const panes: PaneInfo[] = [
+      // Idle sleeping cron patrol -> must NOT enter attentionQueue
+      makePane({ paneId: '%1', status: 'monitoring', goalProgress: routineSchedule, lastActivityAt: 9000 }),
+      // Active /goal with check timer -> MUST stay in attentionQueue
+      makePane({ paneId: '%2', status: 'monitoring', goalProgress: activeGoal, lastActivityAt: 8000 }),
+      // Scheduled patrol actively executing right now -> enters 'running'
+      makePane({ paneId: '%3', status: 'running', goalProgress: routineSchedule, lastActivityAt: 7000 }),
+      // Scheduled patrol waiting for user confirmation -> enters 'needs_attention'
+      makePane({ paneId: '%4', status: 'needs_attention', goalProgress: routineSchedule, lastActivityAt: 6000 }),
+      // Explicitly pinned scheduled patrol -> enters 'pinned'
+      makePane({ paneId: '%5', status: 'monitoring', pinned: true, goalProgress: routineSchedule, lastActivityAt: 5000 }),
+      // Multi-step goal waiting on a training timer (even if legacy mode='schedule') -> MUST stay in attentionQueue
+      makePane({
+        paneId: '%6',
+        status: 'monitoring',
+        goalProgress: { ...routineSchedule, doneSteps: 5, totalSteps: 6, percent: 83 },
+        lastActivityAt: 4000,
+      }),
+    ];
+
+    const queue = buildAttentionQueue(panes);
+    expect(queue.map((q) => [q.paneKey, q.bucket])).toEqual([
+      ['local::%4', 'needs_attention'],
+      ['local::%5', 'pinned'],
+      ['local::%3', 'running'],
+      ['local::%2', 'monitoring'],
+      ['local::%6', 'monitoring'],
+    ]);
+  });
+
+  it('always places local host at index 0 in assembleSnapshot', () => {
+    const mkHost = (id: string, isLocal: boolean, order: number): HostInfo => ({
+      id,
+      name: id,
+      type: isLocal ? 'local' : 'ssh',
+      enabled: true,
+      isLocal,
+      order,
+      connectionState: 'connected',
+      lastSeenAt: 1000,
+      latencyMs: 5,
+      errorMessage: null,
+      stats: { totalPanes: 0, agentPanes: 0, needsAttention: 0, unreadCompleted: 0, running: 0 },
+    });
+
+    const trees: HostTree[] = [
+      { host: mkHost('gpu-2', false, 2), sessions: [] },
+      { host: mkHost('local', true, 0), sessions: [] },
+      { host: mkHost('gpu-1', false, 1), sessions: [] },
+    ];
+
+    const snapshot = assembleSnapshot(trees, 5000);
+    expect(snapshot.hosts.map((h) => h.id)).toEqual(['local', 'gpu-1', 'gpu-2']);
+  });
+
+  it('hydrates initial startup state without firing fake completion events and preserves real lastActivityAt', () => {
+    const res = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw: makeRawPane(),
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      plainCapture: 'All tests passed.\n',
+      native: {
+        conversationTitle: 'Real Task',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 25,
+        isRunning: false,
+        waitingForUser: false,
+        lastModifiedMs: 7_500,
+        latestReply: null,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: {
+        paneKey: 'local::%10',
+        unread: true,
+        pinned: true,
+        customAlias: 'Main Agent',
+        lastCompletedAt: 5_000,
+        lastReadAt: null,
+        latestReply: null,
+        updatedAt: 5_000,
+      },
+      isInitialPoll: true,
+      silenceThresholdMs: 4500,
+      now: 100_000,
+    });
+
+    expect(res.emittedEvent).toBeNull();
+    expect(res.pane.status).toBe('completed');
+    expect(res.pane.unread).toBe(true);
+    expect(res.pane.pinned).toBe(true);
+    expect(res.pane.customAlias).toBe('Main Agent');
+    expect(res.pane.lastCompletedAt).toBe(5_000);
+    // Must preserve historical native.lastModifiedMs instead of clobbering with Date.now()
+    expect(res.pane.lastActivityAt).toBe(7_500);
+    expect(res.pane.latestReply?.capturedAt).toBe(7_500);
+  });
+
+  it('transitions universal tmux agent pane from idle -> running -> completed after silenceThresholdMs', () => {
+    const raw = makeRawPane({ currentCommand: 'claude', paneTitle: 'claude' });
+
+    // Poll 1: initial idle baseline
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'claude',
+      conversationId: null,
+      plainCapture: 'Waiting for prompt\n❯ ',
+      native: null,
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 1000,
+    });
+    expect(p1.pane.status).toBe('idle');
+    expect(p1.emittedEvent).toBeNull();
+
+    // Poll 2: output changes -> running
+    const p2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'claude',
+      conversationId: null,
+      plainCapture: 'Waiting for prompt\nImplemented feature X cleanly.\n',
+      native: null,
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 2500,
+    });
+    expect(p2.pane.status).toBe('running');
+    expect(p2.emittedEvent).toBe('running');
+    expect(p2.pane.unread).toBe(false);
+
+    // Poll 3: still silent < 4000ms -> stays running
+    const p3 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'claude',
+      conversationId: null,
+      plainCapture: 'Waiting for prompt\nImplemented feature X cleanly.\n',
+      native: null,
+      prev: p2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 5000,
+    });
+    expect(p3.pane.status).toBe('running');
+    expect(p3.emittedEvent).toBeNull();
+
+    // Poll 4: silent >= 4000ms -> completed + unread + emit event
+    const p4 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'claude',
+      conversationId: null,
+      plainCapture: 'Waiting for prompt\nImplemented feature X cleanly.\n',
+      native: null,
+      prev: p3.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 6600,
+    });
+    expect(p4.pane.status).toBe('completed');
+    expect(p4.pane.unread).toBe(true);
+    expect(p4.pane.lastCompletedAt).toBe(6600);
+    expect(p4.emittedEvent).toBe('completed');
+    expect(p4.shouldPersist).toBe(true);
+    expect(p4.pane.latestReply?.fullText).toContain('Implemented feature X cleanly.');
+  });
+
+  it('emits completed immediately on native RUNNING -> IDLE transition and emits needs_attention once', () => {
+    const raw = makeRawPane();
+    const nativeRunning: NativeEnrichmentSignal = {
+      conversationTitle: 'Refactor Backend',
+      status: 'CASCADE_RUN_STATUS_RUNNING',
+      stepCount: 10,
+      isRunning: true,
+      waitingForUser: false,
+      latestReply: null,
+      source: 'hybrid',
+    };
+
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      plainCapture: 'Working...',
+      native: nativeRunning,
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4500,
+      now: 1000,
+    });
+    expect(p1.pane.status).toBe('running');
+
+    // Native transitions to IDLE with new reply
+    const p2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      plainCapture: 'Done.',
+      native: {
+        conversationTitle: 'Refactor Backend',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 12,
+        isRunning: false,
+        waitingForUser: false,
+        latestReply: {
+          format: 'markdown',
+          preview: 'Completed backend refactor.',
+          fullText: 'Completed backend refactor.',
+          capturedAt: 2000,
+        },
+        source: 'hybrid',
+      },
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4500,
+      now: 2000,
+    });
+    expect(p2.pane.status).toBe('completed');
+    expect(p2.pane.unread).toBe(true);
+    expect(p2.emittedEvent).toBe('completed');
+    expect(p2.pane.latestReply?.format).toBe('markdown');
+
+    // Approval prompt appears -> emits needs_attention once
+    const p3 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      plainCapture: 'Do you want to proceed? [Y/n]',
+      native: null,
+      prev: p2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4500,
+      now: 3000,
+    });
+    expect(p3.pane.status).toBe('needs_attention');
+    expect(p3.emittedEvent).toBe('needs_attention');
+
+    // Still showing same approval prompt on next poll -> does NOT re-emit needs_attention
+    const p4 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      plainCapture: 'Do you want to proceed? [Y/n]',
+      native: null,
+      prev: p3.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4500,
+      now: 4500,
+    });
+    expect(p4.pane.status).toBe('needs_attention');
+    expect(p4.emittedEvent).toBeNull();
+  });
+
+  it('keeps /goal supervisory panes in monitoring state between schedule sleeps and completes only when goal ends', () => {
+    const raw = makeRawPane();
+    const activeGoal = {
+      mode: 'goal' as const,
+      active: true,
+      goalTitle: '监督 g1 训练并导出 ONNX',
+      phaseLabel: 'Goal 巡检 · 2/4 步 · 每 2 分钟',
+      steps: [
+        { title: '启动训练', status: 'done' as const },
+        { title: '确认步速', status: 'done' as const },
+        { title: '等待收敛', status: 'in_progress' as const },
+        { title: '导出 ONNX', status: 'pending' as const },
+      ],
+      doneSteps: 2,
+      totalSteps: 4,
+      percent: 50,
+      currentStep: '等待收敛',
+      scheduleInfo: { kind: 'timer' as const, intervalText: '每 2 分钟', prompt: null, nextWakeAt: null },
+      swarmInfo: null,
+      updatedAt: 2000,
+    };
+
+    // Poll 1: running a check cycle
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      plainCapture: 'Checking training progress...',
+      native: {
+        conversationTitle: 'G1 Goal Supervisor',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 20,
+        isRunning: true,
+        isMonitoring: false,
+        goalProgress: activeGoal,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4500,
+      now: 1000,
+    });
+    expect(p1.pane.status).toBe('running');
+
+    // Poll 2: finishes interim check and sleeps on schedule timer -> must transition to 'monitoring' (NOT spam 'completed')
+    const p2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      plainCapture: 'Waiting 2 min...',
+      native: {
+        conversationTitle: 'G1 Goal Supervisor',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 21,
+        isRunning: false,
+        isMonitoring: true,
+        goalProgress: activeGoal,
+        source: 'hybrid',
+      },
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4500,
+      now: 3000,
+    });
+    expect(p2.pane.status).toBe('monitoring');
+    expect(p2.pane.unread).toBe(false);
+    expect(p2.emittedEvent).toBeNull();
+    expect(p2.pane.goalProgress?.percent).toBe(50);
+
+    // Monitoring pane MUST appear in attentionQueue
+    const queue = buildAttentionQueue([p2.pane]);
+    expect(queue.map((q) => [q.paneKey, q.bucket])).toEqual([['local::%10', 'monitoring']]);
+
+    // Poll 3: goal genuinely completes (all 4/4 done, isMonitoring=false) -> triggers real 'completed' + unread
+    const p3 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      plainCapture: 'All 4 steps finished!',
+      native: {
+        conversationTitle: 'G1 Goal Supervisor',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 25,
+        isRunning: false,
+        isMonitoring: false,
+        goalProgress: { ...activeGoal, active: false, doneSteps: 4, percent: 100, currentStep: null },
+        source: 'hybrid',
+      },
+      prev: p2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4500,
+      now: 9000,
+    });
+    expect(p3.pane.status).toBe('completed');
+    expect(p3.pane.unread).toBe(true);
+    expect(p3.emittedEvent).toBe('completed');
+  });
+
+  it('ignores pane resize redraws and native idle UI redraws without creating false unread alerts', () => {
+    const raw = makeRawPane({ width: 106, height: 56 });
+    const nativeIdle: NativeEnrichmentSignal = {
+      conversationTitle: 'Sibling Pane',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      stepCount: 40,
+      isRunning: false,
+      isMonitoring: false,
+      lastModifiedMs: 1000,
+      source: 'hybrid',
+    };
+
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      plainCapture: 'Wide layout output line\n> ',
+      native: nativeIdle,
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4500,
+      now: 1000,
+    });
+    expect(p1.pane.status).toBe('idle');
+
+    // Window shrinks to 82x25 causing agy to redraw wrapped lines while still IDLE with same stepCount
+    const p2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw: makeRawPane({ width: 82, height: 25 }),
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      plainCapture: 'Narrow wrapped\nlayout output line\n> ',
+      native: nativeIdle,
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4500,
+      now: 2500,
+    });
+    expect(p2.pane.status).toBe('idle');
+    expect(p2.pane.unread).toBe(false);
+    expect(p2.emittedEvent).toBeNull();
+
+    // After silence threshold passes -> still idle, zero bogus unread alerts!
+    const p3 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw: makeRawPane({ width: 82, height: 25 }),
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      plainCapture: 'Narrow wrapped\nlayout output line\n> ',
+      native: nativeIdle,
+      prev: p2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4500,
+      now: 9000,
+    });
+    expect(p3.pane.status).toBe('idle');
+    expect(p3.pane.unread).toBe(false);
+    expect(p3.emittedEvent).toBeNull();
+  });
+
+  it('does not fall into monitoring for a completed Swarm (isMonitoring=false, goalProgress.active=false)', () => {
+    const raw = makeRawPane();
+    const res = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: '6e81c48b-0966-4cc5-a684-ab08f2c52731',
+      plainCapture: '100% pass, ready to print!\n> ',
+      native: {
+        conversationTitle: 'Reading Go2 Terminal Content',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 1274,
+        isRunning: false,
+        isMonitoring: false,
+        goalProgress: {
+          mode: 'swarm',
+          active: false,
+          goalTitle: 'v27 Shroud',
+          phaseLabel: '已完成',
+          steps: [],
+          doneSteps: 0,
+          totalSteps: 0,
+          percent: null,
+          currentStep: null,
+          scheduleInfo: null,
+          swarmInfo: null,
+          updatedAt: 1000,
+        },
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4500,
+      now: 5000,
+    });
+
+    expect(res.pane.status).toBe('idle');
+    expect(res.pane.goalProgress?.active).toBe(false);
+    expect(buildAttentionQueue([res.pane])).toHaveLength(0);
+  });
+
+  it('guards against transient native=null blips, delayed resize redraws, and deduplicates duplicate completed events', () => {
+    const raw = makeRawPane({ width: 106, height: 56 });
+    const convId = '2660765a-8f59-4a51-afe6-78593f7e43fe';
+    const idleReply = {
+      format: 'markdown' as const,
+      preview: 'PETG 10壁 + 35% Gyroid 已最优。',
+      fullText: 'PETG 10壁 + 35% Gyroid 已最优。',
+      capturedAt: 1000,
+    };
+
+    // Hydrate idle agy pane with stepCount=241
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'PETG 10壁 + 35% Gyroid 已最优。\n> ',
+      native: {
+        conversationTitle: 'Redesign V25 Radar Protector',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 241,
+        isRunning: false,
+        isMonitoring: false,
+        latestReply: idleReply,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 1000,
+    });
+    expect(p1.pane.status).toBe('idle');
+
+    // Transient 1-tick SQLite busy -> native=null while capture slightly flickers
+    const p2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'PETG 10壁 + 35% Gyroid 已最优。\n>  ',
+      native: null,
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 2500,
+    });
+    expect(p2.pane.status).toBe('idle');
+    expect(p2.emittedEvent).toBeNull();
+
+    // Even after silence threshold passes, still idle with zero bogus completed toast
+    const p3 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'PETG 10壁 + 35% Gyroid 已最优。\n>  ',
+      native: {
+        conversationTitle: 'Redesign V25 Radar Protector',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 241,
+        isRunning: false,
+        isMonitoring: false,
+        latestReply: idleReply,
+        source: 'hybrid',
+      },
+      prev: p2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 8000,
+    });
+    expect(p3.pane.status).toBe('idle');
+    expect(p3.pane.unread).toBe(false);
+    expect(p3.emittedEvent).toBeNull();
+
+    // Spurious RUNNING -> IDLE blip with SAME stepCount=241 and SAME reply -> deduplicated (no toast!)
+    const p4 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'PETG 10壁 + 35% Gyroid 已最优。\n> ',
+      native: {
+        conversationTitle: 'Redesign V25 Radar Protector',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 241,
+        isRunning: true,
+        isMonitoring: false,
+        latestReply: idleReply,
+        source: 'hybrid',
+      },
+      prev: p3.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 9000,
+    });
+    const p5 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'PETG 10壁 + 35% Gyroid 已最优。\n> ',
+      native: {
+        conversationTitle: 'Redesign V25 Radar Protector',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 241,
+        isRunning: false,
+        isMonitoring: false,
+        latestReply: idleReply,
+        source: 'hybrid',
+      },
+      prev: p4.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 10_000,
+    });
+    expect(p5.emittedEvent).toBeNull();
+    expect(p5.pane.unread).toBe(false);
+    expect(p5.pane.status).toBe('idle');
+
+    // Mid-turn tool steps with hasReplyForLatestPrompt=false must NEVER fire false completed toasts
+    // even if a summary DB bumps stepCount while reporting IDLE.
+    const pMidTurn = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy2',
+      conversationId: convId,
+      plainCapture: '> 有一个184的服务器可以调试么\n⣿ Generating...\n',
+      native: {
+        conversationTitle: 'Redesign V25 Radar Protector',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 242,
+        isRunning: false,
+        isMonitoring: false,
+        hasReplyForLatestPrompt: false,
+        latestPrompt: '有一个184的服务器可以调试么',
+        latestReply: idleReply,
+        source: 'hybrid',
+      },
+      prev: p5.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 11_000,
+    });
+    expect(pMidTurn.emittedEvent).toBeNull();
+    expect(pMidTurn.pane.unread).toBe(false);
+
+    // Genuine new turn advances stepCount=243 and reply -> MUST emit completed!
+    const p6 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'New reply ready.\n> ',
+      native: {
+        conversationTitle: 'Redesign V25 Radar Protector',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 243,
+        isRunning: false,
+        isMonitoring: false,
+        hasReplyForLatestPrompt: true,
+        latestReply: {
+          format: 'markdown',
+          preview: 'New reply ready.',
+          fullText: 'New reply ready.',
+          capturedAt: 12_000,
+        },
+        source: 'hybrid',
+      },
+      prev: pMidTurn.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 12_000,
+    });
+    expect(p6.emittedEvent).toBe('completed');
+    expect(p6.pane.unread).toBe(true);
+    expect(p6.pane.status).toBe('completed');
+
+    // Interrupting/cancelling a running turn with Esc before any reply is produced
+    // (RUNNING -> IDLE with hasReplyForLatestPrompt=false) must return cleanly to idle with NO completed event.
+    const pRunCancel = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '> 帮我跑个测试\n⣿ Generating...\n',
+      native: {
+        conversationTitle: 'Redesign V25 Radar Protector',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 244,
+        isRunning: true,
+        isMonitoring: false,
+        hasReplyForLatestPrompt: false,
+        latestPrompt: '帮我跑个测试',
+        latestReply: p6.pane.latestReply,
+        source: 'hybrid',
+      },
+      prev: p6.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 13_000,
+    });
+    expect(pRunCancel.pane.status).toBe('running');
+
+    const pEscCancelled = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '> 帮我跑个测试\nCancelled.\n> ',
+      native: {
+        conversationTitle: 'Redesign V25 Radar Protector',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 245,
+        isRunning: false,
+        isMonitoring: false,
+        hasReplyForLatestPrompt: false,
+        latestPrompt: '帮我跑个测试',
+        latestReply: p6.pane.latestReply,
+        source: 'hybrid',
+      },
+      prev: pRunCancel.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 14_000,
+    });
+    expect(pEscCancelled.emittedEvent).toBeNull();
+    expect(pEscCancelled.pane.status).toBe('idle');
+    expect(pEscCancelled.pane.unread).toBe(false);
+    expect(buildAttentionQueue([pEscCancelled.pane])).toEqual([]);
+  });
+
+  it('suppresses delayed async TUI redraws 1 tick after tmux resize on non-native panes', () => {
+    const raw1 = makeRawPane({ currentCommand: 'claude', paneTitle: 'claude', width: 120, height: 40 });
+    const raw2 = makeRawPane({ currentCommand: 'claude', paneTitle: 'claude', width: 90, height: 30 });
+
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw: raw1,
+      isAgent: true,
+      agentKind: 'claude',
+      conversationId: null,
+      plainCapture: 'Previous answer line\n❯ ',
+      native: null,
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 1000,
+    });
+
+    // Tick 2: resize happens, TUI hasn't redrawn yet
+    const p2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw: raw2,
+      isAgent: true,
+      agentKind: 'claude',
+      conversationId: null,
+      plainCapture: 'Previous answer line\n❯ ',
+      native: null,
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 2000,
+    });
+    expect(p2.pane.status).toBe('idle');
+
+    // Tick 3 (1.2s later, within 2.5s grace): TUI finishes wrapping at new width
+    const p3 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw: raw2,
+      isAgent: true,
+      agentKind: 'claude',
+      conversationId: null,
+      plainCapture: 'Previous\nanswer line\n❯ ',
+      native: null,
+      prev: p2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 3200,
+    });
+    expect(p3.pane.status).toBe('idle');
+    expect(p3.emittedEvent).toBeNull();
+  });
+
+  it('clears stale persisted unread on initial hydration when pane is actively running or monitoring', () => {
+    const raw = makeRawPane();
+    const convId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const stalePersisted = {
+      paneKey: 'local::%10',
+      unread: true,
+      pinned: false,
+      customAlias: null,
+      lastCompletedAt: 4_000,
+      lastReadAt: null,
+      latestReply: null,
+      updatedAt: 4_000,
+    };
+
+    // Case 1: persisted.unread=true + native.isRunning=true -> running, unread=false, shouldPersist=true
+    const runningRes = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'Running new turn...',
+      native: {
+        conversationTitle: 'Active Run',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 30,
+        isRunning: true,
+        isMonitoring: false,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: stalePersisted,
+      isInitialPoll: true,
+      silenceThresholdMs: 4500,
+      now: 10_000,
+    });
+    expect(runningRes.pane.status).toBe('running');
+    expect(runningRes.pane.unread).toBe(false);
+    expect(runningRes.shouldPersist).toBe(true);
+    expect(runningRes.emittedEvent).toBeNull();
+
+    // Case 2: persisted.unread=true + native.isMonitoring=true -> monitoring, unread=false, shouldPersist=true
+    const monitoringRes = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'Supervising swarm...',
+      native: {
+        conversationTitle: 'Active Monitor',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 31,
+        isRunning: false,
+        isMonitoring: true,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: stalePersisted,
+      isInitialPoll: true,
+      silenceThresholdMs: 4500,
+      now: 10_000,
+    });
+    expect(monitoringRes.pane.status).toBe('monitoring');
+    expect(monitoringRes.pane.unread).toBe(false);
+    expect(monitoringRes.shouldPersist).toBe(true);
+    expect(monitoringRes.emittedEvent).toBeNull();
+
+    // Case 3: persisted.unread=false + native.isRunning=true -> no unnecessary SQLite write on startup
+    const cleanRunningRes = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'Running cleanly...',
+      native: {
+        conversationTitle: 'Clean Run',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 32,
+        isRunning: true,
+        isMonitoring: false,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: { ...stalePersisted, unread: false },
+      isInitialPoll: true,
+      silenceThresholdMs: 4500,
+      now: 10_000,
+    });
+    expect(cleanRunningRes.pane.status).toBe('running');
+    expect(cleanRunningRes.pane.unread).toBe(false);
+    expect(cleanRunningRes.shouldPersist).toBe(false);
+  });
+
+  it('clears unread when a completed pane starts a new running or monitoring turn and re-marks unread only on completion', () => {
+    const raw = makeRawPane();
+    const convId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const activeGoal = {
+      mode: 'goal' as const,
+      active: true,
+      goalTitle: 'Watch build',
+      phaseLabel: 'Goal 巡检 · 1/2 步',
+      steps: [
+        { title: 'Build', status: 'done' as const },
+        { title: 'Verify', status: 'in_progress' as const },
+      ],
+      doneSteps: 1,
+      totalSteps: 2,
+      percent: 50,
+      currentStep: 'Verify',
+      scheduleInfo: null,
+      swarmInfo: null,
+      updatedAt: 5_000,
+    };
+
+    // Hydrate as previously completed with unread=true
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'Turn 1 complete.\n> ',
+      native: {
+        conversationTitle: 'Multi-turn Task',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 10,
+        isRunning: false,
+        isMonitoring: false,
+        latestReply: {
+          format: 'markdown',
+          preview: 'Turn 1 complete.',
+          fullText: 'Turn 1 complete.',
+          capturedAt: 1_000,
+        },
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: {
+        paneKey: 'local::%10',
+        unread: true,
+        pinned: false,
+        customAlias: null,
+        lastCompletedAt: 1_000,
+        lastReadAt: null,
+        latestReply: null,
+        updatedAt: 1_000,
+      },
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 2_000,
+    });
+    expect(p1.pane.status).toBe('completed');
+    expect(p1.pane.unread).toBe(true);
+
+    // Starts a new native running turn -> unread must immediately clear to false
+    const p2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'Working on turn 2...',
+      native: {
+        conversationTitle: 'Multi-turn Task',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 11,
+        isRunning: true,
+        isMonitoring: false,
+        source: 'hybrid',
+      },
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 3_000,
+    });
+    expect(p2.pane.status).toBe('running');
+    expect(p2.pane.unread).toBe(false);
+    expect(p2.shouldPersist).toBe(true);
+    expect(p2.emittedEvent).toBe('running');
+
+    // New turn completes -> unread becomes true again and emits completed
+    const p3 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'Turn 2 complete.\n> ',
+      native: {
+        conversationTitle: 'Multi-turn Task',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 13,
+        isRunning: false,
+        isMonitoring: false,
+        latestReply: {
+          format: 'markdown',
+          preview: 'Turn 2 complete.',
+          fullText: 'Turn 2 complete.',
+          capturedAt: 4_000,
+        },
+        source: 'hybrid',
+      },
+      prev: p2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 4_000,
+    });
+    expect(p3.pane.status).toBe('completed');
+    expect(p3.pane.unread).toBe(true);
+    expect(p3.emittedEvent).toBe('completed');
+    expect(p3.shouldPersist).toBe(true);
+
+    // Transitions from completed(unread=true) directly into monitoring -> unread clears to false
+    const p4 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'Monitoring goal...',
+      native: {
+        conversationTitle: 'Multi-turn Task',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 14,
+        isRunning: false,
+        isMonitoring: true,
+        goalProgress: activeGoal,
+        source: 'hybrid',
+      },
+      prev: p3.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 5_000,
+    });
+    expect(p4.pane.status).toBe('monitoring');
+    expect(p4.pane.unread).toBe(false);
+    expect(p4.shouldPersist).toBe(true);
+    expect(p4.emittedEvent).toBeNull();
+
+    // Monitoring completes -> sets unread=true and emits completed
+    const p5 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'Goal finished.\n> ',
+      native: {
+        conversationTitle: 'Multi-turn Task',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 16,
+        isRunning: false,
+        isMonitoring: false,
+        goalProgress: { ...activeGoal, active: false, doneSteps: 2, percent: 100, currentStep: null },
+        latestReply: {
+          format: 'markdown',
+          preview: 'Goal finished.',
+          fullText: 'Goal finished.',
+          capturedAt: 6_000,
+        },
+        source: 'hybrid',
+      },
+      prev: p4.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 6_000,
+    });
+    expect(p5.pane.status).toBe('completed');
+    expect(p5.pane.unread).toBe(true);
+    expect(p5.emittedEvent).toBe('completed');
+
+    // Also verify non-native tmux outputChanged clears unread when starting a new turn and re-marks on silence
+    const claudeRaw = makeRawPane({ paneId: '%22', currentCommand: 'claude', paneTitle: 'claude' });
+    const c1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw: claudeRaw,
+      isAgent: true,
+      agentKind: 'claude',
+      conversationId: null,
+      plainCapture: 'First answer done.\n❯ ',
+      native: null,
+      prev: null,
+      persisted: {
+        paneKey: 'local::%22',
+        unread: true,
+        pinned: false,
+        customAlias: null,
+        lastCompletedAt: 1_000,
+        lastReadAt: null,
+        latestReply: null,
+        updatedAt: 1_000,
+      },
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 2_000,
+    });
+    expect(c1.pane.status).toBe('completed');
+    expect(c1.pane.unread).toBe(true);
+
+    const c2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw: claudeRaw,
+      isAgent: true,
+      agentKind: 'claude',
+      conversationId: null,
+      plainCapture: 'First answer done.\nStreaming second answer...',
+      native: null,
+      prev: c1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 3_000,
+    });
+    expect(c2.pane.status).toBe('running');
+    expect(c2.pane.unread).toBe(false);
+    expect(c2.shouldPersist).toBe(true);
+    expect(c2.emittedEvent).toBe('running');
+
+    const c3 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw: claudeRaw,
+      isAgent: true,
+      agentKind: 'claude',
+      conversationId: null,
+      plainCapture: 'First answer done.\nStreaming second answer...',
+      native: null,
+      prev: c2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 8_000,
+    });
+    expect(c3.pane.status).toBe('completed');
+    expect(c3.pane.unread).toBe(true);
+    expect(c3.emittedEvent).toBe('completed');
+  });
+
+  it('never classifies running, monitoring, or goalProgress.active panes as unread_completed/unreadCompleted/unreadCount even when pane.unread is manually true', () => {
+    const activeGoal = {
+      mode: 'swarm' as const,
+      active: true,
+      goalTitle: 'Swarm Run',
+      phaseLabel: 'Swarm 协同中',
+      steps: [],
+      doneSteps: 0,
+      totalSteps: 0,
+      percent: null,
+      currentStep: null,
+      scheduleInfo: null,
+      swarmInfo: { title: 'Swarm Run', activeWorkers: 2, totalWorkers: 3, postCount: 8 },
+      updatedAt: 5_000,
+    };
+
+    const runningWithStaleUnread = makePane({
+      paneId: '%1',
+      paneIndex: 0,
+      status: 'running',
+      isAgent: true,
+      unread: true,
+      lastCompletedAt: 4_000,
+      lastActivityAt: 9_000,
+    });
+    const pinnedRunningWithStaleUnread = makePane({
+      paneId: '%2',
+      paneIndex: 1,
+      status: 'running',
+      isAgent: true,
+      pinned: true,
+      unread: true,
+      lastCompletedAt: 4_500,
+      lastActivityAt: 8_500,
+    });
+    const monitoringWithStaleUnread = makePane({
+      paneId: '%3',
+      paneIndex: 2,
+      status: 'monitoring',
+      isAgent: true,
+      unread: true,
+      lastCompletedAt: 4_200,
+      lastActivityAt: 8_000,
+    });
+    const activeGoalWithStaleUnread = makePane({
+      paneId: '%4',
+      paneIndex: 3,
+      status: 'completed',
+      isAgent: true,
+      unread: true,
+      lastCompletedAt: 4_300,
+      lastActivityAt: 7_500,
+      goalProgress: activeGoal,
+    });
+    const shellRunningWithStaleUnread = makePane({
+      paneId: '%5',
+      paneIndex: 4,
+      status: 'running',
+      isAgent: false,
+      agentKind: 'shell',
+      unread: true,
+      lastCompletedAt: 4_100,
+      lastActivityAt: 7_000,
+    });
+    const genuineUnreadCompleted = makePane({
+      paneId: '%6',
+      paneIndex: 5,
+      status: 'completed',
+      isAgent: true,
+      unread: true,
+      lastCompletedAt: 6_000,
+      lastActivityAt: 6_000,
+    });
+    const needsAttentionWithUnread = makePane({
+      paneId: '%7',
+      paneIndex: 6,
+      status: 'needs_attention',
+      isAgent: true,
+      unread: true,
+      lastCompletedAt: 3_000,
+      lastActivityAt: 9_500,
+    });
+
+    expect(isPaneActivelyWorking(runningWithStaleUnread)).toBe(true);
+    expect(isPaneActivelyWorking(monitoringWithStaleUnread)).toBe(true);
+    expect(isPaneActivelyWorking(activeGoalWithStaleUnread)).toBe(true);
+    expect(isPaneActivelyWorking(genuineUnreadCompleted)).toBe(false);
+
+    const panes = [
+      runningWithStaleUnread,
+      pinnedRunningWithStaleUnread,
+      monitoringWithStaleUnread,
+      activeGoalWithStaleUnread,
+      shellRunningWithStaleUnread,
+      genuineUnreadCompleted,
+      needsAttentionWithUnread,
+    ];
+
+    const queue = buildAttentionQueue(panes);
+    expect(queue.map((q) => [q.paneKey, q.bucket])).toEqual([
+      ['local::%7', 'needs_attention'],
+      ['local::%6', 'unread_completed'],
+      ['local::%2', 'pinned'],
+      ['local::%1', 'running'],
+      ['local::%3', 'monitoring'],
+      ['local::%4', 'monitoring'],
+    ]);
+
+    const stats = computeHostStats(panes);
+    expect(stats).toEqual({
+      totalPanes: 7,
+      agentPanes: 6,
+      needsAttention: 1,
+      unreadCompleted: 1,
+      running: 2,
+      monitoring: 2,
+    });
+
+    const trees = buildSessionTrees(panes, new Map([['$1', true]]), new Map([['@1', true]]));
+    expect(trees).toHaveLength(1);
+    expect(trees[0].unreadCount).toBe(1);
+    expect(trees[0].attentionCount).toBe(1);
+    expect(trees[0].runningCount).toBe(2);
+    expect(trees[0].monitoringCount).toBe(2);
+    expect(trees[0].windows[0].unreadCount).toBe(1);
+    expect(trees[0].windows[0].monitoringCount).toBe(2);
+  });
+
+  it('sorts session trees in natural numeric order', () => {
+    const sessionNames = ['host', '14', 'go2', '2', 'g10', 'demo', 'g1', 'g2'];
+    const panes = sessionNames.map((sessionName, idx) =>
+      makePane({
+        paneId: `%${idx + 1}`,
+        sessionId: `$${idx + 1}`,
+        sessionName,
+        windowId: `@${idx + 1}`,
+      })
+    );
+
+    const trees = buildSessionTrees(panes, new Map(), new Map());
+    expect(trees.map((s) => s.sessionName)).toEqual([
+      '2',
+      '14',
+      'demo',
+      'g1',
+      'g2',
+      'g10',
+      'go2',
+      'host',
+    ]);
+  });
+
+  it('propagates latestPrompt, hasReplyForLatestPrompt, and currentProgress cleanly for native panes without showing stale replies', () => {
+    const raw = makeRawPane();
+    const convId = '11111111-2222-3333-4444-555555555555';
+    const stalePrevReply = {
+      format: 'markdown' as const,
+      preview: '上一轮旧回复',
+      fullText: '上一轮旧回复',
+      capturedAt: 1000,
+    };
+
+    // Turn in progress: new prompt arrived, no reply yet -> hasReplyForLatestPrompt=false & live currentProgress
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '❯ 检查编译报错\n• Ran pnpm build',
+      native: {
+        conversationTitle: 'Fix Build',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 15,
+        isRunning: true,
+        latestReply: stalePrevReply,
+        latestPrompt: '检查编译报错并修复类型错误',
+        hasReplyForLatestPrompt: false,
+        currentProgress: '正在修改 state-machine.ts',
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 2000,
+    });
+
+    expect(p1.pane.latestPrompt).toBe('检查编译报错并修复类型错误');
+    expect(p1.pane.hasReplyForLatestPrompt).toBe(false);
+    expect(p1.pane.currentProgress).toBe('正在修改 state-machine.ts');
+
+    // When native hasReplyForLatestPrompt=false and currentProgress=null, fall back to terminal progress / goal / default
+    const p2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '❯ 检查编译报错并修复类型错误\n• Ran pnpm typecheck\n⠙ Checking types...',
+      native: {
+        conversationTitle: 'Fix Build',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 16,
+        isRunning: true,
+        latestReply: stalePrevReply,
+        latestPrompt: '检查编译报错并修复类型错误',
+        hasReplyForLatestPrompt: false,
+        currentProgress: null,
+        source: 'hybrid',
+      },
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 3000,
+    });
+
+    expect(p2.pane.hasReplyForLatestPrompt).toBe(false);
+    expect(p2.pane.currentProgress).toBe('• Ran pnpm typecheck\nChecking types...');
+
+    // When native finishes and replies after the latest prompt -> hasReplyForLatestPrompt=true & new reply
+    const p3 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '已全部修复并通过 typecheck。\n❯ ',
+      native: {
+        conversationTitle: 'Fix Build',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 18,
+        isRunning: false,
+        latestReply: {
+          format: 'markdown',
+          preview: '已全部修复并通过 typecheck。',
+          fullText: '已全部修复并通过 typecheck。',
+          capturedAt: 5000,
+        },
+        latestPrompt: '检查编译报错并修复类型错误',
+        hasReplyForLatestPrompt: true,
+        currentProgress: null,
+        source: 'hybrid',
+      },
+      prev: p2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 5000,
+    });
+
+    expect(p3.pane.status).toBe('completed');
+    expect(p3.pane.latestPrompt).toBe('检查编译报错并修复类型错误');
+    expect(p3.pane.hasReplyForLatestPrompt).toBe(true);
+    expect(p3.pane.latestReply?.preview).toBe('已全部修复并通过 typecheck。');
+    expect(p3.pane.currentProgress).toBeNull();
+  });
+
+  it('extracts latestPrompt/currentProgress for non-native panes and flips hasReplyForLatestPrompt false while streaming -> true when completed', () => {
+    const raw = makeRawPane({ currentCommand: 'claude', paneTitle: 'claude' });
+
+    // Baseline idle
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'claude',
+      conversationId: null,
+      plainCapture: '❯ 旧问题\n旧回答\n❯ ',
+      native: null,
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 3000,
+      now: 1000,
+    });
+    expect(p1.pane.latestPrompt).toBe('旧问题');
+    expect(p1.pane.hasReplyForLatestPrompt).toBe(true);
+
+    // Output changes -> actively running a new turn
+    const p2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'claude',
+      conversationId: null,
+      plainCapture: '❯ 新问题：优化构建速度\n• Explored package.json\n• Ran pnpm build',
+      native: null,
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 3000,
+      now: 2000,
+    });
+    expect(p2.pane.status).toBe('running');
+    expect(p2.pane.latestPrompt).toBe('新问题：优化构建速度');
+    expect(p2.pane.hasReplyForLatestPrompt).toBe(false);
+    expect(p2.pane.currentProgress).toBe('• Explored package.json\n• Ran pnpm build');
+
+    // Output settles after silenceThresholdMs -> completed with new reply
+    const p3 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'claude',
+      conversationId: null,
+      plainCapture: '❯ 新问题：优化构建速度\n构建速度已提升 40%。\n❯ ',
+      native: null,
+      prev: p2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 3000,
+      now: 3000,
+    });
+    const p4 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'claude',
+      conversationId: null,
+      plainCapture: '❯ 新问题：优化构建速度\n构建速度已提升 40%。\n❯ ',
+      native: null,
+      prev: p3.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 3000,
+      now: 6500,
+    });
+
+    expect(p4.pane.status).toBe('completed');
+    expect(p4.pane.latestPrompt).toBe('新问题：优化构建速度');
+    expect(p4.pane.hasReplyForLatestPrompt).toBe(true);
+    expect(p4.pane.latestReply?.preview).toContain('构建速度已提升 40%。');
+    expect(p4.pane.currentProgress).toBeNull();
+  });
+});

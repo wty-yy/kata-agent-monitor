@@ -1,0 +1,1802 @@
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import clsx from 'clsx';
+import ReactMarkdown, { type Components } from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import {
+  ArrowLeft,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  CircleDot,
+  Clock,
+  Copy,
+  Edit3,
+  Folder,
+  LayoutGrid,
+  PanelRightClose,
+  PanelRightOpen,
+  Pin,
+  Radio,
+  Sparkles,
+  Target,
+  TerminalSquare,
+  Trash2,
+  X,
+} from 'lucide-react';
+import type { PaneInfo } from '@agent-monitor/shared';
+import type { TerminalThemeMode } from '../utils/ansi';
+import { api } from '../utils/api';
+import { formatRelativeTime, getGoalModeLabel, getPaneDisplayTitle, shortenPath } from '../utils/format';
+import { localizeHostName, localizeServerText } from '../i18n';
+import { useI18n } from '../hooks/useI18n';
+import { AgentBadge, GoalChecklistView, StatusLamp } from './StatusPrimitives';
+import {
+  SinglePaneTerminalView,
+  type SinglePaneContentSize,
+} from './SinglePaneTerminalView';
+import { InteractiveTerminalView } from './InteractiveTerminalView';
+import { FeishuConversationView } from './FeishuConversationView';
+import {
+  clampTerminalFontSize,
+  getDefaultTerminalFontSize,
+  getTerminalFontAutoFitStorageKey,
+  getTerminalFontStorageKey,
+  readStoredTerminalFontAutoFit,
+  readStoredTerminalFontSize,
+  type TerminalFontSize,
+  type TerminalFontSizeSetter,
+} from './TerminalToolbarControls';
+import { ConfirmDialog } from './ConfirmDialog';
+
+const SIDE_READER_STORAGE_KEY = 'am-side-reader-collapsed-v1';
+const SIDE_READER_WIDTH_STORAGE_KEY = 'am-side-reader-width-v1';
+const AUTO_ZOOM_ON_OPEN_STORAGE_KEY = 'am-auto-zoom-on-open-v1';
+const MIN_SIDE_READER_PX = 340;
+const SIDE_GAP_PX = 10;
+const SIDE_SPLITTER_PX = 12;
+
+function readStoredAutoZoomOnOpen(): boolean {
+  try {
+    return localStorage.getItem(AUTO_ZOOM_ON_OPEN_STORAGE_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+function readStoredSideReaderCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDE_READER_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function readStoredSideReaderWidth(): number | null {
+  try {
+    const raw = localStorage.getItem(SIDE_READER_WIDTH_STORAGE_KEY);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed) && parsed >= MIN_SIDE_READER_PX) {
+        return Math.round(parsed);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function writeStoredSideReaderWidth(width: number | null): void {
+  try {
+    if (width === null) {
+      localStorage.removeItem(SIDE_READER_WIDTH_STORAGE_KEY);
+    } else {
+      localStorage.setItem(SIDE_READER_WIDTH_STORAGE_KEY, String(Math.round(width)));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+const REPLY_REMARK_PLUGINS = [remarkGfm];
+
+const ReplyMarkdownTable: NonNullable<Components['table']> = ({ children, ...props }) => (
+  <div className="my-2.5 w-full overflow-x-auto rounded-md border border-[var(--border-subtle)]">
+    <table {...props}>{children}</table>
+  </div>
+);
+
+const ReplyMarkdownLink: NonNullable<Components['a']> = ({ href, children, ...props }) =>
+  href && /^https?:\/\//i.test(href) ? (
+    <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
+      {children}
+    </a>
+  ) : (
+    <span className="font-mono-code text-[12px] text-[var(--color-cyan)]">{children}</span>
+  );
+
+const REPLY_MARKDOWN_COMPONENTS: Components = {
+  table: ReplyMarkdownTable,
+  a: ReplyMarkdownLink,
+};
+
+const ReplyMarkdownBody = memo(function ReplyMarkdownBody({
+  format,
+  body,
+}: {
+  format: 'markdown' | 'plain' | string;
+  body: string;
+}) {
+  if (format === 'markdown') {
+    return (
+      <div className="am-markdown">
+        <ReactMarkdown
+          remarkPlugins={REPLY_REMARK_PLUGINS}
+          components={REPLY_MARKDOWN_COMPONENTS}
+        >
+          {body}
+        </ReactMarkdown>
+      </div>
+    );
+  }
+  return (
+    <pre className="m-0 whitespace-pre-wrap break-words font-mono-code text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+      {body}
+    </pre>
+  );
+});
+
+interface PaneWorkspaceProps {
+  pane: PaneInfo;
+  autoMarkReadDelayMs: number;
+  holdUnread?: boolean;
+  resolvedTheme: 'dark' | 'light';
+  keepTerminalDark: boolean;
+  terminalTheme: TerminalThemeMode;
+  onSetKeepTerminalDark: (keep: boolean) => void;
+  onSetRead: (paneKey: string, unread: boolean) => void;
+  onSetPin: (paneKey: string, pinned: boolean) => void;
+  onUpdateAlias: (paneKey: string, customAlias: string | null) => void;
+  onKillPane: (paneKey: string) => Promise<void>;
+  onRefreshCapture: (paneKey: string) => void;
+  onErrorToast: (msg: string) => void;
+  onBackToOverview?: () => void;
+  siblingPanes?: PaneInfo[];
+  localSessionNames?: string[];
+  onSelectPane?: (paneKey: string) => void;
+  isMobile: boolean;
+  onBackMobile?: () => void;
+}
+
+export function PaneWorkspace({
+  pane,
+  autoMarkReadDelayMs,
+  holdUnread = false,
+  resolvedTheme,
+  keepTerminalDark,
+  terminalTheme,
+  onSetKeepTerminalDark,
+  onSetRead,
+  onSetPin,
+  onUpdateAlias,
+  onKillPane,
+  onErrorToast,
+  onBackToOverview,
+  siblingPanes,
+  localSessionNames = [],
+  onSelectPane,
+  isMobile,
+  onBackMobile,
+}: PaneWorkspaceProps) {
+  const { locale, t } = useI18n();
+  const isFeishu = pane.sourceKind === 'feishu';
+  // Default to Single-Pane interactive xterm.js (shows ONLY this pane, never sibling splits or resize side effects!)
+  // Secondary 'window' mode attaches full tmux window PTY when desired.
+  const [mode, setMode] = useState<'pane' | 'window'>('pane');
+  const [fontSize, setFontSizeState] = useState<TerminalFontSize>(() =>
+    readStoredTerminalFontSize(isMobile),
+  );
+  const [fontAutoFit, setFontAutoFitState] = useState<boolean>(() =>
+    readStoredTerminalFontAutoFit(isMobile),
+  );
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fullscreenViewport, setFullscreenViewport] = useState<{
+    top: number;
+    height: number;
+  } | null>(null);
+  const enteredNativeFullscreenRef = useRef(false);
+  // Default Latest Reply & Goal Checklist collapsed so the full terminal claims ~80% vertical space cleanly
+  const [replyOpen, setReplyOpen] = useState(false);
+  const [goalExpanded, setGoalExpanded] = useState(false);
+  const [copiedReply, setCopiedReply] = useState(false);
+  const [lazyFullReply, setLazyFullReply] = useState<{ cacheKey: string; fullText: string } | null>(
+    null,
+  );
+  const [zoomBusy, setZoomBusy] = useState(false);
+  const [sideReaderCollapsed, setSideReaderCollapsed] = useState<boolean>(
+    readStoredSideReaderCollapsed,
+  );
+  const [customSideReaderWidthPx, setCustomSideReaderWidthPx] = useState<number | null>(
+    readStoredSideReaderWidth,
+  );
+  const [resizingSideReader, setResizingSideReader] = useState(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const [wellSize, setWellSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
+  const [measuredSize, setMeasuredSize] = useState<SinglePaneContentSize | null>(null);
+  const wellRef = useRef<HTMLDivElement | null>(null);
+
+  // Inline custom alias editing
+  const [editingAlias, setEditingAlias] = useState(false);
+  const [aliasDraft, setAliasDraft] = useState('');
+  const aliasInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Auto-mark-read countdown state
+  const [autoReadSecondsLeft, setAutoReadSecondsLeft] = useState<number | null>(null);
+  const holdUnreadPaneRef = useRef<string | null>(null);
+  const onSetReadRef = useRef(onSetRead);
+  onSetReadRef.current = onSetRead;
+
+  // Kill confirmation dialog
+  const [killConfirmOpen, setKillConfirmOpen] = useState(false);
+  const [killing, setKilling] = useState(false);
+
+  // Default-on auto-zoom tracking (restores original split when leaving if WE zoomed this window)
+  const autoZoomedWindowRef = useRef<{ paneKey: string; windowKey: string } | null>(null);
+  const manualUnzoomedKeyRef = useRef<string | null>(null);
+  const [manualUnzoomedKey, setManualUnzoomedKey] = useState<string | null>(null);
+  const [zoomReadyPaneKey, setZoomReadyPaneKey] = useState<string | null>(null);
+  const isMountedRef = useRef(true);
+  const currentPaneMetaRef = useRef({
+    key: pane.key,
+    windowKey: `${pane.hostId}::${pane.windowId}`,
+    windowPaneCount: pane.windowPaneCount ?? 1,
+    windowZoomed: Boolean(pane.windowZoomed),
+    active: Boolean(pane.active),
+    isFeishu,
+  });
+  currentPaneMetaRef.current = {
+    key: pane.key,
+    windowKey: `${pane.hostId}::${pane.windowId}`,
+    windowPaneCount: pane.windowPaneCount ?? 1,
+    windowZoomed: Boolean(pane.windowZoomed),
+    active: Boolean(pane.active),
+    isFeishu,
+  };
+
+  const restoreAutoZoomedWindow = useCallback((useKeepalive = false) => {
+    const leaving = autoZoomedWindowRef.current;
+    if (!leaving) return;
+    autoZoomedWindowRef.current = null;
+    void api
+      .toggleZoomPane(leaving.paneKey, false, useKeepalive ? { keepalive: true } : undefined)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    setFontSizeState(readStoredTerminalFontSize(isMobile));
+    setFontAutoFitState(readStoredTerminalFontAutoFit(isMobile));
+  }, [isMobile]);
+
+  const setFontSize: TerminalFontSizeSetter = useCallback(
+    (next) => {
+      const defaultSize = getDefaultTerminalFontSize(isMobile);
+      const storageKey = getTerminalFontStorageKey(isMobile);
+      const autoFitKey = getTerminalFontAutoFitStorageKey(isMobile);
+      setFontAutoFitState(false);
+      try {
+        localStorage.setItem(autoFitKey, '0');
+      } catch {
+        // ignore
+      }
+      setFontSizeState((prev) => {
+        const resolved = clampTerminalFontSize(
+          typeof next === 'function' ? next(prev) : next,
+          defaultSize,
+        );
+        try {
+          localStorage.setItem(storageKey, String(resolved));
+        } catch {
+          // ignore
+        }
+        return resolved;
+      });
+    },
+    [isMobile],
+  );
+
+  const resetFontAutoFit = useCallback(() => {
+    const defaultSize = getDefaultTerminalFontSize(isMobile);
+    const storageKey = getTerminalFontStorageKey(isMobile);
+    const autoFitKey = getTerminalFontAutoFitStorageKey(isMobile);
+    setFontAutoFitState(true);
+    setFontSizeState(defaultSize);
+    try {
+      localStorage.setItem(autoFitKey, '1');
+      localStorage.setItem(storageKey, String(defaultSize));
+    } catch {
+      // ignore
+    }
+  }, [isMobile]);
+
+  // Reset per-pane transient UI when switching panes (keep user's preferred terminal mode!)
+  useEffect(() => {
+    setEditingAlias(false);
+    setKillConfirmOpen(false);
+    holdUnreadPaneRef.current = null;
+    setReplyOpen(false);
+    setGoalExpanded(false);
+    setMeasuredSize(null);
+  }, [pane.key]);
+
+  // Measure terminal well inner width & height so narrow split panes dock the Markdown reader cleanly
+  // and short alt-screen TUI panes hug their exact row height with zero bottom void
+  useEffect(() => {
+    const el = wellRef.current;
+    if (!el || isMobile) {
+      setWellSize({ width: 0, height: 0 });
+      return;
+    }
+    const updateSize = (nextW: number, nextH: number) => {
+      const rw = Math.round(nextW);
+      const rh = Math.round(nextH);
+      setWellSize((prev) =>
+        Math.abs(prev.width - rw) >= 2 || Math.abs(prev.height - rh) >= 2
+          ? { width: rw, height: rh }
+          : prev,
+      );
+    };
+    const cs = window.getComputedStyle(el);
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+    updateSize(Math.max(0, el.clientWidth - padX), Math.max(0, el.clientHeight - padY));
+
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      updateSize(entry.contentRect.width, entry.contentRect.height);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [isMobile]);
+
+  const setSideReaderCollapsedPersisted = useCallback((collapsed: boolean) => {
+    setSideReaderCollapsed(collapsed);
+    try {
+      localStorage.setItem(SIDE_READER_STORAGE_KEY, collapsed ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const toggleSideReader = useCallback(() => {
+    setSideReaderCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SIDE_READER_STORAGE_KEY, next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    const onPageHide = () => {
+      restoreAutoZoomedWindow(true);
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      isMountedRef.current = false;
+      window.removeEventListener('pagehide', onPageHide);
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+      restoreAutoZoomedWindow(false);
+    };
+  }, [restoreAutoZoomedWindow]);
+
+  // Auto-zoom multi-pane windows on open by default (persisted in `am-auto-zoom-on-open-v1`, default true)
+  // and cleanly restore the original split when switching windows or leaving PaneWorkspace
+  useEffect(() => {
+    const {
+      key: targetPaneKey,
+      windowKey: targetWindowKey,
+      windowPaneCount,
+      windowZoomed,
+      isFeishu: targetIsFeishu,
+    } = currentPaneMetaRef.current;
+
+    if (manualUnzoomedKeyRef.current && manualUnzoomedKeyRef.current !== targetPaneKey) {
+      manualUnzoomedKeyRef.current = null;
+      setManualUnzoomedKey(null);
+    }
+
+    if (
+      autoZoomedWindowRef.current &&
+      autoZoomedWindowRef.current.windowKey !== targetWindowKey
+    ) {
+      restoreAutoZoomedWindow(false);
+    }
+
+    if (
+      targetIsFeishu ||
+      windowPaneCount <= 1 ||
+      !readStoredAutoZoomOnOpen() ||
+      manualUnzoomedKeyRef.current === targetPaneKey
+    ) {
+      setZoomReadyPaneKey(targetPaneKey);
+      return;
+    }
+
+    const carryingSameWindow = autoZoomedWindowRef.current?.windowKey === targetWindowKey;
+    const wasOriginallyZoomed = !carryingSameWindow && windowZoomed;
+
+    let cancelled = false;
+    void api
+      .toggleZoomPane(targetPaneKey, true)
+      .then((res) => {
+        const didChange = Boolean(res?.changed);
+        if (cancelled || !isMountedRef.current) {
+          if (!wasOriginallyZoomed && didChange) {
+            const stillInSameWindow =
+              isMountedRef.current &&
+              currentPaneMetaRef.current.windowKey === targetWindowKey;
+            if (!stillInSameWindow) {
+              void api.toggleZoomPane(targetPaneKey, false).catch(() => {});
+            } else if (manualUnzoomedKeyRef.current !== targetPaneKey) {
+              autoZoomedWindowRef.current = {
+                paneKey: currentPaneMetaRef.current.key,
+                windowKey: targetWindowKey,
+              };
+            }
+          }
+          return;
+        }
+
+        if (manualUnzoomedKeyRef.current === targetPaneKey) {
+          if (!wasOriginallyZoomed && didChange) {
+            void api.toggleZoomPane(targetPaneKey, false).catch(() => {});
+          }
+          setZoomReadyPaneKey(targetPaneKey);
+          return;
+        }
+
+        if (carryingSameWindow || (!wasOriginallyZoomed && didChange)) {
+          autoZoomedWindowRef.current = {
+            paneKey: targetPaneKey,
+            windowKey: targetWindowKey,
+          };
+        }
+        setZoomReadyPaneKey(targetPaneKey);
+      })
+      .catch(() => {
+        // Best-effort auto-zoom; never block terminal viewing
+        if (!cancelled && isMountedRef.current) {
+          setZoomReadyPaneKey(targetPaneKey);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [pane.key, restoreAutoZoomedWindow]);
+
+  useEffect(() => {
+    if (editingAlias) {
+      aliasInputRef.current?.focus();
+      aliasInputRef.current?.select();
+    }
+  }, [editingAlias]);
+
+  // Auto-Mark-Read when viewing an unread pane (instant when delay <= 0, countdown when > 0)
+  useEffect(() => {
+    if (!pane.unread) {
+      setAutoReadSecondsLeft(null);
+      return;
+    }
+    if (holdUnread || holdUnreadPaneRef.current === pane.key) {
+      setAutoReadSecondsLeft(null);
+      return;
+    }
+    if (autoMarkReadDelayMs <= 0) {
+      setAutoReadSecondsLeft(null);
+      onSetReadRef.current(pane.key, false);
+      return;
+    }
+
+    const totalSec = Math.max(1, Math.ceil(autoMarkReadDelayMs / 1000));
+    setAutoReadSecondsLeft(totalSec);
+
+    const startTime = Date.now();
+    const tick = window.setInterval(() => {
+      const elapsed = Date.now() - startTime;
+      const remainingMs = autoMarkReadDelayMs - elapsed;
+      if (remainingMs <= 0) {
+        window.clearInterval(tick);
+        setAutoReadSecondsLeft(null);
+        if (holdUnreadPaneRef.current !== pane.key) {
+          onSetReadRef.current(pane.key, false);
+        }
+      } else {
+        setAutoReadSecondsLeft(Math.ceil(remainingMs / 1000));
+      }
+    }, 250);
+
+    return () => {
+      window.clearInterval(tick);
+      setAutoReadSecondsLeft(null);
+    };
+  }, [pane.key, pane.unread, autoMarkReadDelayMs, holdUnread]);
+
+  const cancelAutoMarkRead = useCallback(() => {
+    holdUnreadPaneRef.current = pane.key;
+    setAutoReadSecondsLeft(null);
+  }, [pane.key]);
+
+  const exitNativeFullscreen = useCallback(() => {
+    if (typeof document === 'undefined') return;
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    if (doc.fullscreenElement || doc.webkitFullscreenElement) {
+      try {
+        const res = doc.exitFullscreen ? doc.exitFullscreen() : doc.webkitExitFullscreen?.();
+        if (res && typeof (res as Promise<void>).catch === 'function') {
+          (res as Promise<void>).catch(() => {});
+        }
+      } catch {
+        // ignore unsupported browser errors
+      }
+    }
+    enteredNativeFullscreenRef.current = false;
+  }, []);
+
+  const toggleFullscreen = useCallback(() => {
+    setIsFullscreen((prev) => {
+      const next = !prev;
+      if (next) {
+        // Only request the browser's native Fullscreen API on pure-touch mobile devices (to hide
+        // the mobile address bar). On desktop / hardware-keyboard devices, browsers forcibly bind
+        // Esc to exit native fullscreen — breaking Vim / agy / claude Esc workflows — whereas our
+        // CSS viewport fullscreen already fills 100% of the window and lets Esc reach the terminal.
+        const isPureTouchMobile =
+          isMobile &&
+          typeof window !== 'undefined' &&
+          typeof window.matchMedia === 'function' &&
+          window.matchMedia('(pointer: coarse)').matches &&
+          !window.matchMedia('(any-pointer: fine)').matches;
+        if (isPureTouchMobile && typeof document !== 'undefined') {
+          const el = document.documentElement as HTMLElement & {
+            webkitRequestFullscreen?: () => Promise<void> | void;
+          };
+          try {
+            const req = el.requestFullscreen
+              ? el.requestFullscreen()
+              : el.webkitRequestFullscreen?.();
+            if (req && typeof (req as Promise<void>).then === 'function') {
+              (req as Promise<void>)
+                .then(() => {
+                  enteredNativeFullscreenRef.current = true;
+                })
+                .catch(() => {
+                  // CSS immersive fullscreen stays active when native API is unavailable (e.g. iOS Safari)
+                  enteredNativeFullscreenRef.current = false;
+                });
+            }
+          } catch {
+            enteredNativeFullscreenRef.current = false;
+          }
+        }
+      } else {
+        exitNativeFullscreen();
+      }
+      return next;
+    });
+  }, [exitNativeFullscreen, isMobile]);
+
+  // Sync state when user exits native browser fullscreen via Back gesture or Esc
+  useEffect(() => {
+    const onFsChange = () => {
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      const nativeActive = Boolean(doc.fullscreenElement || doc.webkitFullscreenElement);
+      if (nativeActive) {
+        enteredNativeFullscreenRef.current = true;
+      } else if (enteredNativeFullscreenRef.current) {
+        enteredNativeFullscreenRef.current = false;
+        setIsFullscreen(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      exitNativeFullscreen();
+    };
+  }, [exitNativeFullscreen]);
+
+  // Keep fullscreen terminal dynamically fitted above the mobile soft keyboard via visualViewport
+  useEffect(() => {
+    if (!isFullscreen || typeof window === 'undefined' || !window.visualViewport) {
+      setFullscreenViewport(null);
+      return;
+    }
+    const vv = window.visualViewport;
+    const syncViewport = () => {
+      const nextTop = Math.max(0, Math.round(vv.offsetTop));
+      const nextHeight = Math.max(180, Math.round(vv.height));
+      setFullscreenViewport((prev) =>
+        prev && prev.top === nextTop && prev.height === nextHeight
+          ? prev
+          : { top: nextTop, height: nextHeight },
+      );
+    };
+    syncViewport();
+    vv.addEventListener('resize', syncViewport);
+    vv.addEventListener('scroll', syncViewport);
+    return () => {
+      vv.removeEventListener('resize', syncViewport);
+      vv.removeEventListener('scroll', syncViewport);
+    };
+  }, [isFullscreen]);
+
+  const handleToggleRead = useCallback(() => {
+    if (!pane.unread) {
+      holdUnreadPaneRef.current = pane.key;
+      setAutoReadSecondsLeft(null);
+      onSetRead(pane.key, true);
+    } else {
+      holdUnreadPaneRef.current = null;
+      setAutoReadSecondsLeft(null);
+      onSetRead(pane.key, false);
+    }
+  }, [onSetRead, pane.key, pane.unread]);
+
+  const handleToggleZoom = useCallback(async () => {
+    const targetWindowKey = `${pane.hostId}::${pane.windowId}`;
+    const isCurrentlyZoomedHere = Boolean(pane.windowZoomed && pane.active);
+    const nextZoomed = !isCurrentlyZoomedHere;
+    setZoomBusy(true);
+    try {
+      if (!nextZoomed) {
+        manualUnzoomedKeyRef.current = pane.key;
+        setManualUnzoomedKey(pane.key);
+        if (autoZoomedWindowRef.current?.windowKey === targetWindowKey) {
+          autoZoomedWindowRef.current = null;
+        }
+        await api.toggleZoomPane(pane.key, false);
+      } else {
+        if (manualUnzoomedKeyRef.current === pane.key) {
+          manualUnzoomedKeyRef.current = null;
+          setManualUnzoomedKey(null);
+        }
+        await api.toggleZoomPane(pane.key, true);
+        setZoomReadyPaneKey(pane.key);
+      }
+    } catch (err) {
+      onErrorToast(err instanceof Error ? err.message : t('workspace.toggleZoomFailed'));
+    } finally {
+      setZoomBusy(false);
+    }
+  }, [onErrorToast, pane.active, pane.hostId, pane.key, pane.windowId, pane.windowZoomed, t]);
+
+  const startEditAlias = () => {
+    setAliasDraft(pane.customAlias ?? '');
+    setEditingAlias(true);
+  };
+
+  const commitAlias = () => {
+    setEditingAlias(false);
+    const trimmed = aliasDraft.trim();
+    const next = trimmed.length > 0 ? trimmed : null;
+    if (next !== (pane.customAlias ?? null)) {
+      onUpdateAlias(pane.key, next);
+    }
+  };
+
+  const replyCacheKey = pane.latestReply
+    ? `${pane.key}:${pane.latestReply.capturedAt}:${pane.latestReply.preview.length}`
+    : null;
+  const resolvedLazyFullText =
+    replyCacheKey && lazyFullReply?.cacheKey === replyCacheKey ? lazyFullReply.fullText : '';
+
+  const handleCopyReply = async () => {
+    let content =
+      pane.latestReply?.fullText || resolvedLazyFullText || pane.latestReply?.preview || '';
+    if (pane.latestReply?.hasFullText && !pane.latestReply.fullText && !resolvedLazyFullText) {
+      try {
+        const res = await api.getPaneReply(pane.key);
+        const fetched = res.latestReply?.fullText || '';
+        if (fetched && replyCacheKey) {
+          setLazyFullReply({ cacheKey: replyCacheKey, fullText: fetched });
+          content = fetched;
+        }
+      } catch {
+        // Fallback cleanly to preview if reply fetch fails
+      }
+    }
+    if (!content) return;
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopiedReply(true);
+      window.setTimeout(() => setCopiedReply(false), 1600);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleConfirmKill = async () => {
+    setKilling(true);
+    try {
+      await onKillPane(pane.key);
+      setKillConfirmOpen(false);
+    } catch (err) {
+      onErrorToast(err instanceof Error ? err.message : t('workspace.killPaneFailed'));
+    } finally {
+      setKilling(false);
+    }
+  };
+
+  const displayTitle = getPaneDisplayTitle(pane);
+  const localizedHostName = localizeHostName(pane.hostName, pane.hostId === 'local', locale);
+  const replyBody =
+    pane.latestReply?.fullText || resolvedLazyFullText || pane.latestReply?.preview || '';
+  const hasReply = Boolean(pane.latestReply && replyBody);
+  const goalProgress = pane.goalProgress ?? null;
+  const hasGoalInfo = Boolean(goalProgress && (goalProgress.active || goalProgress.totalSteps > 0));
+
+  const wellWidth = wellSize.width;
+  const wellHeight = wellSize.height;
+
+  // Suppress intermediate narrow/short layout while auto-zoom is preparing so we jump straight
+  // into the zoomed full-width terminal without a visible "small -> stretch wide/tall" flash!
+  const isThisPaneZoomed = Boolean(pane.windowZoomed && pane.active);
+  const willAutoZoom =
+    !isMobile &&
+    mode === 'pane' &&
+    (pane.windowPaneCount ?? 1) > 1 &&
+    readStoredAutoZoomOnOpen() &&
+    manualUnzoomedKey !== pane.key;
+  const isPreparingZoom = willAutoZoom && !isThisPaneZoomed && zoomReadyPaneKey !== pane.key;
+  const awaitingZoomedFrame = willAutoZoom && measuredSize === null;
+
+  // Snug alt-screen height so short TUI panes (e.g. 29 rows in 4-pane splits) hug their exact rows
+  // with zero dead black void below `-- INSERT --`
+  const isSnugAltScreen =
+    !isFullscreen &&
+    !isMobile &&
+    !isPreparingZoom &&
+    !awaitingZoomedFrame &&
+    mode === 'pane' &&
+    Boolean(measuredSize?.alternateOn) &&
+    wellHeight > 0 &&
+    measuredSize !== null &&
+    measuredSize.heightPx < wellHeight - 28;
+  const terminalSnugHeightPx = isSnugAltScreen && measuredSize ? measuredSize.heightPx : null;
+  const verticalSlackPx =
+    terminalSnugHeightPx !== null ? Math.max(0, wellHeight - terminalSnugHeightPx - SIDE_GAP_PX) : 0;
+
+  const showBottomGoalCard =
+    isSnugAltScreen && hasGoalInfo && Boolean(goalProgress) && verticalSlackPx >= 110;
+  const showBottomSiblingCard =
+    isSnugAltScreen &&
+    Boolean(siblingPanes && siblingPanes.length > 1 && onSelectPane) &&
+    verticalSlackPx >= 56;
+  const showBottomDock = showBottomGoalCard || showBottomSiblingCard;
+
+  // Adaptive right-side companion reader when single-pane terminal leaves genuine >= 340px right slack
+  // Auto-fit default NEVER clamps terminalDockedWidthPx below contentTermWidthPx (prevents squeezing/clipping);
+  // optional user drag override in `am-side-reader-width-v1` respects minimum terminal width & MIN_SIDE_READER_PX.
+  const effectivePrefFontSize = fontAutoFit ? getDefaultTerminalFontSize(isMobile) : fontSize;
+  const estimatedTermWidthPx =
+    Math.ceil(Math.max(40, pane.width || 100) * effectivePrefFontSize * 0.63) + 62;
+  const contentTermWidthPx = measuredSize?.widthPx ?? estimatedTermWidthPx;
+  const hasSideReaderContent = hasReply || (hasGoalInfo && !showBottomGoalCard);
+  const availableSlackPx = wellWidth > 0 ? wellWidth - contentTermWidthPx - SIDE_SPLITTER_PX : 0;
+  const canDockSideReader =
+    !isFullscreen &&
+    !isMobile &&
+    !isPreparingZoom &&
+    !awaitingZoomedFrame &&
+    mode === 'pane' &&
+    hasSideReaderContent &&
+    availableSlackPx >= MIN_SIDE_READER_PX;
+  const showSideReader = canDockSideReader && !sideReaderCollapsed;
+
+  // Lazily fetch full Markdown reply text ONLY when the reader drawer/panel is actually visible
+  const needsLazyFullReply = Boolean(
+    pane.latestReply?.hasFullText &&
+      !pane.latestReply.fullText &&
+      replyCacheKey &&
+      lazyFullReply?.cacheKey !== replyCacheKey &&
+      (showSideReader || replyOpen),
+  );
+
+  useEffect(() => {
+    if (!needsLazyFullReply || !replyCacheKey) return;
+    let cancelled = false;
+    api
+      .getPaneReply(pane.key)
+      .then((res) => {
+        if (cancelled) return;
+        const fetched = res.latestReply?.fullText || '';
+        if (fetched) {
+          setLazyFullReply({ cacheKey: replyCacheKey, fullText: fetched });
+        }
+      })
+      .catch(() => {
+        // Keep preview visible on transient error
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [needsLazyFullReply, pane.key, replyCacheKey]);
+
+  const minResizableTermWidthPx = Math.min(
+    contentTermWidthPx,
+    Math.max(420, Math.round(contentTermWidthPx * 0.65)),
+  );
+  const maxSideReaderWidthPx = Math.max(
+    MIN_SIDE_READER_PX,
+    wellWidth - SIDE_SPLITTER_PX - minResizableTermWidthPx,
+  );
+  const terminalDockedWidthPx = showSideReader
+    ? customSideReaderWidthPx !== null
+      ? Math.max(
+          minResizableTermWidthPx,
+          wellWidth -
+            SIDE_SPLITTER_PX -
+            Math.max(MIN_SIDE_READER_PX, Math.min(maxSideReaderWidthPx, customSideReaderWidthPx)),
+        )
+      : contentTermWidthPx
+    : null;
+
+  const handleStartResizeSideReader = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!showSideReader || wellWidth <= 0) return;
+      e.preventDefault();
+      dragCleanupRef.current?.();
+
+      const startX = e.clientX;
+      const startLeftWidth = terminalDockedWidthPx ?? contentTermWidthPx;
+      const startRightWidth = Math.max(
+        MIN_SIDE_READER_PX,
+        wellWidth - SIDE_SPLITTER_PX - startLeftWidth,
+      );
+      let latestReaderWidth = startRightWidth;
+      let didDrag = false;
+
+      setResizingSideReader(true);
+      const prevCursor = document.body.style.cursor;
+      const prevUserSelect = document.body.style.userSelect;
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+
+      const onMouseMove = (ev: MouseEvent) => {
+        const deltaX = ev.clientX - startX;
+        if (!didDrag && Math.abs(deltaX) < 2) return;
+        didDrag = true;
+        const clamped = Math.round(
+          Math.max(MIN_SIDE_READER_PX, Math.min(maxSideReaderWidthPx, startRightWidth - deltaX)),
+        );
+        latestReaderWidth = clamped;
+        setCustomSideReaderWidthPx(clamped);
+      };
+
+      const finishDrag = () => {
+        window.removeEventListener('mousemove', onMouseMove);
+        window.removeEventListener('mouseup', finishDrag);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevUserSelect;
+        setResizingSideReader(false);
+        if (didDrag) {
+          writeStoredSideReaderWidth(latestReaderWidth);
+        }
+        dragCleanupRef.current = null;
+      };
+
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', finishDrag);
+      dragCleanupRef.current = () => {
+        window.removeEventListener('mousemove', onMouseMove);
+        window.removeEventListener('mouseup', finishDrag);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevUserSelect;
+        setResizingSideReader(false);
+      };
+    },
+    [contentTermWidthPx, maxSideReaderWidthPx, showSideReader, terminalDockedWidthPx, wellWidth],
+  );
+
+  const handleResetSideReaderWidth = useCallback(() => {
+    setCustomSideReaderWidthPx(null);
+    writeStoredSideReaderWidth(null);
+  }, []);
+
+  return (
+    <main
+      className={clsx(
+        'flex min-h-0 flex-1 flex-col overflow-hidden',
+        isMobile ? 'bg-[var(--bg-surface-1)]' : 'am-panel',
+      )}
+    >
+      {/* Distinct Framed Header Strip */}
+      <div className="shrink-0 border-b border-[var(--border-panel)] bg-[var(--bg-header-strip)] px-3 py-1.5 sm:px-4 sm:py-2.5">
+        <div className="flex flex-col items-stretch gap-1.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-2">
+          {/* Left: Back button (desktop overview / mobile list) + Editable Title + Status + Breadcrumb */}
+          <div className="flex min-w-0 flex-1 items-start gap-2.5 sm:items-center">
+            {isMobile && onBackMobile ? (
+              <button
+                type="button"
+                onClick={onBackMobile}
+                className="group mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--text-secondary)] transition-all duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.95] sm:mt-0 sm:h-8 sm:w-8"
+                aria-label={t('workspace.backList')}
+              >
+                <ArrowLeft className="h-4 w-4 transition-transform duration-150 group-hover:-translate-x-0.5" />
+              </button>
+            ) : (
+              !isMobile &&
+              onBackToOverview && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    restoreAutoZoomedWindow(false);
+                    onBackToOverview();
+                  }}
+                  data-back-to-overview="true"
+                  className="group flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-panel)] bg-[var(--bg-surface-1)] text-[var(--text-secondary)] transition-all duration-150 hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] hover:shadow-xs active:scale-[0.95]"
+                  title={t('workspace.backOverview')}
+                  aria-label={t('workspace.backOverview')}
+                >
+                  <ArrowLeft
+                    className="h-4 w-4 transition-transform duration-150 group-hover:-translate-x-0.5"
+                    strokeWidth={1.85}
+                  />
+                </button>
+              )
+            )}
+
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                {editingAlias ? (
+                  <div className="flex items-center gap-1">
+                    <input
+                      ref={aliasInputRef}
+                      type="text"
+                      value={aliasDraft}
+                      onChange={(e) => setAliasDraft(e.target.value)}
+                      onBlur={commitAlias}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          commitAlias();
+                        } else if (e.key === 'Escape') {
+                          setEditingAlias(false);
+                        }
+                      }}
+                      placeholder={t('workspace.aliasPlaceholder')}
+                      className="h-7 w-52 max-w-[68vw] rounded border border-[var(--color-accent)] bg-[var(--bg-surface-1)] px-2 text-[13px] font-medium text-[var(--text-primary)] focus:outline-none sm:w-64"
+                    />
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={commitAlias}
+                      className="flex h-7 w-7 items-center justify-center rounded bg-[var(--bg-accent-tint)] text-[var(--color-accent)]"
+                      aria-label={t('workspace.saveAlias')}
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => setEditingAlias(false)}
+                      className="flex h-7 w-7 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+                      aria-label={t('workspace.cancelEdit')}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={startEditAlias}
+                    className="group flex min-w-0 max-w-full items-center gap-1.5 rounded px-1 py-0.5 text-left hover:bg-[var(--bg-hover)]"
+                    title={t('workspace.editAliasTitle')}
+                  >
+                    <h1 className="truncate text-[14px] font-semibold text-[var(--text-primary)]">
+                      {displayTitle}
+                    </h1>
+                    <Edit3 className="h-3 w-3 shrink-0 text-[var(--text-muted)] opacity-60 group-hover:opacity-100" />
+                  </button>
+                )}
+
+                <StatusLamp status={pane.status} unread={pane.unread} showLabel compact />
+
+                {autoReadSecondsLeft !== null && pane.unread && (
+                  <button
+                    type="button"
+                    onClick={cancelAutoMarkRead}
+                    className="inline-flex h-5 items-center gap-1 rounded border border-[var(--border-completed)] bg-[var(--bg-completed-tint)] px-2 text-[11px] font-medium whitespace-nowrap text-[var(--color-completed)] tabular-nums hover:opacity-90"
+                    title={t('workspace.autoReadTitle')}
+                  >
+                    <span>{t('workspace.autoReadCountdown', { seconds: autoReadSecondsLeft })}</span>
+                    <span className="opacity-65">·</span>
+                    <span className="underline underline-offset-2">{t('workspace.keepUnread')}</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Compact Breadcrumb Metadata */}
+              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 pl-1 text-[11.5px] text-[var(--text-muted)] tabular-nums sm:gap-2">
+                <span className="font-medium text-[var(--text-secondary)]">{localizedHostName}</span>
+                <span>/</span>
+                {isFeishu ? (
+                  <>
+                    <span className="rounded border border-[var(--border-accent)]/40 bg-[var(--bg-accent-tint)] px-1.5 py-0.5 text-[10.5px] font-semibold text-[var(--color-accent)]">
+                      {t('common.feishuAgent')}
+                    </span>
+                    <span className="font-mono-code font-medium text-[var(--text-secondary)]">
+                      {pane.target}
+                    </span>
+                  </>
+                ) : (
+                  <span className="font-mono-code font-medium text-[var(--text-secondary)]">
+                    {pane.sessionName}:{pane.windowIndex}.{pane.paneIndex}
+                  </span>
+                )}
+                <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+                {!isFeishu && (pane.windowPaneCount ?? 1) > 1 && (
+                  <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                    {t('workspace.splitsCount', { count: pane.windowPaneCount ?? 1 })}
+                  </span>
+                )}
+                {pane.currentPath && (
+                  <span
+                    className="hidden min-w-0 items-center gap-1 truncate font-mono-code md:inline-flex"
+                    title={pane.currentPath}
+                  >
+                    <Folder className="h-3 w-3 shrink-0 opacity-70" />
+                    <span className="max-w-[260px] truncate">{shortenPath(pane.currentPath)}</span>
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Right Action Cluster */}
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 sm:justify-end sm:gap-2">
+            {/* Dual Mode Switch: Single-Pane xterm.js (Default) vs Full-Window PTY (tmux panes only) */}
+            {!isFeishu && (
+              <div
+                className="flex h-7 items-center rounded-lg border border-[var(--border-panel)] bg-[var(--bg-inset)] p-0.5 sm:h-8"
+                role="group"
+                aria-label={t('workspace.modeGroupAria')}
+              >
+                <button
+                  type="button"
+                  onClick={() => setMode('pane')}
+                  className={clsx(
+                    'relative inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 active:scale-[0.97] sm:h-7 sm:px-2.5 sm:text-[11.5px]',
+                    mode === 'pane'
+                      ? 'text-[var(--text-primary)]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]',
+                  )}
+                  title={t('workspace.modePaneTitle')}
+                >
+                  {mode === 'pane' && (
+                    <motion.span
+                      layoutId="am-pane-mode-pill"
+                      transition={{ type: 'spring', stiffness: 520, damping: 38 }}
+                      className="absolute inset-0 rounded-md bg-[var(--bg-surface-1)] shadow-xs"
+                    />
+                  )}
+                  <span className="relative z-10 inline-flex items-center gap-1.5">
+                    <TerminalSquare className="h-3.5 w-3.5" />
+                    <span>{t('workspace.modePane')}</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMode('window')}
+                  className={clsx(
+                    'relative inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 active:scale-[0.97] sm:h-7 sm:px-2.5 sm:text-[11.5px]',
+                    mode === 'window'
+                      ? 'text-[var(--text-primary)]'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]',
+                  )}
+                  title={t('workspace.modeWindowTitle')}
+                >
+                  {mode === 'window' && (
+                    <motion.span
+                      layoutId="am-pane-mode-pill"
+                      transition={{ type: 'spring', stiffness: 520, damping: 38 }}
+                      className="absolute inset-0 rounded-md bg-[var(--bg-surface-1)] shadow-xs"
+                    />
+                  )}
+                  <span className="relative z-10 inline-flex items-center gap-1.5">
+                    <Radio className="h-3.5 w-3.5" />
+                    <span>{t('workspace.modeWindow')}</span>
+                  </span>
+                </button>
+              </div>
+            )}
+
+            <div className="flex items-center gap-1.5">
+              {/* Goal / Step Progress Toggle Pill (tmux panes; Feishu renders goals inline) */}
+              {!isFeishu && hasGoalInfo && goalProgress && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (showBottomGoalCard) {
+                      const el = wellRef.current?.querySelector('[data-pane-bottom-goal="true"]');
+                      el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                    } else if (canDockSideReader) {
+                      setSideReaderCollapsedPersisted(false);
+                    } else {
+                      setGoalExpanded((v) => !v);
+                    }
+                  }}
+                  className={clsx(
+                    'inline-flex h-7 items-center gap-1.5 rounded-lg border px-2 text-[11px] font-medium whitespace-nowrap tabular-nums transition-all duration-150 hover:shadow-xs active:scale-[0.96] sm:h-8 sm:px-2.5 sm:text-[11.5px]',
+                    goalExpanded || showSideReader || showBottomGoalCard || goalProgress.active
+                      ? 'border-[var(--border-monitoring)] bg-[var(--bg-monitoring-tint)] text-[var(--color-monitoring)]'
+                      : 'border-[var(--border-panel)] bg-[var(--bg-surface-1)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]',
+                  )}
+                  title={
+                    showBottomGoalCard
+                      ? t('workspace.goalBottomTitle')
+                      : canDockSideReader
+                        ? t('workspace.goalSideTitle')
+                        : goalExpanded
+                          ? t('workspace.goalCollapseTitle')
+                          : t('workspace.goalExpandTitle')
+                  }
+                >
+                  <Target className="h-3.5 w-3.5" strokeWidth={1.8} />
+                  <span>
+                    {goalProgress.totalSteps > 0
+                      ? `${getGoalModeLabel(goalProgress.mode)} ${goalProgress.doneSteps}/${goalProgress.totalSteps}`
+                      : t('workspace.goalProgressLabel', { mode: getGoalModeLabel(goalProgress.mode) })}
+                  </span>
+                </button>
+              )}
+
+              {/* Adaptive Companion Split Toggle (narrow panes) vs Top Latest Reply Drawer Toggle (tmux panes only) */}
+              {!isFeishu &&
+                (canDockSideReader ? (
+                  <button
+                    type="button"
+                    onClick={toggleSideReader}
+                    data-toggle-side-reader="true"
+                    className={clsx(
+                      'inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11.5px] font-medium whitespace-nowrap transition-all duration-150 hover:shadow-xs active:scale-[0.96]',
+                      showSideReader
+                        ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--color-accent)]'
+                        : pane.unread
+                          ? 'border-[var(--border-completed)] bg-[var(--bg-completed-tint)] text-[var(--color-completed)]'
+                          : 'border-[var(--border-panel)] bg-[var(--bg-surface-1)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]',
+                    )}
+                    title={
+                      showSideReader
+                        ? t('workspace.sideReaderCollapseTitle')
+                        : t('workspace.sideReaderExpandTitle')
+                    }
+                  >
+                    {showSideReader ? (
+                      <PanelRightClose className="h-3.5 w-3.5" strokeWidth={1.8} />
+                    ) : (
+                      <PanelRightOpen className="h-3.5 w-3.5" strokeWidth={1.8} />
+                    )}
+                    <span>{showSideReader ? t('workspace.sideReaderCollapse') : t('workspace.sideReaderExpand')}</span>
+                  </button>
+                ) : (
+                  hasReply && (
+                    <button
+                      type="button"
+                      onClick={() => setReplyOpen((v) => !v)}
+                      className={clsx(
+                        'inline-flex h-7 items-center gap-1.5 rounded-lg border px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 hover:shadow-xs active:scale-[0.96] sm:h-8 sm:px-2.5 sm:text-[11.5px]',
+                        replyOpen
+                          ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--color-accent)]'
+                          : pane.unread
+                            ? 'border-[var(--border-completed)] bg-[var(--bg-completed-tint)] text-[var(--color-completed)]'
+                            : 'border-[var(--border-panel)] bg-[var(--bg-surface-1)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]',
+                      )}
+                      title={replyOpen ? t('workspace.replyCollapseTitle') : t('workspace.replyExpandTitle')}
+                    >
+                      <Sparkles className="h-3.5 w-3.5" strokeWidth={1.8} />
+                      <span>{t('workspace.latestReply')}</span>
+                    </button>
+                  )
+                ))}
+
+              {/* Mark Read / Unread */}
+              <button
+                type="button"
+                onClick={handleToggleRead}
+                className={clsx(
+                  'inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 hover:shadow-xs active:scale-[0.96] sm:h-8 sm:px-2.5 sm:text-[11.5px]',
+                  pane.unread
+                    ? 'border-[var(--border-completed)] bg-[var(--bg-completed-tint)] text-[var(--color-completed)]'
+                    : 'border-[var(--border-panel)] bg-[var(--bg-surface-1)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]',
+                )}
+                title={pane.unread ? t('queue.markRead') : t('queue.markUnread')}
+              >
+                {pane.unread ? <Check className="h-3.5 w-3.5" /> : <CircleDot className="h-3 w-3" />}
+                <span className="hidden sm:inline">{pane.unread ? t('workspace.markReadShort') : t('workspace.markUnreadShort')}</span>
+              </button>
+
+              {/* Pin */}
+              <button
+                type="button"
+                onClick={() => onSetPin(pane.key, !pane.pinned)}
+                className={clsx(
+                  'inline-flex h-7 w-7 items-center justify-center rounded-lg border transition-all duration-150 hover:shadow-xs active:scale-[0.96] sm:h-8 sm:w-8',
+                  pane.pinned
+                    ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--color-accent)]'
+                    : 'border-[var(--border-panel)] bg-[var(--bg-surface-1)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]',
+                )}
+                title={pane.pinned ? t('queue.unpin') : t('workspace.pinTitle')}
+                aria-label={pane.pinned ? t('queue.unpin') : t('workspace.pinTitle')}
+              >
+                <Pin className="h-3.5 w-3.5" />
+              </button>
+
+              {/* Close / Kill Pane (2-step confirmation modal — tmux panes only) */}
+              {!isFeishu && (
+                <button
+                  type="button"
+                  onClick={() => setKillConfirmOpen(true)}
+                  data-kill-pane-trigger="true"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-panel)] bg-[var(--bg-surface-1)] text-[var(--text-muted)] transition-all duration-150 hover:border-[var(--border-error)] hover:bg-[var(--bg-error-tint)] hover:text-[var(--color-error)] active:scale-[0.96] sm:h-8 sm:w-8"
+                  title={t('workspace.killTitle')}
+                  aria-label={t('workspace.killTitle')}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Live Slim Goal / Supervisory Progress Ribbon (hidden for Feishu & when already rendered in dock/side reader) */}
+      {!isFeishu &&
+        !showSideReader &&
+        !showBottomGoalCard &&
+        hasGoalInfo &&
+        goalProgress &&
+        (goalProgress.active || goalExpanded) && (
+        <div className="shrink-0 border-b border-[var(--border-panel)] bg-[var(--bg-surface-1)]">
+          <button
+            type="button"
+            onClick={() => setGoalExpanded((v) => !v)}
+            className="flex min-h-[36px] w-full items-center justify-between gap-3 bg-[var(--bg-monitoring-tint)]/55 px-4 py-1.5 text-left hover:bg-[var(--bg-monitoring-tint)]/80"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-2.5 text-[12px] tabular-nums">
+              <span
+                className={clsx(
+                  'h-2 w-2 shrink-0 rounded-full',
+                  goalProgress.active
+                    ? 'bg-[var(--color-monitoring)] am-pulse-attention'
+                    : 'bg-[var(--color-completed)]',
+                )}
+              />
+              <span className="shrink-0 font-semibold text-[var(--color-monitoring)]">
+                {getGoalModeLabel(goalProgress.mode)}
+              </span>
+              <span className="truncate font-medium text-[var(--text-primary)]">
+                {localizeServerText(goalProgress.phaseLabel, locale)}
+              </span>
+              {goalProgress.scheduleInfo && (
+                <span className="hidden shrink-0 items-center gap-1 rounded border border-[var(--border-monitoring)] bg-[var(--bg-surface-1)]/80 px-1.5 py-0.5 text-[10.5px] text-[var(--color-monitoring)] sm:inline-flex">
+                  <Clock className="h-3 w-3" />
+                  <span>{localizeServerText(goalProgress.scheduleInfo.intervalText, locale)}</span>
+                </span>
+              )}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2.5 tabular-nums">
+              {goalProgress.totalSteps > 0 && (
+                <div className="hidden items-center gap-2 sm:flex">
+                  <div className="h-1.5 w-24 overflow-hidden rounded-full bg-[var(--bg-inset)]">
+                    <div
+                      className={clsx(
+                        'h-full rounded-full transition-all duration-300',
+                        goalProgress.active
+                          ? 'bg-[var(--color-monitoring)]'
+                          : 'bg-[var(--color-completed)]',
+                      )}
+                      style={{
+                        width: `${Math.max(goalProgress.active ? 6 : 0, Math.min(100, goalProgress.percent ?? 0))}%`,
+                      }}
+                    />
+                  </div>
+                  <span className="font-mono-code text-[11px] font-semibold text-[var(--text-primary)]">
+                    {goalProgress.doneSteps}/{goalProgress.totalSteps}
+                  </span>
+                </div>
+              )}
+              {goalExpanded ? (
+                <ChevronUp className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              ) : (
+                <ChevronDown className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+              )}
+            </div>
+          </button>
+
+          <AnimatePresence initial={false}>
+            {goalExpanded && (
+              <motion.div
+                key="goal-checklist-body"
+                initial={{ height: 0, opacity: 0 }}
+                animate={{ height: 'auto', opacity: 1 }}
+                exit={{ height: 0, opacity: 0 }}
+                transition={{ duration: 0.16, ease: 'easeOut' }}
+                className="overflow-hidden border-t border-[var(--border-subtle)] bg-[var(--bg-surface-1)]"
+              >
+                <div className="max-h-56 overflow-y-auto px-4 py-3">
+                  {goalProgress.goalTitle && (
+                    <div className="mb-2 text-[12px] font-medium text-[var(--text-secondary)]">
+                      {t('workspace.goalObjective', { title: localizeServerText(goalProgress.goalTitle, locale) })}
+                    </div>
+                  )}
+                  <GoalChecklistView progress={goalProgress} />
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+      )}
+
+      {/* On-demand Top Latest Reply Markdown Drawer (used when right companion panel is unavailable) */}
+      <AnimatePresence initial={false}>
+        {!canDockSideReader && hasReply && replyOpen && pane.latestReply && (
+          <motion.div
+            key="latest-reply-panel"
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.18, ease: 'easeOut' }}
+            className="shrink-0 overflow-hidden border-b border-[var(--border-panel)] bg-[var(--bg-surface-1)]"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-2)]/65 px-4 py-1.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]" />
+                <span className="text-[12px] font-semibold text-[var(--text-primary)]">
+                  {t('workspace.latestReplyHeader')}
+                </span>
+                <span className="text-[11px] whitespace-nowrap text-[var(--text-muted)] tabular-nums">
+                  {formatRelativeTime(pane.latestReply.capturedAt)}
+                </span>
+                {pane.latestReply.promptHint && (
+                  <span className="truncate rounded bg-[var(--bg-attention-tint)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--color-attention)]">
+                    {pane.latestReply.promptHint}
+                  </span>
+                )}
+              </div>
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={handleCopyReply}
+                  className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  {copiedReply ? (
+                    <>
+                      <Check className="h-3 w-3 text-[var(--color-completed)]" />
+                      <span>{t('common.copied')}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      <span>{t('common.copy')}</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReplyOpen(false)}
+                  className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  aria-label={t('workspace.collapseLatestReply')}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="max-h-56 overflow-y-auto px-4 py-3 sm:max-h-64">
+              <ReplyMarkdownBody format={pane.latestReply.format} body={replyBody} />
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Main Stage: Antigravity-style Feishu Conversation View OR Recessed Framed Terminal Well */}
+      {isFeishu ? (
+        <FeishuConversationView
+          pane={pane}
+          localSessionNames={localSessionNames}
+          onSelectPane={onSelectPane}
+          onErrorToast={onErrorToast}
+          isMobile={isMobile}
+        />
+      ) : (
+      <div
+        ref={wellRef}
+        className="flex min-h-0 flex-1 bg-[var(--bg-inset)] p-1 sm:p-2.5"
+      >
+        {/* Left Column Stack: Terminal Box + Optional Bottom Goal/Sibling Dock */}
+        <div
+          style={
+            !isFullscreen && terminalDockedWidthPx !== null
+              ? { width: `${terminalDockedWidthPx}px` }
+              : undefined
+          }
+          className={clsx(
+            'flex min-h-0 flex-col gap-2.5',
+            !resizingSideReader && 'transition-[width] duration-150 ease-out',
+            !isFullscreen && terminalDockedWidthPx !== null ? 'shrink-0' : 'min-w-0 flex-1',
+          )}
+        >
+          <div
+            data-terminal-box="true"
+            data-fullscreen={isFullscreen ? 'true' : 'false'}
+            data-snug-height={!isFullscreen && terminalSnugHeightPx !== null ? 'true' : 'false'}
+            style={
+              isFullscreen
+                ? fullscreenViewport
+                  ? {
+                      top: `${fullscreenViewport.top}px`,
+                      height: `${fullscreenViewport.height}px`,
+                    }
+                  : undefined
+                : terminalSnugHeightPx !== null
+                  ? { height: `${terminalSnugHeightPx}px` }
+                  : undefined
+            }
+            className={clsx(
+              'flex min-h-0 flex-col overflow-hidden',
+              isFullscreen
+                ? 'fixed inset-x-0 top-0 z-[45] h-[100dvh] w-screen rounded-none border-0'
+                : clsx(
+                    'rounded-lg border',
+                    terminalSnugHeightPx !== null ? 'shrink-0' : 'flex-1',
+                    terminalTheme === 'dark'
+                      ? 'border-[#2b3441] shadow-[0_2px_10px_rgba(0,0,0,0.24)]'
+                      : 'border-[var(--border-panel)] shadow-xs',
+                  ),
+            )}
+          >
+            {mode === 'pane' ? (
+              <SinglePaneTerminalView
+                pane={pane}
+                terminalTheme={terminalTheme}
+                resolvedTheme={resolvedTheme}
+                keepTerminalDark={keepTerminalDark}
+                onSetKeepTerminalDark={onSetKeepTerminalDark}
+                fontSize={fontSize}
+                fontAutoFit={fontAutoFit}
+                onChangeFontSize={setFontSize}
+                onResetFontAutoFit={resetFontAutoFit}
+                onSwitchToWindowPty={() => setMode('window')}
+                onToggleZoom={handleToggleZoom}
+                zoomBusy={zoomBusy}
+                deferConnect={isPreparingZoom}
+                isMobile={isMobile}
+                isFullscreen={isFullscreen}
+                onToggleFullscreen={toggleFullscreen}
+                onMeasureContentSize={setMeasuredSize}
+              />
+            ) : (
+              <InteractiveTerminalView
+                pane={pane}
+                terminalTheme={terminalTheme}
+                resolvedTheme={resolvedTheme}
+                keepTerminalDark={keepTerminalDark}
+                onSetKeepTerminalDark={onSetKeepTerminalDark}
+                fontSize={fontSize}
+                fontAutoFit={fontAutoFit}
+                onChangeFontSize={setFontSize}
+                onResetFontAutoFit={resetFontAutoFit}
+                onSwitchToLive={() => setMode('pane')}
+                onToggleZoom={handleToggleZoom}
+                zoomBusy={zoomBusy}
+                isMobile={isMobile}
+                isFullscreen={isFullscreen}
+                onToggleFullscreen={toggleFullscreen}
+              />
+            )}
+          </div>
+
+          {/* Bottom Companion Dock (fills space cleanly beneath snug alt-screen TUI panes) */}
+          <AnimatePresence initial={false}>
+            {showBottomDock && (
+              <motion.div
+                key="pane-bottom-dock"
+                data-pane-bottom-dock="true"
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: 6 }}
+                transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto"
+              >
+                {showBottomGoalCard && goalProgress && (
+                  <section
+                    data-pane-bottom-goal="true"
+                    className="shrink-0 overflow-hidden rounded-lg border border-[var(--border-monitoring)]/60 bg-[var(--bg-surface-1)] shadow-xs"
+                  >
+                    <div className="flex h-8 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-monitoring-tint)]/45 px-3.5 text-[12px] tabular-nums">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <span
+                          className={clsx(
+                            'h-2 w-2 shrink-0 rounded-full',
+                            goalProgress.active
+                              ? 'bg-[var(--color-monitoring)] am-pulse-attention'
+                              : 'bg-[var(--color-completed)]',
+                          )}
+                        />
+                        <span className="shrink-0 font-semibold text-[var(--color-monitoring)]">
+                          {t('workspace.goalProgressLabel', { mode: getGoalModeLabel(goalProgress.mode) })}
+                        </span>
+                        {goalProgress.phaseLabel && (
+                          <span className="truncate font-medium text-[var(--text-primary)]">
+                            {localizeServerText(goalProgress.phaseLabel, locale)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        {goalProgress.scheduleInfo && (
+                          <span className="hidden items-center gap-1 rounded border border-[var(--border-monitoring)] bg-[var(--bg-surface-1)]/80 px-1.5 py-0.5 text-[10.5px] text-[var(--color-monitoring)] sm:inline-flex">
+                            <Clock className="h-3 w-3" />
+                            <span>{localizeServerText(goalProgress.scheduleInfo.intervalText, locale)}</span>
+                          </span>
+                        )}
+                        {goalProgress.totalSteps > 0 && (
+                          <span className="font-mono-code text-[11px] font-semibold text-[var(--text-primary)]">
+                            {goalProgress.doneSteps}/{goalProgress.totalSteps}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="max-h-44 overflow-y-auto px-3.5 py-2.5">
+                      {goalProgress.goalTitle && (
+                        <div className="mb-2 text-[12px] font-medium text-[var(--text-secondary)]">
+                          {goalProgress.goalTitle}
+                        </div>
+                      )}
+                      <GoalChecklistView progress={goalProgress} />
+                    </div>
+                  </section>
+                )}
+
+                {showBottomSiblingCard && siblingPanes && onSelectPane && (
+                  <section
+                    data-pane-sibling-switcher="true"
+                    className="shrink-0 overflow-hidden rounded-lg border border-[var(--border-panel)] bg-[var(--bg-surface-1)] shadow-xs"
+                  >
+                    <div className="flex h-7 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-header-strip)] px-3 text-[11px]">
+                      <div className="flex items-center gap-1.5 font-semibold text-[var(--text-secondary)]">
+                        <LayoutGrid className="h-3 w-3 text-[var(--color-accent)]" />
+                        <span>{t('workspace.siblingTitle')}</span>
+                        <span className="font-mono-code font-normal text-[var(--text-muted)] tabular-nums">
+                          {pane.sessionName}:{pane.windowIndex} · {t('workspace.siblingPanesCount', { count: siblingPanes.length })}
+                        </span>
+                      </div>
+                      <span className="text-[10.5px] text-[var(--text-muted)]">{t('workspace.siblingHint')}</span>
+                    </div>
+                    <div
+                      className={clsx(
+                        'grid gap-1.5 p-2',
+                        siblingPanes.length <= 2
+                          ? 'grid-cols-2'
+                          : verticalSlackPx < 115 || showBottomGoalCard
+                            ? 'grid-cols-2 xl:grid-cols-4'
+                            : 'grid-cols-2',
+                      )}
+                    >
+                      {siblingPanes.map((sp) => {
+                        const isCurrent = sp.key === pane.key;
+                        const spTitle = getPaneDisplayTitle(sp);
+                        return (
+                          <button
+                            key={sp.key}
+                            type="button"
+                            onClick={() => {
+                              if (!isCurrent) onSelectPane(sp.key);
+                            }}
+                            data-sibling-pane-key={sp.key}
+                            aria-current={isCurrent ? 'page' : undefined}
+                            className={clsx(
+                              'group flex min-w-0 items-center gap-2 rounded-md border px-2.5 py-1.5 text-left transition-all duration-150 active:scale-[0.97]',
+                              isCurrent
+                                ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] shadow-xs'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-surface-2)]/55 hover:border-[var(--border-hover)] hover:bg-[var(--bg-hover)]',
+                            )}
+                            title={`${sp.target} · ${spTitle}`}
+                          >
+                            <StatusLamp status={sp.status} unread={sp.unread} compact />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1">
+                                <span
+                                  className={clsx(
+                                    'shrink-0 font-mono-code text-[11px] font-semibold tabular-nums',
+                                    isCurrent
+                                      ? 'text-[var(--color-accent)]'
+                                      : 'text-[var(--text-muted)]',
+                                  )}
+                                >
+                                  .{sp.paneIndex}
+                                </span>
+                                <span
+                                  className={clsx(
+                                    'truncate text-[11.5px] font-medium',
+                                    isCurrent
+                                      ? 'text-[var(--text-primary)]'
+                                      : 'text-[var(--text-secondary)] group-hover:text-[var(--text-primary)]',
+                                  )}
+                                >
+                                  {spTitle}
+                                </span>
+                              </div>
+                            </div>
+                            <AgentBadge kind={sp.agentKind} isAgent={sp.isAgent} />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </section>
+                )}
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+
+        {/* Subtle Draggable Vertical Resize Handle between Terminal & Markdown Reader */}
+        {showSideReader && (
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t('workspace.resizeSideReaderAria')}
+            data-resize-side-reader="true"
+            onMouseDown={handleStartResizeSideReader}
+            onDoubleClick={handleResetSideReaderWidth}
+            title={t('workspace.resizeSideReaderTitle')}
+            className="group relative flex w-3 shrink-0 cursor-col-resize select-none items-center justify-center"
+          >
+            <span
+              className={clsx(
+                'h-full w-[2px] rounded-full transition-colors duration-150',
+                resizingSideReader
+                  ? 'bg-[var(--color-accent)]'
+                  : 'bg-transparent group-hover:bg-[var(--color-accent)]/70',
+              )}
+            />
+            <span
+              className={clsx(
+                'pointer-events-none absolute h-8 w-1 rounded-full transition-all duration-150',
+                resizingSideReader
+                  ? 'h-14 bg-[var(--color-accent)]'
+                  : 'bg-[var(--border-hover)]/75 group-hover:h-12 group-hover:bg-[var(--color-accent)]',
+              )}
+            />
+          </div>
+        )}
+
+        {/* Adaptive Docked Right-Side Full-Width Markdown Reply & Progress Reader */}
+        <AnimatePresence initial={false}>
+          {showSideReader && (
+            <motion.aside
+              key="pane-side-reader"
+              data-pane-side-reader="true"
+              initial={{ opacity: 0, x: 16 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: 14 }}
+              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+              className="flex min-h-0 min-w-[340px] flex-1 flex-col overflow-hidden rounded-lg border border-[var(--border-panel)] bg-[var(--bg-surface-1)] shadow-xs"
+            >
+              {/* Header Strip (h-8 aligns flush with Single-Pane Terminal toolbar) */}
+              <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-header-strip)] px-3.5">
+                <div className="flex min-w-0 items-center gap-2">
+                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]" />
+                  <span className="truncate text-[12px] font-semibold text-[var(--text-primary)]">
+                    {hasGoalInfo && !showBottomGoalCard && !hasReply
+                      ? t('workspace.readerTaskProgress')
+                      : hasGoalInfo && !showBottomGoalCard
+                        ? t('workspace.readerReplyProgress')
+                        : t('workspace.readerFullReply')}
+                  </span>
+                  {pane.latestReply && (
+                    <span className="text-[11px] whitespace-nowrap text-[var(--text-muted)] tabular-nums">
+                      {formatRelativeTime(pane.latestReply.capturedAt)}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1">
+                  {hasReply && (
+                    <button
+                      type="button"
+                      onClick={handleCopyReply}
+                      className="inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] text-[var(--text-secondary)] transition-all duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.95]"
+                      title={t('workspace.copyFullReply')}
+                    >
+                      {copiedReply ? (
+                        <>
+                          <Check className="h-3 w-3 text-[var(--color-completed)]" />
+                          <span>{t('common.copied')}</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          <span>{t('common.copy')}</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSideReaderCollapsedPersisted(true)}
+                    className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] transition-all duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.94]"
+                    title={t('workspace.collapseSideReader')}
+                    aria-label={t('workspace.collapseSideReader')}
+                  >
+                    <PanelRightClose className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Scrollable Markdown & Goal Checklist Body */}
+              <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-3.5">
+                {pane.latestReply?.promptHint && (
+                  <div className="rounded-lg border border-[var(--border-attention)] bg-[var(--bg-attention-tint)] px-3 py-2 text-[12px] font-medium text-[var(--color-attention)]">
+                    {pane.latestReply.promptHint}
+                  </div>
+                )}
+
+                {hasGoalInfo && !showBottomGoalCard && goalProgress && (
+                  <div className="rounded-lg border border-[var(--border-monitoring)]/60 bg-[var(--bg-monitoring-tint)]/35 p-3">
+                    {goalProgress.goalTitle && (
+                      <div className="mb-2 text-[12px] font-semibold text-[var(--text-primary)]">
+                        {goalProgress.goalTitle}
+                      </div>
+                    )}
+                    <GoalChecklistView progress={goalProgress} />
+                  </div>
+                )}
+
+                {hasReply && pane.latestReply && (
+                  <ReplyMarkdownBody format={pane.latestReply.format} body={replyBody} />
+                )}
+              </div>
+            </motion.aside>
+          )}
+        </AnimatePresence>
+      </div>
+      )}
+
+      <ConfirmDialog
+        open={killConfirmOpen}
+        title={t('workspace.killDialogTitle')}
+        description={t('workspace.killDialogDesc')}
+        detail={`${localizedHostName} · ${pane.target} (${displayTitle})`}
+        requireConfirmCheckLabel={t('workspace.killDialogCheck', { target: pane.target })}
+        confirmLabel={t('workspace.killDialogConfirm')}
+        cancelLabel={t('common.cancel')}
+        tone="danger"
+        busy={killing}
+        onConfirm={handleConfirmKill}
+        onCancel={() => setKillConfirmOpen(false)}
+      />
+    </main>
+  );
+}

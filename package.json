@@ -1,0 +1,23 @@
+{
+  "name": "agent-monitor",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.0.0",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "better-sqlite3",
+      "node-pty"
+    ]
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @agent-monitor/shared --filter @agent-monitor/server --filter @agent-monitor/web dev",
+    "build": "pnpm --filter @agent-monitor/shared build && pnpm --filter @agent-monitor/web build && pnpm --filter @agent-monitor/server build",
+    "start": "node apps/server/dist/index.js",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test"
+  }
+}

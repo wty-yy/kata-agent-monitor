@@ -1,0 +1,591 @@
+import { describe, expect, it } from 'vitest';
+import {
+  adaptAnsiLineToCols,
+  adaptAnsiLinesToCols,
+  computeRestoredSelectionRange,
+  extractReflowAwareSelection,
+  getCharDisplayWidth,
+  inferTerminalCursorStyle,
+  type ReflowSelectionBuffer,
+  type ReflowSelectionBufferLine,
+} from '@agent-monitor/shared';
+
+function stripAnsi(s: string): string {
+  return s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+}
+
+/**
+ * Minimal cell-accurate mock of xterm.js `BufferLine` + `IBuffer` for testing selection extraction:
+ * written characters (including explicit `' '` spaces) occupy cells; unwritten columns past the
+ * end of the written string remain empty and are trimmed when `trimRight = true`.
+ */
+function createMockTerminalBuffer(
+  rows: Array<{ text: string; isWrapped?: boolean }>,
+  cols: number,
+): ReflowSelectionBuffer {
+  const lines: ReflowSelectionBufferLine[] = rows.map((row) => {
+    const plain = stripAnsi(row.text);
+    // Build cell array matching xterm.js cell layout (width-2 chars occupy [ch, null])
+    const cells: Array<string | null | undefined> = new Array(cols).fill(undefined);
+    let col = 0;
+    for (const ch of plain) {
+      const w = getCharDisplayWidth(ch.codePointAt(0)!);
+      if (w === 0) continue;
+      if (col + w > cols) break;
+      cells[col] = ch;
+      if (w === 2) {
+        cells[col + 1] = null; // continuation cell
+      }
+      col += w;
+    }
+    const writtenCols = col;
+    return {
+      isWrapped: Boolean(row.isWrapped),
+      translateToString(trimRight = false, startColumn = 0, endColumn = cols): string {
+        const limit = trimRight ? Math.min(endColumn, writtenCols) : Math.min(endColumn, cols);
+        let out = '';
+        let c = Math.max(0, startColumn);
+        while (c < limit) {
+          const val = cells[c];
+          if (val === null) {
+            c += 1;
+            continue;
+          }
+          if (val === undefined) {
+            out += ' ';
+            c += 1;
+          } else {
+            out += val;
+            const w = getCharDisplayWidth(val.codePointAt(0)!);
+            c += w || 1;
+          }
+        }
+        return out;
+      },
+    };
+  });
+
+  return {
+    length: lines.length,
+    getLine: (y: number) => (y >= 0 && y < lines.length ? lines[y] : undefined),
+  };
+}
+
+describe('ANSI-aware terminal viewport reflow', () => {
+  it('computes display widths for ASCII, CJK, emoji, and combining marks', () => {
+    expect(getCharDisplayWidth('A'.codePointAt(0)!)).toBe(1);
+    expect(getCharDisplayWidth('─'.codePointAt(0)!)).toBe(1);
+    expect(getCharDisplayWidth('中'.codePointAt(0)!)).toBe(2);
+    expect(getCharDisplayWidth('，'.codePointAt(0)!)).toBe(2);
+    expect(getCharDisplayWidth('🐋'.codePointAt(0)!)).toBe(2);
+    expect(getCharDisplayWidth(0x0301)).toBe(0);
+  });
+
+  it('clamps wide horizontal rule lines cleanly to targetCols without double-wrapping', () => {
+    const rule = `\x1b[90m${'─'.repeat(213)}\x1b[0m`;
+    const res = adaptAnsiLineToCols(rule, 120);
+    expect(res.rowOffsets).toEqual([0]);
+    const stripped = res.text.replace(/\x1b\[[0-9;]*m/g, '');
+    expect(stripped).toBe('─'.repeat(120));
+  });
+
+  it('compresses wide interior padding in right-aligned TUI footers onto a single line', () => {
+    const left = '\x1b[36m-- INSERT --\x1b[0m  ? for shortcuts';
+    const right = '\x1b[90mGemini 4 Neon · xhigh\x1b[0m';
+    const footer = `${left}${' '.repeat(140)}${right}`;
+    const res = adaptAnsiLineToCols(footer, 100);
+    expect(res.rowOffsets).toEqual([0]);
+    const plain = res.text.replace(/\x1b\[[0-9;]*m/g, '');
+    expect(plain.length).toBe(100);
+    expect(plain.startsWith('-- INSERT --  ? for shortcuts')).toBe(true);
+    expect(plain.endsWith('Gemini 4 Neon · xhigh')).toBe(true);
+  });
+
+  it('wraps long CJK + ASCII prose lines accurately and tracks cursor & row mapping', () => {
+    const lines = [
+      '短标题',
+      // 30 ASCII chars + 20 CJK chars (40 cols) = 70 cols -> at 40 cols wraps into 2 visual rows
+      `${'a'.repeat(30)}${'中'.repeat(20)}`,
+      '> ',
+    ];
+    const adapted = adaptAnsiLinesToCols(lines, 40, 2, 2);
+    expect(adapted.totalVisualRows).toBe(4); // 1 + 2 + 1
+    expect(adapted.cursorVisualRow).toBe(3);
+    expect(adapted.cursorVisualCol).toBe(2);
+    expect(adapted.visualRowMap).toEqual([
+      { logicalLine: 0, colOffset: 0 },
+      { logicalLine: 1, colOffset: 0 },
+      { logicalLine: 1, colOffset: 40, softWrapped: true },
+      { logicalLine: 2, colOffset: 0 },
+    ]);
+  });
+
+  it('handles CJK boundary wrap when a 2-cell char starts at targetCols - 1', () => {
+    // 39 'a' + '中' (width 2 -> 39+2=41 > 40, so '中' moves to next row starting at logicalCol 39!)
+    const line = `${'a'.repeat(39)}中b`;
+    const res = adaptAnsiLineToCols(line, 40);
+    expect(res.rowOffsets).toEqual([0, 39]);
+  });
+
+  it('trims trailing blank padding so padded tmux lines never create phantom wrapped rows', () => {
+    const padded = `hello world${' '.repeat(200)}\x1b[0m`;
+    const res = adaptAnsiLineToCols(padded, 80);
+    expect(res.rowOffsets).toEqual([0]);
+    expect(res.text).toBe('hello world\x1b[0m');
+  });
+
+  it('re-lays out wide agy box-drawing tables with laser-aligned │/┼, continuation merging, and exact cursor row', () => {
+    const strip = (s: string) => s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+    const barCols = (plain: string) => {
+      const cols: number[] = [];
+      let col = 0;
+      for (const ch of plain) {
+        if (ch === '│' || ch === '┼') cols.push(col);
+        col += getCharDisplayWidth(ch.codePointAt(0)!);
+      }
+      return cols;
+    };
+
+    const lines = [
+      '   #  │ 文件（MP4 + GIF）                                                                          │ 对齐前 Y_mean │ MP4（1080×1080）',
+      '  ────┼────────────────────────────────────────────────────────────────────────────────────────────┼───────────────┼──────────────────',
+      '   01 │ ~/workspace/demo-media/exports/04_1x1_closeup/brightness_aligned/sample_01/01_平地高速     │         108.2 │          4.32 MB',
+      '      │ 奔跑_1x1.mp4 / gif                                                                         │               │                 ',
+      '   02 │ ~/workspace/demo-media/exports/04_1x1_closeup/brightness_aligned/sample_02/02_上下台阶     │         123.3 │          4.55 MB',
+      '      │ _1x1.mp4 / gif (参考原版)                                                                  │               │                 ',
+      '',
+      '─'.repeat(160),
+      '> ',
+      '─'.repeat(160),
+    ];
+
+    const adapted = adaptAnsiLinesToCols(lines, 90, 8, 2);
+    const tableLines = adapted.lines.filter((l) => /[│┼]/.test(strip(l))).map(strip);
+    expect(tableLines.length).toBeGreaterThanOrEqual(5);
+
+    const expectedCols = barCols(tableLines[0]);
+    expect(expectedCols.length).toBe(3);
+    for (const row of tableLines) {
+      expect(barCols(row)).toEqual(expectedCols);
+      let w = 0;
+      for (const ch of row) w += getCharDisplayWidth(ch.codePointAt(0)!);
+      expect(w).toBeLessThanOrEqual(90);
+    }
+
+    // Continuation lines merged cleanly without broken stubs
+    expect(tableLines.join('\n')).toContain('01_平地高速');
+    expect(tableLines.join('\n')).toContain('4.32 MB');
+
+    // Cursor lands on the exact `> ` prompt line below the reflowed table
+    expect(strip(adapted.lines[adapted.cursorVisualRow])).toBe('> ');
+    expect(adapted.cursorVisualCol).toBe(2);
+  });
+
+  it('re-lays out scrolled headerless agy tables where continuation rows have empty edge cells', () => {
+    const strip = (s: string) => s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+    const barCols = (plain: string) => {
+      const cols: number[] = [];
+      let col = 0;
+      for (const ch of plain) {
+        if (ch === '│') cols.push(col);
+        col += getCharDisplayWidth(ch.codePointAt(0)!);
+      }
+      return cols;
+    };
+
+    const lines = [
+      '     │ 2s                     │                 │                │              │           │',
+      '   3 │ issue03_lab_stairs_hes │ dataset_2026122 │ 266.0–300.0s   │ 268.0–294.0s │ 177.9 MiB │ valid=True',
+      '     │ itation_266_300s       │ 0_135813        │                │              │           │',
+      '   4 │ issue04_router_compare │ dataset_2026122 │ 475.0–542.0s   │ 475.0–538.0s │ 336.0 MiB │ valid=True',
+      '     │ _and_lab_stairs_475_54 │ 0_135813        │                │              │           │',
+      '     │ 2s                     │                 │                │              │           │',
+    ];
+
+    const adapted = adaptAnsiLinesToCols(lines, 90, 0, 0);
+    const plainRows = adapted.lines.map(strip);
+    const expectedCols = barCols(plainRows[0]);
+    expect(expectedCols.length).toBe(6);
+    for (const row of plainRows) {
+      expect(barCols(row)).toEqual(expectedCols);
+      let w = 0;
+      for (const ch of row) w += getCharDisplayWidth(ch.codePointAt(0)!);
+      expect(w).toBeLessThanOrEqual(90);
+    }
+  });
+
+  it('supports outer-bordered box-drawing tables and does not misclassify blockquotes as tables', () => {
+    const strip = (s: string) => s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+    const lines = [
+      '  │ 补充：这是一段普通的引用文本，即使超过视口宽度也不应被误识别成表格导致丢字或错列。',
+      '  ┌──────────┬─────────────────────────────────────────────────────────────────────────────┐',
+      '  │ 服务     │ 说明                                                                        │',
+      '  ├──────────┼─────────────────────────────────────────────────────────────────────────────┤',
+      '  │ monitor  │ 支持多主机 tmux 对话监控、自动换行表格对齐与快捷剪贴板图片粘贴              │',
+      '  └──────────┴─────────────────────────────────────────────────────────────────────────────┘',
+    ];
+
+    const adapted = adaptAnsiLinesToCols(lines, 60, 0, 0);
+    const plainRows = adapted.lines.map(strip);
+    // Blockquote wrapped naturally without inserting bogus table columns
+    expect(plainRows[0].startsWith('  │ 补充：')).toBe(true);
+    // Outer-bordered table has aligned top, middle, and bottom borders within 60 cols
+    const top = plainRows.find((r) => r.includes('┌'))!;
+    const mid = plainRows.find((r) => r.includes('├'))!;
+    const bot = plainRows.find((r) => r.includes('└'))!;
+    expect(top.length).toBeLessThanOrEqual(60);
+    expect(top.length).toBe(mid.length);
+    expect(mid.length).toBe(bot.length);
+    expect(top.indexOf('┬')).toBe(mid.indexOf('┼'));
+    expect(mid.indexOf('┼')).toBe(bot.indexOf('┴'));
+  });
+
+  it('keeps pure right-aligned status bars on 1 single flush-right line without an extra blank row', () => {
+    const rightText = 'Gemini 4 Neon · xhigh · 2 subagent(s)';
+    const footer = `${' '.repeat(175)}\x1b[90m${rightText}\x1b[0m`;
+    const res = adaptAnsiLineToCols(footer, 115);
+    expect(res.lines.length).toBe(1);
+    expect(res.rowOffsets).toEqual([0]);
+    const plain = res.lines[0].replace(/\x1b\[[0-9;]*m/g, '');
+    expect(plain.length).toBe(115);
+    expect(plain.endsWith(rightText)).toBe(true);
+    expect(plain.trim()).toBe(rightText);
+  });
+
+  it('infers cursor style dynamically from INSERT / REPLACE / NORMAL mode status indicators', () => {
+    expect(
+      inferTerminalCursorStyle([
+        '────────',
+        '> ',
+        '\x1b[36m-- INSERT --\x1b[0m ? for shortcuts    Gemini Neon · xhigh',
+      ]),
+    ).toBe('bar');
+
+    expect(
+      inferTerminalCursorStyle([
+        '────────',
+        '> i',
+        '                             Gemini 4 Neon · xhigh · 2 subagent(s)',
+      ]),
+    ).toBe('block');
+
+    expect(inferTerminalCursorStyle(['-- NORMAL --'])).toBe('block');
+    expect(inferTerminalCursorStyle(['-- VISUAL --'])).toBe('block');
+    expect(inferTerminalCursorStyle(['-- REPLACE --'])).toBe('underline');
+    expect(inferTerminalCursorStyle([' INSERT  file.ts'])).toBe('bar');
+  });
+
+  describe('reflow-aware selection copy (preserves logical lines across zoom wraps)', () => {
+    it('rejoins zoomed-font soft-wrapped command paths without inserting spurious newlines', () => {
+      const logicalLines = [
+        '      CUDA_VISIBLE_DEVICES=5 ./g1_rl_lab.sh --play \\',
+        '        --task g1-climb-high-down-inherit-smp-expert \\',
+        '        --checkpoint logs/rsl_rl/g1_climb_high_down_inherit/smp_expert/2026-12-21_18-12-15_climb_high_down_v1.1.1_smp_2hand_noarmfling_upright_n6144_cuda5_resume9500_seed42_20261221_1811/model_11500.pt \\',
+        '        --viz rerun --rerun_web_port 10786 --rerun_grpc_port 10787',
+      ];
+
+      const adapted = adaptAnsiLinesToCols(logicalLines, 170, 3, 0);
+      // Logical line 2 wrapped into visual rows 2 and 3 ("..._seed" + "42_20261221_1811/model_11500.pt \")
+      expect(adapted.lines.length).toBe(5);
+      expect(stripAnsi(adapted.lines[2]).endsWith('_resume9500_seed')).toBe(true);
+      expect(stripAnsi(adapted.lines[3])).toBe('42_20261221_1811/model_11500.pt \\');
+      expect(adapted.visualRowMap[3].softWrapped).toBe(true);
+      expect(adapted.visualRowMap[4].softWrapped).toBeUndefined();
+
+      const buf = createMockTerminalBuffer(
+        adapted.lines.map((text) => ({ text })),
+        170,
+      );
+
+      // Select entire multi-line command block (starting at col 6 of row 0 through end of row 4)
+      const copied = extractReflowAwareSelection(
+        buf,
+        { start: { x: 6, y: 0 }, end: { x: 66, y: 4 } },
+        adapted.visualRowMap,
+      );
+      expect(copied).toBe(
+        [
+          'CUDA_VISIBLE_DEVICES=5 ./g1_rl_lab.sh --play \\',
+          '        --task g1-climb-high-down-inherit-smp-expert \\',
+          '        --checkpoint logs/rsl_rl/g1_climb_high_down_inherit/smp_expert/2026-12-21_18-12-15_climb_high_down_v1.1.1_smp_2hand_noarmfling_upright_n6144_cuda5_resume9500_seed42_20261221_1811/model_11500.pt \\',
+          '        --viz rerun --rerun_web_port 10786 --rerun_grpc_port 10787',
+        ].join('\n'),
+      );
+
+      // Partial selection spanning only the wrapped checkpoint path
+      const partialPath = extractReflowAwareSelection(
+        buf,
+        { start: { x: 21, y: 2 }, end: { x: 31, y: 3 } },
+        adapted.visualRowMap,
+      );
+      expect(partialPath).toBe(
+        'logs/rsl_rl/g1_climb_high_down_inherit/smp_expert/2026-12-21_18-12-15_climb_high_down_v1.1.1_smp_2hand_noarmfling_upright_n6144_cuda5_resume9500_seed42_20261221_1811/model_11500.pt',
+      );
+    });
+
+    it('preserves real spaces at wrap boundaries and avoids phantom spaces on CJK early wraps', () => {
+      // 1) Space right at col 39 (last cell of 40-col row) followed by "value"
+      const spaceBoundaryLine = `${'a'.repeat(39)} value_after_space`;
+      // 2) CJK 2-col char wrapping 1 col early at col 39
+      const cjkBoundaryLine = `${'b'.repeat(39)}中文路径/model.pt`;
+      // 3) Very long line wrapping across 3 visual rows
+      const threeRowLine = `${'x'.repeat(40)}${'y'.repeat(40)}${'z'.repeat(12)}`;
+
+      const adapted = adaptAnsiLinesToCols(
+        [spaceBoundaryLine, cjkBoundaryLine, threeRowLine],
+        40,
+        0,
+        0,
+      );
+      expect(adapted.lines.length).toBe(7); // 2 + 2 + 3
+
+      const buf = createMockTerminalBuffer(
+        adapted.lines.map((text) => ({ text })),
+        40,
+      );
+
+      expect(
+        extractReflowAwareSelection(
+          buf,
+          { start: { x: 0, y: 0 }, end: { x: 17, y: 1 } },
+          adapted.visualRowMap,
+        ),
+      ).toBe(spaceBoundaryLine);
+
+      expect(
+        extractReflowAwareSelection(
+          buf,
+          { start: { x: 0, y: 2 }, end: { x: 20, y: 3 } },
+          adapted.visualRowMap,
+        ),
+      ).toBe(cjkBoundaryLine);
+
+      expect(
+        extractReflowAwareSelection(
+          buf,
+          { start: { x: 10, y: 4 }, end: { x: 6, y: 6 } },
+          adapted.visualRowMap,
+        ),
+      ).toBe(`${'x'.repeat(30)}${'y'.repeat(40)}${'z'.repeat(6)}`);
+    });
+
+    it('keeps real newlines between reflowed box-drawing table rows instead of mashing columns', () => {
+      const tableLines = [
+        '  ┌──────┬──────────────────────────────────────────────────────────────────────────────┐',
+        '  │ 名称 │ 说明                                                                         │',
+        '  ├──────┼──────────────────────────────────────────────────────────────────────────────┤',
+        '  │ g1   │ 支持多主机监控并自动在缩放时对齐表格与保持复制时不插入多余的换行符           │',
+        '  └──────┴──────────────────────────────────────────────────────────────────────────────┘',
+      ];
+      const adapted = adaptAnsiLinesToCols(tableLines, 50, 0, 0);
+      expect(adapted.visualRowMap.every((m) => !m.softWrapped)).toBe(true);
+
+      const buf = createMockTerminalBuffer(
+        adapted.lines.map((text) => ({ text })),
+        50,
+      );
+      const copied = extractReflowAwareSelection(
+        buf,
+        { start: { x: 0, y: 0 }, end: { x: 50, y: adapted.lines.length - 1 } },
+        adapted.visualRowMap,
+      );
+      expect(copied.split('\n').length).toBe(adapted.lines.length);
+    });
+
+    it('stays aligned when an earlier buffer row has an unexpected xterm-native wrap and preserves column selection', () => {
+      const logicalLines = ['intro', `${'m'.repeat(30)}${'n'.repeat(15)}`];
+      const adapted = adaptAnsiLinesToCols(logicalLines, 30, 0, 0);
+      expect(adapted.lines.length).toBe(3);
+
+      // Simulate an unexpected xterm-native wrap right after visual row 0
+      const buf = createMockTerminalBuffer(
+        [
+          { text: adapted.lines[0], isWrapped: false },
+          { text: 'extra', isWrapped: true },
+          { text: adapted.lines[1], isWrapped: false },
+          { text: adapted.lines[2], isWrapped: false },
+        ],
+        30,
+      );
+
+      // Visual rows 1 and 2 live at buffer rows 2 and 3; should still rejoin seamlessly
+      expect(
+        extractReflowAwareSelection(
+          buf,
+          { start: { x: 0, y: 2 }, end: { x: 15, y: 3 } },
+          adapted.visualRowMap,
+        ),
+      ).toBe(`${'m'.repeat(30)}${'n'.repeat(15)}`);
+
+      // Simulate Alt+Drag rectangular column selection [5..10) on buffer rows 2..3
+      const colFallback = 'mmmmm\nnnnnn';
+      expect(
+        extractReflowAwareSelection(
+          buf,
+          { start: { x: 5, y: 2 }, end: { x: 10, y: 3 } },
+          adapted.visualRowMap,
+          colFallback,
+        ),
+      ).toBe(colFallback);
+    });
+  });
+
+  describe('selection stability across full-frame \\x1b[3J redraws', () => {
+    it('keeps selection locked on the exact row when live timer ticks instead of jumping up by baseY', () => {
+      const cols = 80;
+      const lines = [
+        'table row 1',
+        'table row 2',
+        '明天 10:00 CST 我这边定时提醒会准时响起',
+        '> ',
+        '• Agent(worker: shadow-trainer-2) 299h54m51s',
+      ];
+      const buf = createMockTerminalBuffer(
+        lines.map((text) => ({ text })),
+        cols,
+      );
+
+      // Selected row 2 ("明天 10:00 CST...") before a `\x1b[3J` rewrite
+      const restored = computeRestoredSelectionRange(
+        { start: { x: 0, y: 2 }, end: { x: 16, y: 2 } },
+        cols,
+        lines.length,
+        '明天 10:00 CST 我这边定时提醒会准时响起',
+        0,
+        buf,
+        cols,
+        lines.length,
+      );
+      expect(restored).toEqual({ startCol: 0, startRow: 2, length: 16 });
+
+      // Even if the user selected the ticking timer line itself (row 4 changed from 50s -> 51s),
+      // it stays pinned at row 4 instead of shifting upward
+      const restoredTimer = computeRestoredSelectionRange(
+        { start: { x: 2, y: 4 }, end: { x: 44, y: 4 } },
+        cols,
+        lines.length,
+        '• Agent(worker: shadow-trainer-2) 299h54m50s',
+        0,
+        buf,
+        cols,
+        lines.length,
+      );
+      expect(restoredTimer).toEqual({ startCol: 2, startRow: 4, length: 42 });
+    });
+
+    it('tracks multi-line selections cleanly when new output shifts rows and invalidates on column resize', () => {
+      const cols = 80;
+      const nextLines = [
+        'line scrolled up',
+        '  --task g1-climb-high \\',
+        '  --checkpoint model_11500.pt \\',
+        '  --viz rerun',
+        'new footer line 1',
+        'new footer line 2',
+      ];
+      const buf = createMockTerminalBuffer(
+        nextLines.map((text) => ({ text })),
+        cols,
+      );
+
+      // Previously at rows 3..5, shifted up by 2 rows to 1..3
+      const tracked = computeRestoredSelectionRange(
+        { start: { x: 2, y: 3 }, end: { x: 13, y: 5 } },
+        cols,
+        nextLines.length,
+        '--task g1-climb-high \\',
+        0,
+        buf,
+        cols,
+        nextLines.length,
+      );
+      expect(tracked).toEqual({
+        startCol: 2,
+        startRow: 1,
+        length: 2 * cols + (13 - 2),
+      });
+
+      // Column width changed (e.g. font zoom / fullscreen toggle) -> returns null so stale selection clears cleanly
+      expect(
+        computeRestoredSelectionRange(
+          { start: { x: 2, y: 1 }, end: { x: 13, y: 3 } },
+          80,
+          nextLines.length,
+          '--task g1-climb-high \\',
+          0,
+          buf,
+          100,
+          nextLines.length,
+        ),
+      ).toBeNull();
+    });
+  });
+
+  describe('mobile narrow-viewport wrapping & Vim status footer handling', () => {
+    it('keeps agy -- INSERT -- status footer on 1 line at 50 cols and splits cleanly at 40 cols without blank spacer rows', () => {
+      const footer =
+        '\x1b[1m-- INSERT --\x1b[0m \x1b[90m? for shortcuts\x1b[39m' +
+        ' '.repeat(145) +
+        '\x1b[2mGemini Neon · xhigh';
+
+      // 50 cols: 28 + 2 + 19 = 49 <= 50 -> fits on 1 single crisp line
+      const at50 = adaptAnsiLineToCols(footer, 50);
+      expect(at50.lines).toHaveLength(1);
+      const plain50 = stripAnsi(at50.lines[0]);
+      expect(plain50).toContain('-- INSERT -- ? for shortcuts');
+      expect(plain50).toContain('Gemini Neon · xhigh');
+      expect(plain50.length).toBeLessThanOrEqual(50);
+
+      // 40 cols (zoomed phone or smaller screen): splits cleanly at the wide gap into 2 non-empty lines
+      const at40 = adaptAnsiLineToCols(footer, 40);
+      expect(at40.lines).toHaveLength(2);
+      expect(stripAnsi(at40.lines[0])).toBe('-- INSERT -- ? for shortcuts');
+      expect(stripAnsi(at40.lines[1])).toBe('Gemini Neon · xhigh');
+      expect(at40.lines.every((l) => stripAnsi(l).trim().length > 0)).toBe(true);
+    });
+
+    it('strips leading alignment padding on narrow right-aligned footers instead of producing blank lines', () => {
+      const rightOnlyFooter =
+        ' '.repeat(80) + '\x1b[2mGemini Neon · xhigh · 2 subagent(s) · 3 task(s)\x1b[0m';
+      const at36 = adaptAnsiLineToCols(rightOnlyFooter, 36);
+      expect(at36.lines.length).toBe(2);
+      expect(stripAnsi(at36.lines[0]).trim()).toBe('Gemini Neon · xhigh · 2 subagent(s)');
+      expect(stripAnsi(at36.lines[1]).trim()).toBe('· 3 task(s)');
+    });
+
+    it('wraps 213-col CJK/English mobile output to 46 cols while clamping dividers and mapping cursor accurately', () => {
+      const lines = [
+        '已升级手机端操作，支持在终端（单窗格与整窗 PTY）和飞书对话中直接上传图片，自动兼容 HEIC/AVIF 并在本地压缩。',
+        '─'.repeat(213),
+        '> 你好',
+        '─'.repeat(213),
+        '\x1b[1m-- INSERT --\x1b[0m \x1b[90m? for shortcuts\x1b[39m' +
+          ' '.repeat(145) +
+          '\x1b[2mGemini Neon · xhigh',
+      ];
+      const adapted = adaptAnsiLinesToCols(lines, 46, 2, 6);
+      // Every output line must fit within 46 display columns (zero horizontal overflow)
+      for (const ln of adapted.lines) {
+        const plain = stripAnsi(ln);
+        // Count display width (CJK = 2, ASCII = 1)
+        let w = 0;
+        for (const ch of plain) {
+          const cp = ch.codePointAt(0) ?? 0;
+          w += cp > 0x2e80 ? 2 : 1;
+        }
+        expect(w).toBeLessThanOrEqual(46);
+      }
+      // Cursor stays on the `> 你好` row at col 6
+      expect(stripAnsi(adapted.lines[adapted.cursorVisualRow])).toBe('> 你好');
+      expect(adapted.cursorVisualCol).toBe(6);
+      // Vim INSERT status remains visible in the final rows
+      const tailText = adapted.lines.slice(-2).map(stripAnsi).join(' ');
+      expect(tailText).toContain('-- INSERT --');
+      expect(tailText).toContain('Gemini Neon · xhigh');
+      // Cursor style inference detects INSERT bar & VISUAL LINE block
+      expect(inferTerminalCursorStyle(lines)).toBe('bar');
+      expect(inferTerminalCursorStyle(['hello', '-- VISUAL LINE -- ? for shortcuts'])).toBe('block');
+      expect(inferTerminalCursorStyle(['hello', '-- REPLACE --'])).toBe('underline');
+    });
+  });
+});

@@ -1,0 +1,100 @@
+import type { HostConnectionState } from '@agent-monitor/shared';
+
+export interface RawTmuxPane {
+  sessionId: string;
+  sessionName: string;
+  sessionAttached: boolean;
+  windowId: string;
+  windowIndex: number;
+  windowName: string;
+  windowActive: boolean;
+  paneId: string;
+  paneIndex: number;
+  width: number;
+  height: number;
+  windowPaneCount?: number;
+  windowZoomed?: boolean;
+  active: boolean;
+  dead: boolean;
+  currentCommand: string;
+  paneTitle: string;
+  currentPath: string;
+  pid: number;
+}
+
+export interface CaptureResult {
+  ansi: string;
+  plain: string;
+}
+
+export interface PaneFrameResult {
+  width: number;
+  height: number;
+  cursorX: number;
+  cursorY: number;
+  cursorVisible: boolean;
+  alternateOn: boolean;
+  mouseEnabled?: boolean;
+  mouseSgr?: boolean;
+  historyAnsi: string;
+  screenAnsi: string;
+}
+
+export interface NewWindowOptions {
+  windowName?: string;
+  cwd?: string;
+  command?: string;
+}
+
+export interface HostDriverStatus {
+  connectionState: HostConnectionState;
+  latencyMs: number | null;
+  lastSeenAt: number | null;
+  errorMessage: string | null;
+}
+
+export interface PaneZoomResult {
+  changed: boolean;
+  zoomed: boolean;
+}
+
+export interface PasteImageResult {
+  mode: 'clipboard' | 'path';
+  path: string;
+}
+
+export interface HostDriver {
+  readonly hostId: string;
+  readonly isLocal: boolean;
+  getStatus(): HostDriverStatus;
+  listPanes(): Promise<RawTmuxPane[]>;
+  capturePane(paneId: string, lines?: number): Promise<CaptureResult>;
+  capturePaneFrame?(paneId: string, historyLines?: number): Promise<PaneFrameResult>;
+  sendText(paneId: string, text: string, submit?: boolean): Promise<void>;
+  sendRawInput?(paneId: string, data: string): Promise<void>;
+  sendRawInputAndCapture?(
+    paneId: string,
+    data: string,
+    historyLines?: number
+  ): Promise<PaneFrameResult>;
+  pasteText?(paneId: string, text: string): Promise<void>;
+  pasteTextAndCapture?(
+    paneId: string,
+    text: string,
+    historyLines?: number
+  ): Promise<PaneFrameResult>;
+  pasteImage?(paneId: string, imageBytes: Buffer, mimeType: string): Promise<PasteImageResult>;
+  sendKey(paneId: string, tmuxKey: string): Promise<void>;
+  newWindow(sessionName: string, opts?: NewWindowOptions): Promise<void>;
+  openOrCreateWindow?(
+    sessionName: string,
+    opts?: NewWindowOptions
+  ): Promise<{ paneId: string; sessionName: string }>;
+  renameSession?(oldName: string, newName: string): Promise<void>;
+  toggleZoomPane?(paneId: string): Promise<void>;
+  setPaneZoom?(paneId: string, zoomed: boolean): Promise<PaneZoomResult>;
+  killPane(paneId: string): Promise<void>;
+  killSession?(sessionName: string): Promise<void>;
+  reconnect(): Promise<void>;
+  dispose(): Promise<void>;
+}

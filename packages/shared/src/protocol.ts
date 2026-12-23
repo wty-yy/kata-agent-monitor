@@ -1,0 +1,207 @@
+import type {
+  AppSettings,
+  ConversationTranscriptResponse,
+  FeishuSessionMeta,
+  HostInfo,
+  LatestReplySummary,
+  MonitorSnapshot,
+  PaneCaptureResponse,
+  PaneInfo,
+  SshConfigHost,
+} from './types.js';
+import type { NormalizedSnapshot, SnapshotDelta } from './snapshot-delta.js';
+import type { PaneTermDelta } from './pane-term-delta.js';
+
+// ---- REST API Payloads ----
+
+export interface AuthStatusResponse {
+  authenticated: boolean;
+  authRequired: boolean;
+  setupRequired: boolean;
+}
+
+export interface LoginRequest {
+  password: string;
+}
+
+export interface CreateHostRequest {
+  name: string;
+  sshHost: string;
+  sshPort?: number;
+  sshUser?: string;
+}
+
+export interface UpdateHostRequest {
+  name?: string;
+  sshHost?: string;
+  sshPort?: number;
+  sshUser?: string;
+  enabled?: boolean;
+  order?: number;
+}
+
+export interface SshConfigResponse {
+  candidates: SshConfigHost[];
+}
+
+export interface SendMessageRequest {
+  text: string;
+  submit?: boolean;
+}
+
+export interface SendKeyRequest {
+  key: string;
+}
+
+export interface SetReadRequest {
+  unread: boolean;
+}
+
+export interface SetPinRequest {
+  pinned: boolean;
+}
+
+export interface UpdatePaneMetaRequest {
+  customAlias: string | null;
+}
+
+export interface MarkAllReadRequest {
+  hostId?: string;
+}
+
+export interface NewWindowRequest {
+  hostId: string;
+  sessionName: string;
+  windowName?: string;
+  cwd?: string;
+  command?: string;
+}
+
+export interface RenameSessionRequest {
+  hostId: string;
+  sessionName: string;
+  newSessionName: string;
+}
+
+export interface UpdateFeishuSessionRequest {
+  workspaceName?: string;
+  modelOverride?: string | null;
+  accountOverride?: string | null;
+  autoApproveMode?: string | null;
+  docAlias?: string;
+  resetConversation?: boolean;
+}
+
+export interface OpenFeishuInTmuxRequest {
+  sessionName?: string;
+  windowName?: string;
+}
+
+export interface OpenFeishuInTmuxResponse {
+  ok: boolean;
+  sessionName: string;
+  paneId: string;
+  paneKey: string;
+  alreadyOpen?: boolean;
+}
+
+export interface SendFeishuMessageResponse {
+  ok: boolean;
+  delivery: 'headless' | 'tmux';
+  paneKey: string;
+}
+
+export interface KillPaneRequest {
+  confirm: true;
+}
+
+export type UpdateSettingsRequest = Partial<AppSettings>;
+
+export interface TestWebhookResponse {
+  ok: boolean;
+  statusCode?: number;
+  error?: string;
+}
+
+export interface PaneReplyResponse {
+  paneKey: string;
+  latestReply: LatestReplySummary | null;
+}
+
+// ---- WebSocket Messages (/ws/events) ----
+
+export type PaneEventType = 'completed' | 'needs_attention' | 'running' | 'removed';
+
+export type ServerEventMessage =
+  | { type: 'snapshot'; data: MonitorSnapshot }
+  | { type: 'snapshot_init'; epoch: string; seq: number; state: NormalizedSnapshot }
+  | { type: 'snapshot_delta'; epoch: string; delta: SnapshotDelta }
+  | { type: 'sync_ok'; epoch: string; seq: number }
+  | { type: 'pane_event'; event: PaneEventType; pane: PaneInfo; timestamp: number }
+  | {
+      type: 'pane_capture';
+      paneKey: string;
+      ansi: string;
+      plain: string;
+      width: number;
+      height: number;
+      capturedAt: number;
+    }
+  | { type: 'host_status'; host: HostInfo }
+  | { type: 'pong'; timestamp: number };
+
+export type ClientEventMessage =
+  | { type: 'subscribe_pane'; paneKey: string | null; lines?: number }
+  | { type: 'focus_pane'; paneKey: string | null }
+  | { type: 'visibility'; hidden: boolean; epoch?: string; sinceSeq?: number }
+  | { type: 'resync'; epoch?: string; sinceSeq?: number }
+  | { type: 'request_snapshot' }
+  | { type: 'ping' };
+
+// ---- WebSocket Messages (/ws/pty) ----
+
+export type ServerPtyMessage =
+  | { type: 'ready'; paneKey: string; cols: number; rows: number }
+  | { type: 'output'; data: string }
+  | { type: 'exit'; code: number | null; signal?: number }
+  | { type: 'error'; message: string }
+  | { type: 'pong'; ts?: number };
+
+export type ClientPtyMessage =
+  | { type: 'input'; data: string }
+  | { type: 'resize'; cols: number; rows: number }
+  | { type: 'ping' };
+
+// ---- WebSocket Messages (/ws/pane-term — Single-Pane Interactive xterm.js) ----
+
+export interface PaneTerminalFrame {
+  paneKey: string;
+  width: number;
+  height: number;
+  cursorX: number;
+  cursorY: number;
+  cursorVisible: boolean;
+  alternateOn: boolean;
+  mouseEnabled?: boolean;
+  mouseSgr?: boolean;
+  historyAnsi: string;
+  screenAnsi: string;
+  capturedAt: number;
+}
+
+export type ServerPaneTermMessage =
+  | { type: 'frame'; frame: PaneTerminalFrame; historyChanged: boolean; seq?: number }
+  | { type: 'frame_delta'; delta: PaneTermDelta }
+  | { type: 'error'; message: string }
+  | { type: 'closed'; reason: string }
+  | { type: 'pong'; ts?: number };
+
+export type ClientPaneTermMessage =
+  | { type: 'input'; data: string }
+  | { type: 'paste'; data: string }
+  | { type: 'refresh' }
+  | { type: 'pause' }
+  | { type: 'resume' }
+  | { type: 'ping' };
+
+export type { ConversationTranscriptResponse, FeishuSessionMeta, PaneCaptureResponse };

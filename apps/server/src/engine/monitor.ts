@@ -1,0 +1,1354 @@
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type {
+  AppSettings,
+  ConversationTranscriptResponse,
+  CreateHostRequest,
+  HostInfo,
+  HostTree,
+  MonitorSnapshot,
+  NewWindowRequest,
+  OpenFeishuInTmuxRequest,
+  OpenFeishuInTmuxResponse,
+  PaneCaptureResponse,
+  PaneEventType,
+  PaneInfo,
+  RenameSessionRequest,
+  SendFeishuMessageResponse,
+  SshConfigHost,
+  TestWebhookResponse,
+  UpdateFeishuSessionRequest,
+  UpdateHostRequest,
+} from '@agent-monitor/shared';
+import { makePaneKey, parsePaneKey } from '@agent-monitor/shared';
+import type { AppDatabase, StoredHost } from '../db.js';
+import { LocalTmuxDriver } from '../drivers/local-tmux.js';
+import { parseSshConfig } from '../drivers/ssh-config.js';
+import { SshTmuxDriver } from '../drivers/ssh-tmux.js';
+import { shellQuote } from '../drivers/tmux-parser.js';
+import type { HostDriver, RawTmuxPane } from '../drivers/types.js';
+import { detectAgent } from '../enrichment/agent-detector.js';
+import { AgyEnricher } from '../enrichment/agy-enricher.js';
+import { ClaudeCodexEnricher } from '../enrichment/claude-codex-enricher.js';
+import {
+  FEISHU_SESSION_ID,
+  FEISHU_SESSION_NAME,
+  FEISHU_WINDOW_ID,
+  FEISHU_WINDOW_NAME,
+  FeishuAgentMonitor,
+  MAX_RECENT_FEISHU_SESSIONS,
+  computeFeishuSessionSortTimestamp,
+  isFeishuPaneId,
+  resolveFeishuDisplayTitle,
+} from '../enrichment/feishu-agent.js';
+import { WebhookDispatcher } from '../webhook.js';
+import {
+  assembleSnapshot,
+  buildSessionTrees,
+  computeHostStats,
+  evaluatePaneTransition,
+  type NativeEnrichmentSignal,
+  type PaneRuntimeState,
+} from './state-machine.js';
+
+export interface MonitorEngineOptions {
+  db: AppDatabase;
+  dataDir: string;
+  localDriver?: HostDriver;
+  agyEnricher?: AgyEnricher;
+  claudeCodexEnricher?: ClaudeCodexEnricher;
+  feishuMonitor?: FeishuAgentMonitor | null;
+  logger?: {
+    info: (msg: string) => void;
+    warn: (msg: string) => void;
+    error: (msg: string) => void;
+  };
+}
+
+interface HostPollCache {
+  hostInfo: HostInfo;
+  panes: PaneInfo[];
+  rawSessionAttached: Map<string, boolean>;
+  rawWindowActive: Map<string, boolean>;
+  hydrated: boolean;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let cursor = 0;
+
+  async function run(): Promise<void> {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await worker(items[idx]);
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(limit, items.length) }, () => run());
+  await Promise.all(workers);
+  return results;
+}
+
+export class MonitorEngine extends EventEmitter {
+  private readonly db: AppDatabase;
+  private readonly sshControlDir: string;
+  private readonly localDriver: HostDriver;
+  private readonly sshDrivers = new Map<string, SshTmuxDriver>();
+  private readonly agyEnricher: AgyEnricher;
+  private readonly claudeCodexEnricher: ClaudeCodexEnricher;
+  private readonly feishuMonitor: FeishuAgentMonitor | null;
+  private readonly webhooks: WebhookDispatcher;
+  private readonly logger?: MonitorEngineOptions['logger'];
+
+  private readonly hostCaches = new Map<string, HostPollCache>();
+  private readonly paneRuntime = new Map<string, PaneRuntimeState>();
+  private readonly paneByKey = new Map<string, PaneInfo>();
+  private readonly inFlightHosts = new Set<string>();
+  private readonly subscribedPanes = new Set<string>();
+  private readonly zoomChains = new Map<string, Promise<unknown>>();
+  private readonly hostBackoff = new Map<string, { failures: number; nextRetryAt: number }>();
+
+  private settings: AppSettings;
+  private snapshot: MonitorSnapshot;
+  private pollTimer: NodeJS.Timeout | null = null;
+  private running = false;
+
+  constructor(options: MonitorEngineOptions) {
+    super();
+    this.db = options.db;
+    const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'u';
+    this.sshControlDir = path.join(os.tmpdir(), `am-ssh-${uid}`);
+    this.localDriver = options.localDriver ?? new LocalTmuxDriver();
+    this.agyEnricher = options.agyEnricher ?? new AgyEnricher();
+    this.claudeCodexEnricher = options.claudeCodexEnricher ?? new ClaudeCodexEnricher();
+    this.feishuMonitor =
+      options.feishuMonitor !== undefined
+        ? options.feishuMonitor
+        : new FeishuAgentMonitor({
+            onActivity: () => {
+              setTimeout(() => {
+                void this.pollHost('local');
+              }, 120);
+            },
+          });
+    this.logger = options.logger;
+
+    this.settings = this.db.getSettings();
+    this.webhooks = new WebhookDispatcher(
+      () => this.settings,
+      (errMsg) => this.logger?.warn(errMsg)
+    );
+
+    this.initHostsFromDb();
+    this.snapshot = this.rebuildSnapshot();
+  }
+
+  private createLocalHostInfo(): HostInfo {
+    const driverStatus = this.localDriver.getStatus();
+    return {
+      id: 'local',
+      name: '本机',
+      type: 'local',
+      enabled: true,
+      isLocal: true,
+      order: 0,
+      connectionState: driverStatus.connectionState,
+      lastSeenAt: driverStatus.lastSeenAt,
+      latencyMs: driverStatus.latencyMs,
+      errorMessage: driverStatus.errorMessage,
+      stats: { totalPanes: 0, agentPanes: 0, needsAttention: 0, unreadCompleted: 0, running: 0 },
+    };
+  }
+
+  private createRemoteHostInfo(stored: StoredHost, driver?: SshTmuxDriver): HostInfo {
+    const status = driver?.getStatus() ?? {
+      connectionState: stored.enabled ? 'disconnected' : 'disconnected',
+      latencyMs: null,
+      lastSeenAt: null,
+      errorMessage: null,
+    };
+    return {
+      id: stored.id,
+      name: stored.name,
+      type: 'ssh',
+      sshHost: stored.sshHost,
+      sshPort: stored.sshPort,
+      sshUser: stored.sshUser,
+      enabled: stored.enabled,
+      isLocal: false,
+      order: stored.order,
+      connectionState: stored.enabled ? status.connectionState : 'disconnected',
+      lastSeenAt: status.lastSeenAt,
+      latencyMs: status.latencyMs,
+      errorMessage: stored.enabled ? status.errorMessage : null,
+      stats: { totalPanes: 0, agentPanes: 0, needsAttention: 0, unreadCompleted: 0, running: 0 },
+    };
+  }
+
+  private initHostsFromDb(): void {
+    this.hostCaches.set('local', {
+      hostInfo: this.createLocalHostInfo(),
+      panes: [],
+      rawSessionAttached: new Map(),
+      rawWindowActive: new Map(),
+      hydrated: false,
+    });
+
+    for (const stored of this.db.listRemoteHosts()) {
+      const driver = new SshTmuxDriver({
+        hostId: stored.id,
+        sshHost: stored.sshHost,
+        sshPort: stored.sshPort,
+        sshUser: stored.sshUser,
+        controlDir: this.sshControlDir,
+      });
+      this.sshDrivers.set(stored.id, driver);
+      this.hostCaches.set(stored.id, {
+        hostInfo: this.createRemoteHostInfo(stored, driver),
+        panes: [],
+        rawSessionAttached: new Map(),
+        rawWindowActive: new Map(),
+        hydrated: false,
+      });
+    }
+  }
+
+  public start(): void {
+    if (this.running) return;
+    this.running = true;
+    void this.pollTick();
+  }
+
+  public async stop(): Promise<void> {
+    this.running = false;
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+    this.agyEnricher.close();
+    this.feishuMonitor?.close();
+    await this.localDriver.dispose();
+    await Promise.all(Array.from(this.sshDrivers.values()).map((d) => d.dispose()));
+  }
+
+  private scheduleNextPoll(): void {
+    if (!this.running) return;
+    if (this.pollTimer) clearTimeout(this.pollTimer);
+    this.pollTimer = setTimeout(() => {
+      void this.pollTick();
+    }, this.settings.pollIntervalMs);
+  }
+
+  private async pollTick(): Promise<void> {
+    if (!this.running) return;
+    try {
+      await this.pollAllEnabledHosts();
+    } catch (err) {
+      this.logger?.error(`Poll tick error: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.scheduleNextPoll();
+    }
+  }
+
+  /**
+   * Polls local host first (never blocked by SSH) and fires remote SSH hosts in parallel.
+   */
+  public async pollAllEnabledHosts(): Promise<void> {
+    const now = Date.now();
+    const tasks: Array<Promise<void>> = [this.pollHost('local')];
+
+    for (const stored of this.db.listRemoteHosts()) {
+      if (!stored.enabled) continue;
+      const backoff = this.hostBackoff.get(stored.id);
+      if (backoff && now < backoff.nextRetryAt) continue;
+      tasks.push(this.pollHost(stored.id));
+    }
+
+    await Promise.allSettled(tasks);
+  }
+
+  public async pollHost(hostId: string): Promise<void> {
+    if (this.inFlightHosts.has(hostId)) return;
+    const cache = this.hostCaches.get(hostId);
+    const driver = this.getDriver(hostId);
+    if (!cache || !driver) return;
+
+    this.inFlightHosts.add(hostId);
+    const prevConnectionState = cache.hostInfo.connectionState;
+
+    try {
+      const rawPanes = (await driver.listPanes()).filter(
+        (raw) => !raw.sessionName.startsWith('_am_pty_')
+      );
+      const now = Date.now();
+      const persistedMap = this.db.getAllPaneStates();
+      const isInitialPoll = !cache.hydrated;
+
+      // Detect agent kind for every pane
+      const detectedList = rawPanes.map((raw) => ({
+        raw,
+        paneKey: makePaneKey(hostId, raw.paneId),
+        detection: detectAgent(raw, driver.isLocal),
+      }));
+
+      // Decide which panes to capture in background poll:
+      // All agent panes, pinned panes, subscribed panes, and (on local host) panes with existing runtime activity
+      const captureTargets = detectedList.filter(({ paneKey, detection }) => {
+        const persisted = persistedMap.get(paneKey);
+        const runtime = this.paneRuntime.get(paneKey);
+        return (
+          detection.isAgent ||
+          persisted?.pinned === true ||
+          runtime?.pinned === true ||
+          this.subscribedPanes.has(paneKey)
+        );
+      });
+
+      const captureMap = new Map<string, string>();
+      if (!driver.isLocal && driver instanceof SshTmuxDriver && captureTargets.length > 0) {
+        const batched = await driver.capturePanesBatch(
+          captureTargets.map((item) => item.raw.paneId),
+          160
+        );
+        if (batched) {
+          for (const item of captureTargets) {
+            const plain = batched.get(item.raw.paneId);
+            if (plain !== undefined) {
+              captureMap.set(item.paneKey, plain);
+            }
+          }
+        } else {
+          await mapWithConcurrency(captureTargets, 2, async (item) => {
+            try {
+              const cap = await driver.capturePane(item.raw.paneId, 160);
+              captureMap.set(item.paneKey, cap.plain);
+            } catch {
+              // Pane may have closed mid-poll
+            }
+          });
+        }
+      } else {
+        await mapWithConcurrency(captureTargets, 6, async (item) => {
+          try {
+            const cap = await driver.capturePane(item.raw.paneId, 160);
+            captureMap.set(item.paneKey, cap.plain);
+          } catch {
+            // Pane may have closed mid-poll
+          }
+        });
+      }
+
+      const nextPanes: PaneInfo[] = [];
+      const seenKeys = new Set<string>();
+      const rawSessionAttached = new Map<string, boolean>();
+      const rawWindowActive = new Map<string, boolean>();
+      const pendingEvents: Array<{ event: PaneEventType; pane: PaneInfo; timestamp: number }> = [];
+
+      const [remoteAgyResult, remoteCodexMap] =
+        !driver.isLocal && driver instanceof SshTmuxDriver
+          ? await Promise.all([
+              driver.enrichRemoteAgy(
+                detectedList
+                  .filter(
+                    (d) =>
+                      (d.detection.agentKind === 'agy' || d.detection.agentKind === 'agy2') &&
+                      Boolean(d.detection.conversationId)
+                  )
+                  .map((d) => d.detection.conversationId as string),
+                detectedList
+                  .filter(
+                    (d) =>
+                      (d.detection.agentKind === 'agy' || d.detection.agentKind === 'agy2') &&
+                      !d.detection.conversationId &&
+                      d.raw.pid > 0
+                  )
+                  .map((d) => d.raw.pid)
+              ),
+              driver.enrichRemoteCodex(
+                detectedList
+                  .filter((d) => d.detection.agentKind === 'codex')
+                  .map((d) => ({
+                    paneId: d.raw.paneId,
+                    cwd: d.raw.currentPath,
+                    title: d.raw.paneTitle,
+                  }))
+              ),
+            ])
+          : [null, null];
+
+      for (const { raw, paneKey, detection } of detectedList) {
+        seenKeys.add(paneKey);
+        rawSessionAttached.set(raw.sessionId, raw.sessionAttached);
+        rawWindowActive.set(raw.windowId, raw.windowActive);
+
+        const effectiveConversationId =
+          detection.conversationId ??
+          (!driver.isLocal && remoteAgyResult
+            ? remoteAgyResult.pidToConvId.get(raw.pid) ?? null
+            : null);
+
+        const native = driver.isLocal
+          ? this.getNativeEnrichment(detection.agentKind, effectiveConversationId, raw)
+          : detection.agentKind === 'codex' && remoteCodexMap
+            ? remoteCodexMap.get(raw.paneId) ?? null
+            : effectiveConversationId && remoteAgyResult
+              ? remoteAgyResult.byConvId.get(effectiveConversationId) ?? null
+              : null;
+
+        const prevRuntime = this.paneRuntime.get(paneKey) ?? null;
+        const persisted = persistedMap.get(paneKey) ?? null;
+
+        const evaluated = evaluatePaneTransition({
+          hostId,
+          hostName: cache.hostInfo.name,
+          raw,
+          isAgent: detection.isAgent,
+          agentKind: detection.agentKind,
+          conversationId: effectiveConversationId,
+          plainCapture: captureMap.get(paneKey) ?? null,
+          native,
+          prev: prevRuntime,
+          persisted,
+          isInitialPoll,
+          silenceThresholdMs: this.settings.silenceThresholdMs,
+          now,
+        });
+
+        this.paneRuntime.set(paneKey, evaluated.runtime);
+        this.paneByKey.set(paneKey, evaluated.pane);
+        nextPanes.push(evaluated.pane);
+
+        if (evaluated.shouldPersist) {
+          this.db.upsertPaneState(paneKey, {
+            unread: evaluated.runtime.unread,
+            pinned: evaluated.runtime.pinned,
+            customAlias: evaluated.runtime.customAlias,
+            lastCompletedAt: evaluated.runtime.lastCompletedAt,
+            lastReadAt: evaluated.runtime.lastReadAt,
+            latestReply: evaluated.runtime.latestReply,
+          });
+        }
+
+        if (evaluated.emittedEvent) {
+          pendingEvents.push({
+            event: evaluated.emittedEvent,
+            pane: evaluated.pane,
+            timestamp: now,
+          });
+        }
+      }
+
+      // Append virtual headless `feishu-agent` sessions under local host (`feishu-agent` group),
+      // sorted strictly by most recent completion time descending (with live running/approval turns on top).
+      if (driver.isLocal && this.feishuMonitor?.isAvailable()) {
+        const allFeishuSessions = this.feishuMonitor.listSessions({ includeAll: true });
+
+        const enrichedFeishu = allFeishuSessions.map((fsess) => {
+          const paneKey = makePaneKey(hostId, fsess.paneId);
+          const agy = fsess.conversationId ? this.agyEnricher.enrich(fsess.conversationId, now) : null;
+          const persisted = persistedMap.get(paneKey) ?? null;
+          const isRunning = fsess.isRunning || Boolean(agy?.isRunning);
+          const waitingForUser = fsess.isWaitingApproval || Boolean(agy?.waitingForUser);
+          const sortTs = computeFeishuSessionSortTimestamp({
+            lastCompletedAt: persisted?.lastCompletedAt,
+            latestReplyAt: agy?.latestReply?.capturedAt,
+            agyLastModifiedAt: agy?.lastModifiedMs,
+            dbUpdatedAt: fsess.updatedAtMs,
+            isRunning,
+            isWaitingApproval: waitingForUser,
+            now,
+          });
+          return { fsess, paneKey, agy, persisted, isRunning, waitingForUser, sortTs };
+        });
+
+        enrichedFeishu.sort((a, b) => {
+          if (b.sortTs !== a.sortTs) return b.sortTs - a.sortTs;
+          if (b.fsess.updatedAtMs !== a.fsess.updatedAtMs) {
+            return b.fsess.updatedAtMs - a.fsess.updatedAtMs;
+          }
+          return a.fsess.chatId.localeCompare(b.fsess.chatId);
+        });
+
+        const feishuEntries: typeof enrichedFeishu = [];
+        let idleKept = 0;
+        for (const entry of enrichedFeishu) {
+          const alwaysKeep =
+            entry.isRunning || entry.waitingForUser || entry.fsess.meta.activeGoals.length > 0;
+          if (alwaysKeep) {
+            feishuEntries.push(entry);
+          } else if (idleKept < MAX_RECENT_FEISHU_SESSIONS) {
+            feishuEntries.push(entry);
+            idleKept += 1;
+          }
+        }
+
+        if (feishuEntries.length > 0) {
+          rawSessionAttached.set(FEISHU_SESSION_ID, true);
+          rawWindowActive.set(FEISHU_WINDOW_ID, false);
+        }
+
+        feishuEntries.forEach(({ fsess, paneKey, agy, persisted, isRunning, waitingForUser }, idx) => {
+          seenKeys.add(paneKey);
+
+          const raw: RawTmuxPane = {
+            sessionId: FEISHU_SESSION_ID,
+            sessionName: FEISHU_SESSION_NAME,
+            sessionAttached: true,
+            windowId: FEISHU_WINDOW_ID,
+            windowIndex: 1,
+            windowName: FEISHU_WINDOW_NAME,
+            windowActive: false,
+            paneId: fsess.paneId,
+            paneIndex: idx + 1,
+            width: 120,
+            height: 40,
+            windowPaneCount: feishuEntries.length,
+            windowZoomed: false,
+            active: false,
+            dead: false,
+            currentCommand: fsess.agentKind,
+            paneTitle: fsess.meta.threadId
+              ? `飞书话题 · ${fsess.workspaceName}`
+              : `飞书会话 · ${fsess.workspaceName}`,
+            currentPath: fsess.workspacePath,
+            pid: fsess.runningPid,
+          };
+
+          const effectiveGoal = fsess.feishuGoalProgress ?? agy?.goalProgress ?? null;
+          const isMonitoring =
+            !isRunning && (Boolean(fsess.feishuGoalProgress?.active) || Boolean(agy?.isMonitoring));
+          const promptHint = fsess.approvalSummary ?? agy?.promptHint ?? null;
+
+          const native: NativeEnrichmentSignal = {
+            conversationTitle: resolveFeishuDisplayTitle({
+              rawTitle: agy?.title,
+              latestPrompt: agy?.latestPrompt,
+              goalTitle: effectiveGoal?.goalTitle,
+              workspaceName: fsess.workspaceName,
+              hasThread: Boolean(fsess.meta.threadId),
+            }),
+            status: isRunning ? 'CASCADE_RUN_STATUS_RUNNING' : (agy?.status ?? 'CASCADE_RUN_STATUS_IDLE'),
+            stepCount: agy?.stepCount ?? 0,
+            isRunning,
+            isMonitoring,
+            waitingForUser,
+            promptHint,
+            latestReply: agy?.latestReply ?? null,
+            latestPrompt: agy?.latestPrompt ?? null,
+            hasReplyForLatestPrompt: isRunning
+              ? false
+              : (agy?.hasReplyForLatestPrompt ?? Boolean(agy?.latestReply)),
+            currentProgress: fsess.isWaitingApproval
+              ? fsess.approvalSummary
+              : isRunning
+                ? (agy?.currentProgress ?? '飞书 Agent 正在处理中...')
+                : (fsess.feishuGoalProgress?.phaseLabel ?? agy?.currentProgress ?? null),
+            goalProgress: effectiveGoal,
+            lastModifiedMs:
+              Math.max(agy?.latestReply?.capturedAt ?? 0, agy?.lastModifiedMs ?? 0, fsess.updatedAtMs) ||
+              fsess.updatedAtMs,
+            source: 'native',
+          };
+
+          const prevRuntime = this.paneRuntime.get(paneKey) ?? null;
+
+          const evaluated = evaluatePaneTransition({
+            hostId,
+            hostName: cache.hostInfo.name,
+            raw,
+            isAgent: true,
+            agentKind: fsess.agentKind,
+            conversationId: fsess.conversationId,
+            plainCapture: null,
+            native,
+            prev: prevRuntime,
+            persisted,
+            isInitialPoll,
+            silenceThresholdMs: this.settings.silenceThresholdMs,
+            now,
+          });
+
+          const enrichedPane: PaneInfo = {
+            ...evaluated.pane,
+            target: `feishu:${fsess.workspaceName}#${idx + 1}`,
+            sourceKind: 'feishu',
+            feishuMeta: fsess.meta,
+          };
+
+          this.paneRuntime.set(paneKey, evaluated.runtime);
+          this.paneByKey.set(paneKey, enrichedPane);
+          nextPanes.push(enrichedPane);
+
+          if (evaluated.shouldPersist) {
+            this.db.upsertPaneState(paneKey, {
+              unread: evaluated.runtime.unread,
+              pinned: evaluated.runtime.pinned,
+              customAlias: evaluated.runtime.customAlias,
+              lastCompletedAt: evaluated.runtime.lastCompletedAt,
+              lastReadAt: evaluated.runtime.lastReadAt,
+              latestReply: evaluated.runtime.latestReply,
+            });
+          }
+
+          if (evaluated.emittedEvent) {
+            pendingEvents.push({
+              event: evaluated.emittedEvent,
+              pane: enrichedPane,
+              timestamp: now,
+            });
+          }
+        });
+      }
+
+      // Detect removed panes on this host
+      for (const oldPane of cache.panes) {
+        if (!seenKeys.has(oldPane.key)) {
+          this.paneRuntime.delete(oldPane.key);
+          this.paneByKey.delete(oldPane.key);
+          if (!isInitialPoll) {
+            pendingEvents.push({ event: 'removed', pane: oldPane, timestamp: now });
+          }
+        }
+      }
+
+      this.hostBackoff.delete(hostId);
+      const driverStatus = driver.getStatus();
+      cache.hydrated = true;
+      cache.panes = nextPanes;
+      cache.rawSessionAttached = rawSessionAttached;
+      cache.rawWindowActive = rawWindowActive;
+      cache.hostInfo = {
+        ...cache.hostInfo,
+        connectionState: driverStatus.connectionState,
+        latencyMs: driverStatus.latencyMs,
+        lastSeenAt: driverStatus.lastSeenAt,
+        errorMessage: driverStatus.errorMessage,
+        stats: computeHostStats(nextPanes),
+      };
+
+      this.snapshot = this.rebuildSnapshot();
+      this.emit('snapshot', this.snapshot);
+
+      if (cache.hostInfo.connectionState !== prevConnectionState) {
+        this.emit('host_status', cache.hostInfo);
+      }
+
+      for (const ev of pendingEvents) {
+        this.emit('pane_event', ev);
+        if (ev.event === 'needs_attention' || ev.event === 'completed') {
+          this.webhooks.dispatchPaneEvent(ev.event, ev.pane);
+        }
+      }
+    } catch {
+      if (!driver.isLocal) {
+        const prev = this.hostBackoff.get(hostId);
+        const failures = (prev?.failures ?? 0) + 1;
+        const delayMs = Math.min(30_000, 5_000 * 2 ** (failures - 1));
+        this.hostBackoff.set(hostId, { failures, nextRetryAt: Date.now() + delayMs });
+      }
+      const driverStatus = driver.getStatus();
+      cache.hostInfo = {
+        ...cache.hostInfo,
+        connectionState: driverStatus.connectionState,
+        latencyMs: driverStatus.latencyMs,
+        lastSeenAt: driverStatus.lastSeenAt,
+        errorMessage: driverStatus.errorMessage,
+        stats: computeHostStats(cache.panes),
+      };
+      this.snapshot = this.rebuildSnapshot();
+      this.emit('snapshot', this.snapshot);
+      if (cache.hostInfo.connectionState !== prevConnectionState) {
+        this.emit('host_status', cache.hostInfo);
+      }
+    } finally {
+      this.inFlightHosts.delete(hostId);
+    }
+  }
+
+  private getNativeEnrichment(
+    agentKind: PaneInfo['agentKind'],
+    conversationId: string | null,
+    raw: RawTmuxPane
+  ): NativeEnrichmentSignal | null {
+    if ((agentKind === 'agy' || agentKind === 'agy2') && conversationId) {
+      const agy = this.agyEnricher.enrich(conversationId);
+      if (!agy) return null;
+      return {
+        conversationTitle: agy.title,
+        status: agy.status,
+        stepCount: agy.stepCount,
+        isRunning: agy.isRunning,
+        isMonitoring: agy.isMonitoring,
+        waitingForUser: agy.waitingForUser,
+        promptHint: agy.promptHint,
+        latestReply: agy.latestReply,
+        latestPrompt: agy.latestPrompt,
+        hasReplyForLatestPrompt: agy.hasReplyForLatestPrompt,
+        currentProgress: agy.currentProgress,
+        goalProgress: agy.goalProgress,
+        lastModifiedMs: agy.lastModifiedMs,
+        source: 'hybrid',
+      };
+    }
+
+    if (agentKind === 'claude' && raw.currentPath) {
+      const claude = this.claudeCodexEnricher.enrichClaude(raw.currentPath);
+      if (!claude || (!claude.latestReply && !claude.latestPrompt && !claude.currentProgress)) {
+        return null;
+      }
+      return {
+        latestReply: claude.latestReply,
+        latestPrompt: claude.latestPrompt,
+        hasReplyForLatestPrompt: claude.hasReplyForLatestPrompt,
+        currentProgress: claude.currentProgress,
+        lastModifiedMs: claude.lastModifiedMs,
+        source: 'hybrid',
+      };
+    }
+
+    if (agentKind === 'codex' && raw.currentPath) {
+      const codex = this.claudeCodexEnricher.enrichCodex(raw.currentPath);
+      if (!codex || (!codex.latestReply && !codex.latestPrompt && !codex.currentProgress)) {
+        return null;
+      }
+      return {
+        latestReply: codex.latestReply,
+        latestPrompt: codex.latestPrompt,
+        hasReplyForLatestPrompt: codex.hasReplyForLatestPrompt,
+        currentProgress: codex.currentProgress,
+        lastModifiedMs: codex.lastModifiedMs,
+        source: 'hybrid',
+      };
+    }
+
+    return null;
+  }
+
+  private rebuildSnapshot(): MonitorSnapshot {
+    const trees: HostTree[] = [];
+    for (const cache of this.hostCaches.values()) {
+      const sessions = buildSessionTrees(
+        cache.panes,
+        cache.rawSessionAttached,
+        cache.rawWindowActive
+      );
+      trees.push({
+        host: cache.hostInfo,
+        sessions,
+      });
+    }
+    return assembleSnapshot(trees, Date.now());
+  }
+
+  // ---- Subscription tracking (used by /ws/events) ----
+
+  public addSubscribedPane(paneKey: string): void {
+    this.subscribedPanes.add(paneKey);
+  }
+
+  public removeSubscribedPane(paneKey: string): void {
+    this.subscribedPanes.delete(paneKey);
+  }
+
+  // ---- Read Queries ----
+
+  public getSnapshot(): MonitorSnapshot {
+    return this.snapshot;
+  }
+
+  public getPane(paneKey: string): PaneInfo | null {
+    return this.paneByKey.get(paneKey) ?? null;
+  }
+
+  public getHost(hostId: string): HostInfo | null {
+    return this.hostCaches.get(hostId)?.hostInfo ?? null;
+  }
+
+  public getDriver(hostId: string): HostDriver | null {
+    if (hostId === 'local') return this.localDriver;
+    return this.sshDrivers.get(hostId) ?? null;
+  }
+
+  public getSshDriver(hostId: string): SshTmuxDriver | null {
+    return this.sshDrivers.get(hostId) ?? null;
+  }
+
+  public getSshConfigCandidates(): SshConfigHost[] {
+    const existing = this.db.listRemoteHosts().map((h) => ({ name: h.name, sshHost: h.sshHost }));
+    return parseSshConfig(undefined, existing);
+  }
+
+  // ---- Pane Operations ----
+
+  public async capturePane(paneKey: string, lines = 300): Promise<PaneCaptureResponse> {
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
+    const driver = this.getDriver(parsed.hostId);
+    if (!driver) throw new Error(`Unknown host: ${parsed.hostId}`);
+
+    const result = await driver.capturePane(parsed.paneId, lines);
+    const pane = this.paneByKey.get(paneKey);
+    return {
+      paneKey,
+      ansi: result.ansi,
+      plain: result.plain,
+      width: pane?.width ?? 80,
+      height: pane?.height ?? 24,
+      capturedAt: Date.now(),
+    };
+  }
+
+  public async sendText(paneKey: string, text: string, submit = true): Promise<void> {
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
+    if (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId)) {
+      await this.sendFeishuMessage(paneKey, text);
+      return;
+    }
+    const driver = this.getDriver(parsed.hostId);
+    if (!driver) throw new Error(`Unknown host: ${parsed.hostId}`);
+
+    await driver.sendText(parsed.paneId, text, submit);
+    // Mark pane read upon user interaction
+    if (this.paneByKey.has(paneKey)) {
+      this.setPaneRead(paneKey, false);
+    }
+    setTimeout(() => {
+      void this.pollHost(parsed.hostId);
+    }, 250);
+  }
+
+  public getFeishuTranscript(paneKey: string, maxTurns = 40): ConversationTranscriptResponse {
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed || parsed.hostId !== 'local' || !isFeishuPaneId(parsed.paneId)) {
+      throw new Error(`Invalid Feishu session paneKey: ${paneKey}`);
+    }
+    if (!this.feishuMonitor) {
+      throw new Error('Feishu Agent monitor unavailable');
+    }
+    return this.feishuMonitor.readTranscript(paneKey, parsed.paneId, this.agyEnricher, maxTurns);
+  }
+
+  public async updateFeishuSession(
+    paneKey: string,
+    patch: UpdateFeishuSessionRequest
+  ): Promise<PaneInfo | null> {
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed || parsed.hostId !== 'local' || !isFeishuPaneId(parsed.paneId)) {
+      throw new Error(`Invalid Feishu session paneKey: ${paneKey}`);
+    }
+    if (!this.feishuMonitor) {
+      throw new Error('Feishu Agent monitor unavailable');
+    }
+    this.feishuMonitor.updateSession(parsed.paneId, patch);
+    await this.pollHost('local');
+    return this.paneByKey.get(paneKey) ?? null;
+  }
+
+  public async sendFeishuMessage(
+    paneKey: string,
+    text: string
+  ): Promise<SendFeishuMessageResponse> {
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed || parsed.hostId !== 'local' || !isFeishuPaneId(parsed.paneId)) {
+      throw new Error(`Invalid Feishu session paneKey: ${paneKey}`);
+    }
+    if (!this.feishuMonitor) {
+      throw new Error('Feishu Agent monitor unavailable');
+    }
+
+    const session = this.feishuMonitor.findSessionByPaneId(parsed.paneId);
+    if (!session) {
+      throw new Error(`Feishu session not found: ${paneKey}`);
+    }
+
+    // If this conversation is already open in a live local tmux pane, route directly to that tmux pane
+    if (session.conversationId) {
+      const liveTmuxPane = (this.hostCaches.get('local')?.panes ?? []).find(
+        (p) => p.sourceKind !== 'feishu' && p.conversationId === session.conversationId
+      );
+      if (liveTmuxPane) {
+        const tmuxParsed = parsePaneKey(liveTmuxPane.key);
+        if (tmuxParsed) {
+          await this.localDriver.sendText(tmuxParsed.paneId, text, true);
+          this.setPaneRead(paneKey, false);
+          this.setPaneRead(liveTmuxPane.key, false);
+          setTimeout(() => void this.pollHost('local'), 250);
+          return { ok: true, delivery: 'tmux', paneKey: liveTmuxPane.key };
+        }
+      }
+    }
+
+    this.feishuMonitor.sendFollowUpMessage(parsed.paneId, text);
+    if (this.paneByKey.has(paneKey)) {
+      this.setPaneRead(paneKey, false);
+    }
+    setTimeout(() => void this.pollHost('local'), 180);
+    return { ok: true, delivery: 'headless', paneKey };
+  }
+
+  public cancelFeishuTurn(paneKey: string): boolean {
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed || parsed.hostId !== 'local' || !isFeishuPaneId(parsed.paneId)) {
+      throw new Error(`Invalid Feishu session paneKey: ${paneKey}`);
+    }
+    if (!this.feishuMonitor) return false;
+    const cancelled = this.feishuMonitor.cancelWebTurn(parsed.paneId);
+    setTimeout(() => void this.pollHost('local'), 200);
+    return cancelled;
+  }
+
+  public async openFeishuInTmux(
+    paneKey: string,
+    opts: OpenFeishuInTmuxRequest = {}
+  ): Promise<OpenFeishuInTmuxResponse> {
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed || parsed.hostId !== 'local' || !isFeishuPaneId(parsed.paneId)) {
+      throw new Error(`Invalid Feishu session paneKey: ${paneKey}`);
+    }
+    if (!this.feishuMonitor) {
+      throw new Error('Feishu Agent monitor unavailable');
+    }
+
+    const session = this.feishuMonitor.findSessionByPaneId(parsed.paneId);
+    if (!session) {
+      throw new Error(`Feishu session not found: ${paneKey}`);
+    }
+
+    if (session.conversationId) {
+      const existing = (this.hostCaches.get('local')?.panes ?? []).find(
+        (p) => p.sourceKind !== 'feishu' && p.conversationId === session.conversationId
+      );
+      if (existing) {
+        return {
+          ok: true,
+          sessionName: existing.sessionName,
+          paneId: existing.paneId,
+          paneKey: existing.key,
+          alreadyOpen: true,
+        };
+      }
+    }
+
+    if (!this.localDriver.openOrCreateWindow) {
+      throw new Error('Local tmux driver does not support opening windows');
+    }
+
+    const bin = this.feishuMonitor.resolveAgyBinaryForSession(session);
+    const cmdParts = [shellQuote(bin)];
+    if (session.conversationId) {
+      cmdParts.push(`--conversation=${shellQuote(session.conversationId)}`);
+    }
+    if (session.meta.modelOverride) {
+      cmdParts.push('--model', shellQuote(session.meta.modelOverride));
+    }
+
+    const targetSession = opts.sessionName?.trim() || 'feishu';
+    const cwd = fs.existsSync(session.workspacePath) ? session.workspacePath : os.homedir();
+    const rawPane = this.paneByKey.get(paneKey);
+    const defaultWinName = (
+      opts.windowName?.trim() ||
+      rawPane?.customAlias ||
+      rawPane?.conversationTitle ||
+      session.workspaceName ||
+      'feishu'
+    )
+      .replace(/[^\p{L}\p{N}_.-]+/gu, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 28) || 'feishu';
+
+    const opened = await this.localDriver.openOrCreateWindow(targetSession, {
+      windowName: defaultWinName,
+      cwd,
+      command: cmdParts.join(' '),
+    });
+
+    await this.pollHost('local');
+    const newPaneKey = makePaneKey('local', opened.paneId);
+    return {
+      ok: true,
+      sessionName: opened.sessionName,
+      paneId: opened.paneId,
+      paneKey: newPaneKey,
+      alreadyOpen: false,
+    };
+  }
+
+  public async renameSession(req: RenameSessionRequest): Promise<void> {
+    const driver = this.getDriver(req.hostId);
+    if (!driver || !driver.renameSession) {
+      throw new Error(`Session rename unsupported for host: ${req.hostId}`);
+    }
+    if (req.sessionName === FEISHU_SESSION_NAME) {
+      throw new Error('feishu-agent 虚拟分组不支持改名，请在具体对话内修改 Session 配置');
+    }
+    await driver.renameSession(req.sessionName, req.newSessionName);
+    await this.pollHost(req.hostId);
+  }
+
+  public async sendKey(paneKey: string, key: string): Promise<void> {
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
+    const driver = this.getDriver(parsed.hostId);
+    if (!driver) throw new Error(`Unknown host: ${parsed.hostId}`);
+
+    await driver.sendKey(parsed.paneId, key);
+    setTimeout(() => {
+      void this.pollHost(parsed.hostId);
+    }, 250);
+  }
+
+  public async pasteImage(
+    paneKey: string,
+    imageBytes: Buffer,
+    mimeType: string
+  ): Promise<{ mode: 'clipboard' | 'path'; path: string }> {
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
+    const driver = this.getDriver(parsed.hostId);
+    if (!driver || !driver.pasteImage) {
+      throw new Error(`Image paste unsupported for host: ${parsed.hostId}`);
+    }
+
+    const res = await driver.pasteImage(parsed.paneId, imageBytes, mimeType);
+    if (this.paneByKey.has(paneKey)) {
+      this.setPaneRead(paneKey, false);
+    }
+    setTimeout(() => {
+      void this.pollHost(parsed.hostId);
+    }, 250);
+    return res;
+  }
+
+  public async toggleZoomPane(
+    paneKey: string,
+    zoomed?: boolean
+  ): Promise<{ changed: boolean; zoomed: boolean }> {
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
+    const driver = this.getDriver(parsed.hostId);
+    if (!driver) throw new Error(`Zoom unsupported for host: ${parsed.hostId}`);
+
+    const prevChain = this.zoomChains.get(parsed.hostId) ?? Promise.resolve();
+    const task = prevChain
+      .catch(() => {})
+      .then(async (): Promise<{ changed: boolean; zoomed: boolean }> => {
+        let result: { changed: boolean; zoomed: boolean };
+        if (zoomed !== undefined) {
+          if (!driver.setPaneZoom) throw new Error(`Zoom unsupported for host: ${parsed.hostId}`);
+          result = await driver.setPaneZoom(parsed.paneId, zoomed);
+        } else {
+          if (!driver.toggleZoomPane) throw new Error(`Zoom unsupported for host: ${parsed.hostId}`);
+          await driver.toggleZoomPane(parsed.paneId);
+          const prevZoomed = this.paneByKey.get(paneKey)?.windowZoomed ?? false;
+          result = { changed: true, zoomed: !prevZoomed };
+        }
+
+        const cachedZoomed = this.paneByKey.get(paneKey)?.windowZoomed;
+        const cachedActive = this.paneByKey.get(paneKey)?.active;
+        if (
+          result.changed ||
+          (cachedZoomed !== undefined && cachedZoomed !== result.zoomed) ||
+          (result.zoomed && cachedActive === false)
+        ) {
+          void this.pollHost(parsed.hostId);
+        }
+        return result;
+      });
+
+    this.zoomChains.set(parsed.hostId, task);
+    return task;
+  }
+
+  public setPaneRead(paneKey: string, unread: boolean): PaneInfo | null {
+    const pane = this.paneByKey.get(paneKey);
+    const runtime = this.paneRuntime.get(paneKey);
+    const now = Date.now();
+    const lastReadAt = unread ? (runtime?.lastReadAt ?? null) : now;
+
+    this.db.upsertPaneState(paneKey, { unread, lastReadAt });
+
+    if (!pane || !runtime) return null;
+
+    runtime.unread = unread;
+    runtime.lastReadAt = lastReadAt;
+    if (!unread && runtime.status === 'completed') {
+      runtime.status = 'idle';
+      runtime.statusReason = null;
+    } else if (unread && runtime.status === 'idle' && runtime.lastCompletedAt !== null) {
+      runtime.status = 'completed';
+    }
+
+    const updatedPane: PaneInfo = {
+      ...pane,
+      unread: runtime.unread,
+      lastReadAt: runtime.lastReadAt,
+      status: runtime.status,
+      statusReason: runtime.statusReason,
+    };
+
+    this.updateCachedPane(updatedPane);
+    return updatedPane;
+  }
+
+  public setPanePin(paneKey: string, pinned: boolean): PaneInfo | null {
+    const pane = this.paneByKey.get(paneKey);
+    const runtime = this.paneRuntime.get(paneKey);
+
+    this.db.upsertPaneState(paneKey, { pinned });
+
+    if (!pane || !runtime) return null;
+
+    runtime.pinned = pinned;
+    const updatedPane: PaneInfo = { ...pane, pinned };
+    this.updateCachedPane(updatedPane);
+    return updatedPane;
+  }
+
+  public updatePaneMeta(paneKey: string, customAlias: string | null): PaneInfo | null {
+    const cleaned = customAlias && customAlias.trim().length > 0 ? customAlias.trim().slice(0, 120) : null;
+    const pane = this.paneByKey.get(paneKey);
+    const runtime = this.paneRuntime.get(paneKey);
+
+    this.db.upsertPaneState(paneKey, { customAlias: cleaned });
+
+    if (!pane || !runtime) return null;
+
+    runtime.customAlias = cleaned;
+    const updatedPane: PaneInfo = { ...pane, customAlias: cleaned };
+    this.updateCachedPane(updatedPane);
+    return updatedPane;
+  }
+
+  public markAllRead(hostId?: string): number {
+    const dbCount = this.db.markAllRead(hostId);
+    const now = Date.now();
+    let changed = 0;
+
+    for (const [paneKey, pane] of this.paneByKey.entries()) {
+      if (hostId && pane.hostId !== hostId) continue;
+      if (!pane.unread) continue;
+      const runtime = this.paneRuntime.get(paneKey);
+      if (runtime) {
+        runtime.unread = false;
+        runtime.lastReadAt = now;
+        if (runtime.status === 'completed') {
+          runtime.status = 'idle';
+          runtime.statusReason = null;
+        }
+      }
+      const updated: PaneInfo = {
+        ...pane,
+        unread: false,
+        lastReadAt: now,
+        status: pane.status === 'completed' ? 'idle' : pane.status,
+        statusReason: pane.status === 'completed' ? null : pane.statusReason,
+      };
+      this.paneByKey.set(paneKey, updated);
+      changed++;
+    }
+
+    for (const cache of this.hostCaches.values()) {
+      if (hostId && cache.hostInfo.id !== hostId) continue;
+      cache.panes = cache.panes.map((p) => this.paneByKey.get(p.key) ?? p);
+      cache.hostInfo = { ...cache.hostInfo, stats: computeHostStats(cache.panes) };
+    }
+
+    this.snapshot = this.rebuildSnapshot();
+    this.emit('snapshot', this.snapshot);
+    return Math.max(dbCount, changed);
+  }
+
+  public async newWindow(req: NewWindowRequest): Promise<void> {
+    const driver = this.getDriver(req.hostId);
+    if (!driver) throw new Error(`Unknown host: ${req.hostId}`);
+    await driver.newWindow(req.sessionName, {
+      windowName: req.windowName,
+      cwd: req.cwd,
+      command: req.command,
+    });
+    setTimeout(() => {
+      void this.pollHost(req.hostId);
+    }, 300);
+  }
+
+  public async killPane(paneKey: string): Promise<void> {
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
+    const driver = this.getDriver(parsed.hostId);
+    if (!driver) throw new Error(`Unknown host: ${parsed.hostId}`);
+
+    await driver.killPane(parsed.paneId);
+    setTimeout(() => {
+      void this.pollHost(parsed.hostId);
+    }, 250);
+  }
+
+  private updateCachedPane(updatedPane: PaneInfo): void {
+    this.paneByKey.set(updatedPane.key, updatedPane);
+    const cache = this.hostCaches.get(updatedPane.hostId);
+    if (cache) {
+      cache.panes = cache.panes.map((p) => (p.key === updatedPane.key ? updatedPane : p));
+      cache.hostInfo = { ...cache.hostInfo, stats: computeHostStats(cache.panes) };
+    }
+    this.snapshot = this.rebuildSnapshot();
+    this.emit('snapshot', this.snapshot);
+  }
+
+  // ---- Host Management ----
+
+  public addHost(input: CreateHostRequest): HostInfo {
+    const stored = this.db.createHost(input);
+    const driver = new SshTmuxDriver({
+      hostId: stored.id,
+      sshHost: stored.sshHost,
+      sshPort: stored.sshPort,
+      sshUser: stored.sshUser,
+      controlDir: this.sshControlDir,
+    });
+    this.sshDrivers.set(stored.id, driver);
+    const hostInfo = this.createRemoteHostInfo(stored, driver);
+    this.hostCaches.set(stored.id, {
+      hostInfo,
+      panes: [],
+      rawSessionAttached: new Map(),
+      rawWindowActive: new Map(),
+      hydrated: false,
+    });
+
+    this.snapshot = this.rebuildSnapshot();
+    this.emit('snapshot', this.snapshot);
+
+    void this.pollHost(stored.id);
+    return hostInfo;
+  }
+
+  public async updateHost(hostId: string, patch: UpdateHostRequest): Promise<HostInfo | null> {
+    if (hostId === 'local') {
+      throw new Error('Cannot modify built-in local host');
+    }
+    const existing = this.db.getRemoteHost(hostId);
+    if (!existing) return null;
+
+    const updated = this.db.updateHost(hostId, patch);
+    if (!updated) return null;
+
+    const connectionChanged =
+      existing.sshHost !== updated.sshHost ||
+      existing.sshPort !== updated.sshPort ||
+      existing.sshUser !== updated.sshUser;
+
+    let driver = this.sshDrivers.get(hostId);
+    if (connectionChanged || !driver) {
+      await driver?.dispose();
+      driver = new SshTmuxDriver({
+        hostId: updated.id,
+        sshHost: updated.sshHost,
+        sshPort: updated.sshPort,
+        sshUser: updated.sshUser,
+        controlDir: this.sshControlDir,
+      });
+      this.sshDrivers.set(hostId, driver);
+    }
+
+    const cache = this.hostCaches.get(hostId);
+    const hostInfo = this.createRemoteHostInfo(updated, driver);
+    if (cache) {
+      cache.hostInfo = {
+        ...hostInfo,
+        stats: updated.enabled ? computeHostStats(cache.panes) : hostInfo.stats,
+      };
+      if (!updated.enabled) {
+        for (const p of cache.panes) {
+          this.paneByKey.delete(p.key);
+          this.paneRuntime.delete(p.key);
+        }
+        cache.panes = [];
+      }
+    } else {
+      this.hostCaches.set(hostId, {
+        hostInfo,
+        panes: [],
+        rawSessionAttached: new Map(),
+        rawWindowActive: new Map(),
+        hydrated: false,
+      });
+    }
+
+    this.snapshot = this.rebuildSnapshot();
+    this.emit('snapshot', this.snapshot);
+
+    if (updated.enabled) {
+      this.hostBackoff.delete(hostId);
+      void this.pollHost(hostId);
+    }
+
+    return this.hostCaches.get(hostId)!.hostInfo;
+  }
+
+  public async deleteHost(hostId: string): Promise<boolean> {
+    if (hostId === 'local') {
+      throw new Error('Cannot delete built-in local host');
+    }
+    const deleted = this.db.deleteHost(hostId);
+    if (!deleted) return false;
+
+    const driver = this.sshDrivers.get(hostId);
+    if (driver) {
+      this.sshDrivers.delete(hostId);
+      await driver.dispose();
+    }
+
+    const cache = this.hostCaches.get(hostId);
+    if (cache) {
+      for (const pane of cache.panes) {
+        this.paneByKey.delete(pane.key);
+        this.paneRuntime.delete(pane.key);
+      }
+      this.hostCaches.delete(hostId);
+    }
+
+    this.snapshot = this.rebuildSnapshot();
+    this.emit('snapshot', this.snapshot);
+    return true;
+  }
+
+  public async reconnectHost(hostId: string): Promise<HostInfo | null> {
+    const driver = this.getDriver(hostId);
+    const cache = this.hostCaches.get(hostId);
+    if (!driver || !cache) return null;
+
+    this.hostBackoff.delete(hostId);
+    try {
+      await driver.reconnect();
+    } catch {
+      // Driver status already reflects error state
+    }
+    await this.pollHost(hostId);
+    return this.hostCaches.get(hostId)?.hostInfo ?? null;
+  }
+
+  // ---- Settings ----
+
+  public getSettings(): AppSettings {
+    return { ...this.settings };
+  }
+
+  public updateSettings(patch: Partial<AppSettings>): AppSettings {
+    this.settings = this.db.updateSettings(patch);
+    if (this.running) {
+      this.scheduleNextPoll();
+    }
+    return { ...this.settings };
+  }
+
+  public async testWebhook(overrideUrl?: string): Promise<TestWebhookResponse> {
+    return this.webhooks.sendTest(overrideUrl);
+  }
+}

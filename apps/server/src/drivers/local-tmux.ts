@@ -1,0 +1,566 @@
+import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import {
+  ALLOWED_TMUX_KEYS,
+  normalizePasteForTmux,
+  shouldUseAtomicPaste,
+} from '@agent-monitor/shared';
+import { stripAnsi } from '../enrichment/terminal-cleaner.js';
+import {
+  chunkUtf8Buffer,
+  clampCaptureLines,
+  delay,
+  isTmuxNoServerError,
+  parseTmuxListPanes,
+  TMUX_LIST_PANES_FORMAT,
+  validateTmuxPaneId,
+  validateTmuxSessionName,
+} from './tmux-parser.js';
+import type {
+  CaptureResult,
+  HostDriver,
+  HostDriverStatus,
+  NewWindowOptions,
+  PaneFrameResult,
+  PaneZoomResult,
+  PasteImageResult,
+  RawTmuxPane,
+} from './types.js';
+
+const execFileAsync = promisify(execFile);
+
+interface ExecError extends Error {
+  code?: string | number;
+  stderr?: string;
+  stdout?: string;
+}
+
+function runTmuxWithStdin(args: string[], stdinText: string, timeoutMs = 8000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('tmux', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new Error(`tmux ${args[0]} timed out`));
+    }, timeoutMs);
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(stderr.trim() || `tmux ${args[0]} exited with code ${code}`));
+      }
+    });
+
+    child.stdin.on('error', () => {
+      // Ignore EPIPE if tmux exits before consuming all stdin; close handler reports the exit code
+    });
+
+    child.stdin.write(stdinText, 'utf8');
+    child.stdin.end();
+  });
+}
+
+const XCLIP_SAFE_MAX_BYTES = 3 * 1024 * 1024;
+
+export class LocalTmuxDriver implements HostDriver {
+  public readonly hostId = 'local';
+  public readonly isLocal = true;
+  private readonly socketName?: string;
+  private lastXclipPgid: number | null = null;
+
+  private status: HostDriverStatus = {
+    connectionState: 'connecting',
+    latencyMs: null,
+    lastSeenAt: null,
+    errorMessage: null,
+  };
+
+  constructor(options?: { socketName?: string }) {
+    this.socketName = options?.socketName;
+  }
+
+  public getStatus(): HostDriverStatus {
+    return { ...this.status };
+  }
+
+  private withSocket(args: string[]): string[] {
+    return this.socketName ? ['-L', this.socketName, ...args] : args;
+  }
+
+  private async execTmux(args: string[], timeoutMs = 5000): Promise<string> {
+    const { stdout } = await execFileAsync('tmux', this.withSocket(args), {
+      timeout: timeoutMs,
+      maxBuffer: 8 * 1024 * 1024,
+      encoding: 'utf8',
+    });
+    return stdout;
+  }
+
+  public async listPanes(): Promise<RawTmuxPane[]> {
+    const startedAt = Date.now();
+    try {
+      const stdout = await this.execTmux(['list-panes', '-a', '-F', TMUX_LIST_PANES_FORMAT], 5000);
+      const latencyMs = Math.max(0, Date.now() - startedAt);
+      this.status = {
+        connectionState: 'connected',
+        latencyMs,
+        lastSeenAt: Date.now(),
+        errorMessage: null,
+      };
+      return parseTmuxListPanes(stdout);
+    } catch (err) {
+      const e = err as ExecError;
+      const errText = `${e.stderr ?? ''} ${e.message ?? ''}`.trim();
+      if (isTmuxNoServerError(errText)) {
+        this.status = {
+          connectionState: 'connected',
+          latencyMs: Math.max(0, Date.now() - startedAt),
+          lastSeenAt: Date.now(),
+          errorMessage: null,
+        };
+        return [];
+      }
+
+      const message =
+        e.code === 'ENOENT' ? 'tmux executable not found on local host' : errText || 'tmux list-panes failed';
+      this.status = {
+        connectionState: 'error',
+        latencyMs: null,
+        lastSeenAt: this.status.lastSeenAt,
+        errorMessage: message.slice(0, 240),
+      };
+      throw new Error(message);
+    }
+  }
+
+  public async capturePane(paneId: string, lines = 300): Promise<CaptureResult> {
+    validateTmuxPaneId(paneId);
+    const n = clampCaptureLines(lines);
+    const ansi = await this.execTmux(
+      ['capture-pane', '-e', '-p', '-S', `-${n}`, '-t', paneId],
+      5000
+    );
+    return {
+      ansi,
+      plain: stripAnsi(ansi),
+    };
+  }
+
+  public async capturePaneFrame(paneId: string, historyLines = 400): Promise<PaneFrameResult> {
+    validateTmuxPaneId(paneId);
+    const n = historyLines <= 0 ? 0 : clampCaptureLines(historyLines);
+    const [metaRaw, screenAnsi] = await Promise.all([
+      this.execTmux(
+        [
+          'display-message',
+          '-p',
+          '-t',
+          paneId,
+          '#{pane_width}\t#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{cursor_flag}\t#{alternate_on}\t#{history_size}\t#{mouse_any_flag}\t#{mouse_button_flag}\t#{mouse_standard_flag}\t#{mouse_sgr_flag}',
+        ],
+        3000
+      ),
+      this.execTmux(['capture-pane', '-e', '-p', '-t', paneId], 4000),
+    ]);
+
+    const parts = metaRaw.trim().split('\t');
+    const width = Math.max(20, Number.parseInt(parts[0] ?? '80', 10) || 80);
+    const height = Math.max(5, Number.parseInt(parts[1] ?? '24', 10) || 24);
+    const cursorX = Math.max(0, Number.parseInt(parts[2] ?? '0', 10) || 0);
+    const cursorY = Math.max(0, Number.parseInt(parts[3] ?? '0', 10) || 0);
+    const cursorVisible = parts[4] !== '0';
+    const alternateOn = parts[5] === '1';
+    const historySize = Math.max(0, Number.parseInt(parts[6] ?? '0', 10) || 0);
+    const mouseEnabled = parts[7] === '1' || parts[8] === '1' || parts[9] === '1';
+    const mouseSgr = parts[10] === '1';
+
+    let historyAnsi = '';
+    if (!alternateOn && historySize > 0 && n > 0) {
+      const fetchLines = Math.min(n, historySize);
+      historyAnsi = await this.execTmux(
+        ['capture-pane', '-e', '-p', '-S', `-${fetchLines}`, '-E', '-1', '-t', paneId],
+        4000
+      ).catch(() => '');
+    }
+
+    return {
+      width,
+      height,
+      cursorX,
+      cursorY,
+      cursorVisible,
+      alternateOn,
+      mouseEnabled,
+      mouseSgr,
+      historyAnsi,
+      screenAnsi,
+    };
+  }
+
+  public async sendRawInput(paneId: string, data: string): Promise<void> {
+    validateTmuxPaneId(paneId);
+    if (!data) return;
+    const chunks = chunkUtf8Buffer(Buffer.from(data, 'utf8'), 2048);
+    // Chunk raw hex bytes at safe UTF-8 boundaries so large inputs never split multi-byte chars
+    for (const slice of chunks) {
+      const hexArgs: string[] = [];
+      for (const byte of slice) {
+        hexArgs.push(byte.toString(16).padStart(2, '0'));
+      }
+      await this.execTmux(['send-keys', '-t', paneId, '-H', ...hexArgs], 5000);
+    }
+  }
+
+  public async sendRawInputAndCapture(
+    paneId: string,
+    data: string,
+    historyLines = 400
+  ): Promise<PaneFrameResult> {
+    if (data) {
+      await this.sendRawInput(paneId, data);
+      await delay(18);
+    }
+    return this.capturePaneFrame(paneId, historyLines);
+  }
+
+  public async pasteText(paneId: string, text: string): Promise<void> {
+    validateTmuxPaneId(paneId);
+    const normalized = normalizePasteForTmux(text);
+    if (!normalized) return;
+
+    const bufferName = `_am_buf_${crypto.randomBytes(6).toString('hex')}`;
+    try {
+      // Single-spawn atomic load + bracketed paste (-d deletes buffer, -p respects pane 2004h mode)
+      await runTmuxWithStdin(
+        this.withSocket([
+          'load-buffer',
+          '-b',
+          bufferName,
+          '-',
+          ';',
+          'paste-buffer',
+          '-d',
+          '-p',
+          '-b',
+          bufferName,
+          '-t',
+          paneId,
+        ]),
+        normalized,
+        10_000
+      );
+    } catch (err) {
+      // Best-effort cleanup in case load-buffer succeeded before paste-buffer failed
+      await this.execTmux(['delete-buffer', '-b', bufferName], 3000).catch(() => {});
+      throw err;
+    }
+  }
+
+  public async pasteTextAndCapture(
+    paneId: string,
+    text: string,
+    historyLines = 400
+  ): Promise<PaneFrameResult> {
+    validateTmuxPaneId(paneId);
+    const normalized = normalizePasteForTmux(text);
+    if (normalized) {
+      await this.pasteText(paneId, normalized);
+      await delay(25);
+    }
+    return this.capturePaneFrame(paneId, historyLines);
+  }
+
+  private terminateTrackedXclip(): void {
+    if (this.lastXclipPgid === null) return;
+    const pgid = this.lastXclipPgid;
+    this.lastXclipPgid = null;
+    try {
+      process.kill(-pgid, 'SIGTERM');
+    } catch {
+      // Already exited when another clipboard owner replaced it
+    }
+  }
+
+  private probeXclipTargets(expectedMime: string, timeoutMs = 600): Promise<boolean> {
+    return new Promise((resolve) => {
+      try {
+        const child = spawn('xclip', ['-selection', 'clipboard', '-t', 'TARGETS', '-o'], {
+          stdio: ['ignore', 'pipe', 'ignore'],
+        });
+        let out = '';
+        let settled = false;
+        const finish = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(ok);
+        };
+        const timer = setTimeout(() => {
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+          finish(false);
+        }, timeoutMs);
+        child.stdout.on('data', (chunk: Buffer) => {
+          out += chunk.toString('utf8');
+        });
+        child.on('error', () => finish(false));
+        child.on('close', (code) => {
+          finish(code === 0 && out.includes(expectedMime));
+        });
+      } catch {
+        resolve(false);
+      }
+    });
+  }
+
+  public async pasteImage(
+    paneId: string,
+    imageBytes: Buffer,
+    mimeType: string
+  ): Promise<PasteImageResult> {
+    validateTmuxPaneId(paneId);
+    const extMap: Record<string, string> = {
+      'image/png': 'png',
+      'image/jpeg': 'jpg',
+      'image/webp': 'webp',
+      'image/gif': 'gif',
+      'image/bmp': 'bmp',
+    };
+    const safeMime = extMap[mimeType] ? mimeType : 'image/png';
+    const ext = extMap[safeMime] ?? 'png';
+
+    const dir = '/tmp/am-paste';
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    const filePath = path.join(dir, `img-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`);
+    await fs.writeFile(filePath, imageBytes, { mode: 0o600 });
+
+    // xclip 0.13 deadlocks in X11 INCR mode when serving > XExtendedMaxRequestSize (~4 MiB)
+    // under concurrent SelectionRequests (causing `agy` to kill `xclip -o` with `signal: killed`).
+    // Only load into X11 clipboard when strictly within safe single-shot bounds (<= 3 MiB),
+    // verify `TARGETS` responds promptly, and otherwise paste the lossless file path cleanly.
+    if (process.env.DISPLAY && imageBytes.length <= XCLIP_SAFE_MAX_BYTES) {
+      this.terminateTrackedXclip();
+      const loadedPgid = await new Promise<number | null>((resolve) => {
+        try {
+          const child = spawn('xclip', ['-selection', 'clipboard', '-t', safeMime, '-i', filePath], {
+            stdio: 'ignore',
+            detached: true,
+          });
+          const pid = child.pid ?? null;
+          let settled = false;
+          const finish = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(ok ? pid : null);
+          };
+          const timer = setTimeout(() => {
+            if (pid) {
+              try {
+                process.kill(-pid, 'SIGKILL');
+              } catch {
+                // ignore
+              }
+            }
+            finish(false);
+          }, 1500);
+          child.on('error', () => finish(false));
+          child.on('exit', (code) => finish(code === 0));
+          child.unref();
+        } catch {
+          resolve(null);
+        }
+      });
+
+      if (loadedPgid !== null) {
+        this.lastXclipPgid = loadedPgid;
+        await delay(35);
+        const healthy = await this.probeXclipTargets(safeMime, 600);
+        if (healthy) {
+          await this.sendRawInput(paneId, '\x16');
+          return { mode: 'clipboard', path: filePath };
+        }
+        // Clipboard owner hung or was rejected — clean up and fall back to file path
+        this.terminateTrackedXclip();
+      }
+    }
+
+    await this.pasteText(paneId, `${filePath} `);
+    return { mode: 'path', path: filePath };
+  }
+
+  public async sendText(paneId: string, text: string, submit = true): Promise<void> {
+    validateTmuxPaneId(paneId);
+    const normalized = text.replace(/\r\n/g, '\n');
+
+    if (normalized.length > 0) {
+      const hasLineBreak = normalized.includes('\n') || normalized.includes('\r');
+      if (hasLineBreak || shouldUseAtomicPaste(normalized, { allowBareLineBreak: true })) {
+        await this.pasteText(paneId, normalized);
+      } else {
+        await this.execTmux(['send-keys', '-t', paneId, '-l', '--', normalized], 8000);
+      }
+    }
+
+    if (submit) {
+      await delay(50);
+      await this.execTmux(['send-keys', '-t', paneId, 'Enter'], 5000);
+    }
+  }
+
+  public async sendKey(paneId: string, tmuxKey: string): Promise<void> {
+    validateTmuxPaneId(paneId);
+    if (!ALLOWED_TMUX_KEYS.has(tmuxKey)) {
+      throw new Error(`Disallowed tmux key: ${tmuxKey}`);
+    }
+    await this.execTmux(['send-keys', '-t', paneId, tmuxKey], 5000);
+  }
+
+  public async newWindow(sessionName: string, opts?: NewWindowOptions): Promise<void> {
+    validateTmuxSessionName(sessionName);
+    const args = ['new-window', '-t', sessionName.trim()];
+    if (opts?.windowName?.trim()) {
+      args.push('-n', opts.windowName.trim());
+    }
+    if (opts?.cwd?.trim()) {
+      args.push('-c', opts.cwd.trim());
+    }
+    if (opts?.command?.trim()) {
+      args.push(opts.command.trim());
+    }
+    await this.execTmux(args, 8000);
+  }
+
+  public async openOrCreateWindow(
+    sessionName: string,
+    opts?: NewWindowOptions
+  ): Promise<{ paneId: string; sessionName: string }> {
+    validateTmuxSessionName(sessionName);
+    const cleanSession = sessionName.trim();
+    let sessionExists = false;
+    try {
+      await this.execTmux(['has-session', '-t', `=${cleanSession}`], 3000);
+      sessionExists = true;
+    } catch {
+      sessionExists = false;
+    }
+
+    const args = sessionExists
+      ? ['new-window', '-P', '-F', '#{pane_id}', '-t', `=${cleanSession}`]
+      : ['new-session', '-d', '-P', '-F', '#{pane_id}', '-s', cleanSession];
+
+    if (opts?.windowName?.trim()) {
+      args.push('-n', opts.windowName.trim().slice(0, 40));
+    }
+    if (opts?.cwd?.trim()) {
+      args.push('-c', opts.cwd.trim());
+    }
+    if (opts?.command?.trim()) {
+      args.push(opts.command.trim());
+    }
+
+    const raw = (await this.execTmux(args, 8000)).trim();
+    const paneId = raw.split(/\r?\n/)[0]?.trim() ?? '';
+    validateTmuxPaneId(paneId);
+    return { paneId, sessionName: cleanSession };
+  }
+
+  public async renameSession(oldName: string, newName: string): Promise<void> {
+    validateTmuxSessionName(oldName);
+    validateTmuxSessionName(newName);
+    const cleanOld = oldName.trim();
+    const cleanNew = newName.trim();
+    if (cleanOld === cleanNew) return;
+    await this.execTmux(['rename-session', '-t', `=${cleanOld}`, cleanNew], 6000);
+  }
+
+  public async toggleZoomPane(paneId: string): Promise<void> {
+    validateTmuxPaneId(paneId);
+    const metaRaw = await this.execTmux(
+      ['display-message', '-p', '-t', paneId, '#{window_zoomed_flag}\t#{pane_active}\t#{window_panes}'],
+      4000
+    );
+    const parts = metaRaw.trim().split('\t');
+    const isZoomed = parts[0] === '1';
+    const isActive = parts[1] === '1';
+    await this.setPaneZoom(paneId, !(isZoomed && isActive));
+  }
+
+  public async setPaneZoom(paneId: string, zoomed: boolean): Promise<PaneZoomResult> {
+    validateTmuxPaneId(paneId);
+    const metaRaw = await this.execTmux(
+      [
+        'display-message',
+        '-p',
+        '-t',
+        paneId,
+        '#{window_zoomed_flag}\t#{pane_active}\t#{window_panes}\t#{window_id}',
+      ],
+      4000
+    );
+    const parts = metaRaw.trim().split('\t');
+    const isZoomed = parts[0] === '1';
+    const isActive = parts[1] === '1';
+    const windowPanes = Number.parseInt(parts[2] ?? '1', 10) || 1;
+    const windowId = parts[3]?.trim() || paneId;
+
+    if (windowPanes <= 1) {
+      return { changed: false, zoomed: false };
+    }
+
+    if (zoomed) {
+      if (isZoomed && isActive) {
+        return { changed: false, zoomed: true };
+      }
+      // Always select-pane first (safely unzooms any sibling zoom + activates paneId
+      // without ever invoking resize-pane -Z on a hidden non-active pane, avoiding a tmux 3.4 segfault).
+      await this.execTmux(['select-pane', '-t', paneId], 5000);
+      await this.execTmux(['resize-pane', '-Z', '-t', paneId], 5000);
+      // Give TUI apps (agy/claude/vim) a brief moment to process SIGWINCH & redraw cleanly
+      await delay(110);
+      return { changed: true, zoomed: true };
+    }
+
+    if (isZoomed) {
+      // Target the window when unzooming so we never invoke resize-pane -Z on a hidden pane
+      await this.execTmux(['resize-pane', '-Z', '-t', windowId], 5000);
+      return { changed: true, zoomed: false };
+    }
+    return { changed: false, zoomed: false };
+  }
+
+  public async killPane(paneId: string): Promise<void> {
+    validateTmuxPaneId(paneId);
+    await this.execTmux(['kill-pane', '-t', paneId], 5000);
+  }
+
+  public async killSession(sessionName: string): Promise<void> {
+    validateTmuxSessionName(sessionName);
+    await this.execTmux(['kill-session', '-t', sessionName.trim()], 3000).catch(() => {});
+  }
+
+  public async reconnect(): Promise<void> {
+    await this.listPanes();
+  }
+
+  public async dispose(): Promise<void> {
+    this.terminateTrackedXclip();
+  }
+}

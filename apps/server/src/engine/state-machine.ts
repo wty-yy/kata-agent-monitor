@@ -1,0 +1,1088 @@
+import crypto from 'node:crypto';
+import type {
+  AgentKind,
+  AttentionBucket,
+  AttentionItem,
+  EnrichmentSource,
+  GoalProgress,
+  HostInfo,
+  HostStats,
+  HostTree,
+  LatestReplySummary,
+  MonitorSnapshot,
+  PaneActivityStatus,
+  PaneInfo,
+  TmuxSessionTree,
+  TmuxWindowTree,
+} from '@agent-monitor/shared';
+import { makePaneKey } from '@agent-monitor/shared';
+import type { PersistedPaneState } from '../db.js';
+import type { RawTmuxPane } from '../drivers/types.js';
+import {
+  cleanTerminalLines,
+  detectNeedsAttention,
+  extractTerminalGoalProgress,
+  extractTerminalPromptAndProgress,
+  extractTerminalReply,
+  isTerminalTranscriptBrowsing,
+} from '../enrichment/terminal-cleaner.js';
+
+export interface NativeEnrichmentSignal {
+  conversationTitle?: string | null;
+  status?: string | null;
+  stepCount?: number | null;
+  isRunning?: boolean;
+  isMonitoring?: boolean;
+  waitingForUser?: boolean;
+  promptHint?: string | null;
+  latestReply?: LatestReplySummary | null;
+  latestPrompt?: string | null;
+  hasReplyForLatestPrompt?: boolean;
+  currentProgress?: string | null;
+  goalProgress?: GoalProgress | null;
+  lastModifiedMs?: number | null;
+  source: 'native' | 'hybrid';
+}
+
+export interface PaneRuntimeState {
+  lastHash: string | null;
+  lastWidth: number;
+  lastHeight: number;
+  lastResizeAt: number | null;
+  lastConversationId: string | null;
+  lastOutputChangeAt: number | null;
+  hadOutputChangeSinceIdle: boolean;
+  turnStartPlain: string | null;
+  lastPlain: string | null;
+  lastNativeStatus: string | null;
+  lastNativeStepCount: number | null;
+  lastCompletedStepCount: number | null;
+  lastCompletedReplyHash: string | null;
+  status: PaneActivityStatus;
+  statusReason: string | null;
+  unread: boolean;
+  pinned: boolean;
+  customAlias: string | null;
+  lastCompletedAt: number | null;
+  lastReadAt: number | null;
+  lastActivityAt: number;
+  latestReply: LatestReplySummary | null;
+  latestPrompt: string | null;
+  hasReplyForLatestPrompt: boolean;
+  currentProgress: string | null;
+  goalProgress: GoalProgress | null;
+  enrichmentSource: EnrichmentSource;
+  conversationTitle: string | null;
+}
+
+export interface EvaluatePaneInput {
+  hostId: string;
+  hostName: string;
+  raw: RawTmuxPane;
+  isAgent: boolean;
+  agentKind: AgentKind;
+  conversationId: string | null;
+  plainCapture: string | null;
+  native: NativeEnrichmentSignal | null;
+  prev: PaneRuntimeState | null;
+  persisted: PersistedPaneState | null;
+  isInitialPoll: boolean;
+  silenceThresholdMs: number;
+  now: number;
+}
+
+export interface EvaluatePaneResult {
+  pane: PaneInfo;
+  runtime: PaneRuntimeState;
+  emittedEvent: 'needs_attention' | 'completed' | 'running' | null;
+  shouldPersist: boolean;
+}
+
+export function hashText(text: string): string {
+  return crypto.createHash('sha1').update(text).digest('hex');
+}
+
+export function isPaneActivelyWorking(pane: {
+  status: PaneActivityStatus;
+  goalProgress?: GoalProgress | null;
+}): boolean {
+  return (
+    pane.status === 'running' ||
+    pane.status === 'monitoring' ||
+    Boolean(pane.goalProgress?.active)
+  );
+}
+
+const RESIZE_REDRAW_GRACE_MS = 5500;
+
+function hashTerminalContent(plainCapture: string): string {
+  const cleaned = cleanTerminalLines(plainCapture).join('\n');
+  return hashText(cleaned || plainCapture);
+}
+
+function computeReplyHash(reply: LatestReplySummary | null): string | null {
+  if (!reply) return null;
+  const body = (reply.fullText || reply.preview || '').trim();
+  return body ? hashText(body) : null;
+}
+
+function repliesEqual(a: LatestReplySummary | null, b: LatestReplySummary | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.format === b.format &&
+    a.preview === b.preview &&
+    a.fullText === b.fullText &&
+    a.promptHint === b.promptHint
+  );
+}
+
+function resolvePromptAndProgress(opts: {
+  native: NativeEnrichmentSignal | null;
+  nativeTemporarilyUnavailable: boolean;
+  plainCapture: string | null;
+  status: PaneActivityStatus;
+  statusReason: string | null;
+  goalProgress: GoalProgress | null;
+  latestReply: LatestReplySummary | null;
+  prev: PaneRuntimeState | null;
+  conversationChanged: boolean;
+}): {
+  latestPrompt: string | null;
+  hasReplyForLatestPrompt: boolean;
+  currentProgress: string | null;
+} {
+  const {
+    native,
+    nativeTemporarilyUnavailable,
+    plainCapture,
+    status,
+    statusReason,
+    goalProgress,
+    latestReply,
+    prev,
+    conversationChanged,
+  } = opts;
+
+  const terminalContext =
+    plainCapture !== null
+      ? extractTerminalPromptAndProgress(plainCapture)
+      : { latestPrompt: null, currentProgress: null };
+
+  const prevPrompt = conversationChanged ? null : (prev?.latestPrompt ?? null);
+  const prevProgress = conversationChanged ? null : (prev?.currentProgress ?? null);
+
+  let latestPrompt: string | null;
+  if (native !== null) {
+    latestPrompt = native.latestPrompt ?? terminalContext.latestPrompt ?? prevPrompt;
+  } else if (nativeTemporarilyUnavailable) {
+    latestPrompt = prevPrompt ?? terminalContext.latestPrompt ?? null;
+  } else {
+    latestPrompt = terminalContext.latestPrompt ?? prevPrompt;
+  }
+
+  let hasReplyForLatestPrompt: boolean;
+  if (native !== null && typeof native.hasReplyForLatestPrompt === 'boolean') {
+    hasReplyForLatestPrompt = native.hasReplyForLatestPrompt;
+  } else if (native !== null) {
+    if (status === 'running' && (!latestReply || native.latestReply === null)) {
+      hasReplyForLatestPrompt = false;
+    } else {
+      hasReplyForLatestPrompt = Boolean(latestReply);
+    }
+  } else if (nativeTemporarilyUnavailable) {
+    hasReplyForLatestPrompt = prev?.hasReplyForLatestPrompt ?? Boolean(latestReply);
+  } else {
+    hasReplyForLatestPrompt = status !== 'running' && Boolean(latestReply);
+  }
+
+  const isActivelyPending =
+    native?.hasReplyForLatestPrompt === false ||
+    status === 'running' ||
+    status === 'monitoring' ||
+    status === 'needs_attention' ||
+    latestPrompt !== null;
+
+  let currentProgress: string | null;
+  if (native !== null && native.currentProgress) {
+    currentProgress = native.currentProgress;
+  } else if (nativeTemporarilyUnavailable && prevProgress) {
+    currentProgress = prevProgress;
+  } else if (!hasReplyForLatestPrompt) {
+    currentProgress =
+      goalProgress?.currentStep ??
+      goalProgress?.phaseLabel ??
+      terminalContext.currentProgress ??
+      statusReason ??
+      (isActivelyPending ? '正在处理中...' : null);
+  } else if (status === 'running' || status === 'monitoring') {
+    currentProgress =
+      goalProgress?.currentStep ??
+      goalProgress?.phaseLabel ??
+      terminalContext.currentProgress ??
+      statusReason ??
+      null;
+  } else {
+    currentProgress = null;
+  }
+
+  return { latestPrompt, hasReplyForLatestPrompt, currentProgress };
+}
+
+export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneResult {
+  const {
+    hostId,
+    hostName,
+    raw,
+    isAgent,
+    agentKind,
+    conversationId,
+    plainCapture,
+    native,
+    prev,
+    persisted,
+    isInitialPoll,
+    silenceThresholdMs,
+    now,
+  } = input;
+
+  const paneKey = makePaneKey(hostId, raw.paneId);
+  const currentHash = plainCapture !== null ? hashTerminalContent(plainCapture) : prev?.lastHash ?? null;
+
+  // Hydrate initial state (first time seeing this pane on startup or newly discovered pane)
+  if (!prev) {
+    let unread = persisted?.unread ?? false;
+    const pinned = persisted?.pinned ?? false;
+    const customAlias = persisted?.customAlias ?? null;
+    let lastCompletedAt = persisted?.lastCompletedAt ?? null;
+    const lastReadAt = persisted?.lastReadAt ?? null;
+
+    const attentionFromNative =
+      native?.waitingForUser === true
+        ? { waiting: true, hint: native.promptHint ?? 'Waiting for user input' }
+        : { waiting: false, hint: null };
+    const attentionFromTmux =
+      plainCapture !== null && (isAgent || pinned)
+        ? detectNeedsAttention(plainCapture)
+        : { waiting: false, hint: null };
+    const attention = attentionFromNative.waiting ? attentionFromNative : attentionFromTmux;
+    // Trust native enricher as source of truth when available so stale tmux scrollback never causes false monitoring
+    const terminalGoal =
+      native === null && plainCapture !== null && (isAgent || pinned)
+        ? extractTerminalGoalProgress(plainCapture, now)
+        : null;
+    const goalProgress: GoalProgress | null =
+      native !== null ? (native.goalProgress ?? null) : terminalGoal;
+    const isMonitoring = Boolean(
+      !native?.isRunning &&
+        (native !== null
+          ? Boolean(native.isMonitoring || native.goalProgress?.active)
+          : Boolean(terminalGoal?.active))
+    );
+
+    let status: PaneActivityStatus = 'idle';
+    let statusReason: string | null = null;
+
+    if (raw.dead) {
+      status = 'error';
+      statusReason = 'Pane exited';
+    } else if (attention.waiting && (!native?.isRunning || attentionFromNative.waiting)) {
+      status = 'needs_attention';
+      statusReason = attention.hint;
+    } else if (native?.isRunning) {
+      status = 'running';
+      statusReason = goalProgress?.currentStep
+        ? `执行中：${goalProgress.currentStep}`
+        : goalProgress?.phaseLabel ?? 'Agent running';
+    } else if (isMonitoring) {
+      status = 'monitoring';
+      statusReason = goalProgress?.phaseLabel ?? '持续监督中';
+    } else if (unread && lastCompletedAt !== null) {
+      status = 'completed';
+      statusReason = 'Completed';
+    }
+
+    let shouldPersist = false;
+    if (
+      native?.latestReply &&
+      native.lastModifiedMs &&
+      persisted?.latestReply?.format === 'terminal' &&
+      lastCompletedAt !== null &&
+      lastCompletedAt > native.lastModifiedMs + 60_000
+    ) {
+      // Reconcile stale bogus terminal-redraw timestamp with authoritative native timestamp
+      lastCompletedAt = native.lastModifiedMs;
+      unread = false;
+      shouldPersist = true;
+    }
+
+    let latestReply: LatestReplySummary | null =
+      native?.latestReply ?? persisted?.latestReply ?? null;
+    let enrichmentSource: EnrichmentSource = native
+      ? plainCapture !== null
+        ? 'hybrid'
+        : native.source
+      : 'tmux';
+
+    const historicalTimestamp = Math.max(
+      native?.lastModifiedMs ?? 0,
+      lastCompletedAt ?? 0,
+      latestReply?.capturedAt ?? 0
+    );
+
+    if (!latestReply && plainCapture !== null) {
+      const fallbackCapturedAt = historicalTimestamp > 0 ? historicalTimestamp : 0;
+      latestReply = extractTerminalReply(plainCapture, null, fallbackCapturedAt);
+      if (!native) enrichmentSource = 'tmux';
+    }
+
+    const realActivityAt = Math.max(
+      native?.lastModifiedMs ?? 0,
+      lastCompletedAt ?? 0,
+      latestReply?.capturedAt ?? 0
+    );
+    const lastActivityAt =
+      native?.isRunning || isMonitoring ? (realActivityAt || now) : realActivityAt;
+
+    const nativeHasStatus =
+      native !== null && typeof native.status === 'string' && native.status.length > 0;
+    const initialInProgress = status === 'running' || status === 'monitoring';
+    if (initialInProgress) {
+      unread = false;
+      if (persisted?.unread) shouldPersist = true;
+    }
+
+    const initialPromptProgress = resolvePromptAndProgress({
+      native,
+      nativeTemporarilyUnavailable: false,
+      plainCapture,
+      status,
+      statusReason,
+      goalProgress,
+      latestReply,
+      prev: null,
+      conversationChanged: false,
+    });
+
+    const runtime: PaneRuntimeState = {
+      lastHash: currentHash,
+      lastWidth: raw.width,
+      lastHeight: raw.height,
+      lastResizeAt: null,
+      lastConversationId: conversationId,
+      lastOutputChangeAt: null,
+      hadOutputChangeSinceIdle: false,
+      turnStartPlain: plainCapture,
+      lastPlain: plainCapture,
+      lastNativeStatus: nativeHasStatus ? (native.status ?? null) : null,
+      lastNativeStepCount:
+        nativeHasStatus && typeof native.stepCount === 'number' ? native.stepCount : null,
+      lastCompletedStepCount:
+        !initialInProgress && nativeHasStatus && typeof native.stepCount === 'number'
+          ? native.stepCount
+          : null,
+      lastCompletedReplyHash: !initialInProgress ? computeReplyHash(latestReply) : null,
+      status,
+      statusReason,
+      unread,
+      pinned,
+      customAlias,
+      lastCompletedAt,
+      lastReadAt,
+      lastActivityAt,
+      latestReply,
+      latestPrompt: initialPromptProgress.latestPrompt,
+      hasReplyForLatestPrompt: initialPromptProgress.hasReplyForLatestPrompt,
+      currentProgress: initialPromptProgress.currentProgress,
+      goalProgress,
+      enrichmentSource,
+      conversationTitle: native?.conversationTitle ?? null,
+    };
+
+    return {
+      pane: buildPaneInfo(paneKey, hostId, hostName, raw, isAgent, agentKind, conversationId, runtime),
+      runtime,
+      // Never emit fake completion/attention notifications on initial startup!
+      emittedEvent: null,
+      shouldPersist,
+    };
+  }
+
+  // Subsequent poll evaluation
+  const conversationChanged =
+    conversationId !== null &&
+    prev.lastConversationId !== null &&
+    conversationId !== prev.lastConversationId;
+  const prevNativeStatus = conversationChanged ? null : prev.lastNativeStatus;
+  const prevNativeStepCount = conversationChanged ? null : prev.lastNativeStepCount;
+  const prevCompletedStepCount = conversationChanged ? null : prev.lastCompletedStepCount;
+  const prevCompletedReplyHash = conversationChanged ? null : prev.lastCompletedReplyHash;
+
+  const dimensionsChanged = raw.width !== prev.lastWidth || raw.height !== prev.lastHeight;
+  const lastResizeAt = dimensionsChanged ? now : prev.lastResizeAt;
+  const withinResizeGrace = lastResizeAt !== null && now - lastResizeAt <= RESIZE_REDRAW_GRACE_MS;
+  const rawOutputChanged =
+    plainCapture !== null && currentHash !== null && prev.lastHash !== null && currentHash !== prev.lastHash;
+
+  // Authoritative native status: guard against transient SQLite busy / empty-status blips
+  // so an idle agy/agy2 pane never falls back to tmux silence completion on a 1-tick read miss.
+  const nativeHasStatus =
+    native !== null && typeof native.status === 'string' && native.status.length > 0;
+  const nativeTemporarilyUnavailable =
+    !nativeHasStatus &&
+    prevNativeStatus !== null &&
+    (agentKind === 'agy' || agentKind === 'agy2') &&
+    conversationId !== null;
+  const hasAuthoritativeNativeStatus = nativeHasStatus || nativeTemporarilyUnavailable;
+  const browsingTranscript = plainCapture !== null && isTerminalTranscriptBrowsing(plainCapture);
+  const outputChanged =
+    rawOutputChanged &&
+    !dimensionsChanged &&
+    !withinResizeGrace &&
+    !browsingTranscript &&
+    !hasAuthoritativeNativeStatus;
+
+  let lastOutputChangeAt = prev.lastOutputChangeAt;
+  let hadOutputChangeSinceIdle = prev.hadOutputChangeSinceIdle;
+  let turnStartPlain = prev.turnStartPlain;
+  let lastActivityAt = prev.lastActivityAt;
+
+  if (outputChanged) {
+    if (!hadOutputChangeSinceIdle && prev.status !== 'running') {
+      turnStartPlain = prev.lastPlain;
+    }
+    lastOutputChangeAt = now;
+    lastActivityAt = now;
+    hadOutputChangeSinceIdle = true;
+  }
+
+  const nativeRunning = native?.isRunning === true;
+  const terminalGoal =
+    native === null && !nativeTemporarilyUnavailable && plainCapture !== null && (isAgent || prev.pinned)
+      ? extractTerminalGoalProgress(plainCapture, now)
+      : null;
+  const goalProgress: GoalProgress | null =
+    native !== null
+      ? (native.goalProgress ?? null)
+      : nativeTemporarilyUnavailable
+        ? prev.goalProgress
+        : (terminalGoal ?? (prev.goalProgress && !prev.goalProgress.active ? prev.goalProgress : null));
+  const isMonitoring = Boolean(
+    !nativeRunning &&
+      (native !== null
+        ? Boolean(native.isMonitoring || native.goalProgress?.active)
+        : nativeTemporarilyUnavailable
+          ? prev.status === 'monitoring'
+          : Boolean(terminalGoal?.active))
+  );
+
+  const nativeWasRunning = prevNativeStatus === 'CASCADE_RUN_STATUS_RUNNING';
+  const nativeTransitionedToIdle = nativeHasStatus && !nativeRunning && nativeWasRunning;
+  const currentNativeStepCount =
+    nativeHasStatus && typeof native.stepCount === 'number' ? native.stepCount : null;
+  const nativeStepAdvancedWhileIdle =
+    nativeHasStatus &&
+    !nativeRunning &&
+    native?.hasReplyForLatestPrompt !== false &&
+    prevNativeStepCount !== null &&
+    currentNativeStepCount !== null &&
+    currentNativeStepCount > prevNativeStepCount;
+  const monitoringFinished =
+    prev.status === 'monitoring' && !isMonitoring && !nativeRunning && !nativeTemporarilyUnavailable;
+
+  const tmuxAttention =
+    plainCapture !== null && (isAgent || prev.pinned)
+      ? detectNeedsAttention(plainCapture)
+      : { waiting: false, hint: null };
+
+  const nativeWaiting = native?.waitingForUser === true;
+  // For mid-turn CLI approval prompts, allow tmux attention once output pauses (not changing on this tick)
+  const effectiveAttention = nativeWaiting
+    ? { waiting: true, hint: native?.promptHint ?? 'Waiting for user input' }
+    : tmuxAttention.waiting && (!outputChanged || !nativeRunning)
+      ? tmuxAttention
+      : { waiting: false, hint: null };
+
+  let status: PaneActivityStatus = prev.status;
+  let statusReason: string | null = prev.statusReason;
+  let unread = prev.unread;
+  let lastCompletedAt = prev.lastCompletedAt;
+  let nextCompletedStepCount = prevCompletedStepCount;
+  let nextCompletedReplyHash = prevCompletedReplyHash;
+  let emittedEvent: 'needs_attention' | 'completed' | 'running' | null = null;
+  let justCompleted = false;
+
+  const checkCompletionDedup = (): { duplicate: boolean; replyHash: string | null } => {
+    const candidateReply =
+      native?.latestReply ??
+      (plainCapture !== null ? extractTerminalReply(plainCapture, turnStartPlain, now) : null) ??
+      prev.latestReply;
+    const replyHash = computeReplyHash(candidateReply);
+    const hasStepBaseline = currentNativeStepCount !== null && prevCompletedStepCount !== null;
+    const stepAdvanced = hasStepBaseline && currentNativeStepCount > prevCompletedStepCount;
+    const replyChanged = replyHash !== prevCompletedReplyHash;
+
+    const duplicate = hasStepBaseline
+      ? !stepAdvanced && !replyChanged
+      : prevCompletedReplyHash !== null && replyHash === prevCompletedReplyHash;
+
+    return { duplicate, replyHash };
+  };
+
+  if (raw.dead) {
+    status = 'error';
+    statusReason = 'Pane exited';
+    hadOutputChangeSinceIdle = false;
+  } else if (effectiveAttention.waiting) {
+    status = 'needs_attention';
+    statusReason = effectiveAttention.hint;
+    if (prev.status !== 'needs_attention') {
+      lastActivityAt = now;
+      emittedEvent = 'needs_attention';
+    }
+  } else if (nativeRunning) {
+    status = 'running';
+    statusReason = goalProgress?.currentStep
+      ? `执行中：${goalProgress.currentStep}`
+      : goalProgress?.phaseLabel ?? 'Agent running';
+    unread = false;
+    hadOutputChangeSinceIdle = true;
+    lastActivityAt = now;
+    if (prev.status !== 'running') {
+      emittedEvent = 'running';
+    }
+  } else if (isMonitoring) {
+    // Active /goal, /schedule, Swarm, or background supervisory task — stay visibly monitoring
+    // instead of dropping to idle or spamming fake "completed" alerts between timer wakeups!
+    status = 'monitoring';
+    statusReason = goalProgress?.phaseLabel ?? '持续监督中';
+    unread = false;
+    hadOutputChangeSinceIdle = false;
+    if (outputChanged || nativeTransitionedToIdle || nativeStepAdvancedWhileIdle) {
+      lastActivityAt = now;
+    }
+  } else if (nativeTransitionedToIdle || nativeStepAdvancedWhileIdle || monitoringFinished) {
+    hadOutputChangeSinceIdle = false;
+    const abortedWithoutReply =
+      nativeTransitionedToIdle &&
+      !monitoringFinished &&
+      native?.hasReplyForLatestPrompt === false;
+    const dedup = checkCompletionDedup();
+    if (abortedWithoutReply) {
+      // Turn was interrupted/cancelled (e.g. Esc) before producing any reply to the latest prompt:
+      // return cleanly to idle without firing a false "completed" alert or unread badge.
+      status = 'idle';
+      statusReason = null;
+      unread = false;
+      nextCompletedStepCount = currentNativeStepCount ?? prevCompletedStepCount;
+      nextCompletedReplyHash = dedup.replyHash ?? prevCompletedReplyHash;
+    } else if (!dedup.duplicate) {
+      status = 'completed';
+      statusReason = monitoringFinished
+        ? goalProgress?.totalSteps
+          ? `目标已完成 (${goalProgress.doneSteps}/${goalProgress.totalSteps})`
+          : '监督任务已完成'
+        : 'Reply completed';
+      unread = true;
+      lastCompletedAt = now;
+      lastActivityAt = now;
+      justCompleted = true;
+      emittedEvent = 'completed';
+      nextCompletedStepCount = currentNativeStepCount ?? prevCompletedStepCount;
+      nextCompletedReplyHash = dedup.replyHash ?? prevCompletedReplyHash;
+    } else {
+      status = unread && lastCompletedAt !== null ? 'completed' : 'idle';
+      statusReason = status === 'completed' ? prev.statusReason ?? 'Completed' : null;
+    }
+  } else if (outputChanged) {
+    status = 'running';
+    statusReason = isAgent ? 'Streaming output' : 'Active output';
+    unread = false;
+    if (prev.status !== 'running') {
+      emittedEvent = 'running';
+    }
+  } else if (prev.status === 'running' || hadOutputChangeSinceIdle) {
+    const silenceMs = lastOutputChangeAt !== null ? now - lastOutputChangeAt : silenceThresholdMs;
+    if (silenceMs >= silenceThresholdMs) {
+      hadOutputChangeSinceIdle = false;
+      if (isAgent || prev.pinned) {
+        const dedup = checkCompletionDedup();
+        if (!dedup.duplicate) {
+          status = 'completed';
+          statusReason = 'Output settled';
+          unread = true;
+          lastCompletedAt = now;
+          lastActivityAt = now;
+          justCompleted = true;
+          emittedEvent = 'completed';
+          nextCompletedStepCount = currentNativeStepCount ?? prevCompletedStepCount;
+          nextCompletedReplyHash = dedup.replyHash ?? prevCompletedReplyHash;
+        } else {
+          status = unread && lastCompletedAt !== null ? 'completed' : 'idle';
+          statusReason = status === 'completed' ? prev.statusReason ?? 'Completed' : null;
+        }
+      } else {
+        status = 'idle';
+        statusReason = null;
+      }
+    } else {
+      status = 'running';
+      unread = false;
+    }
+  } else if (prev.status === 'needs_attention') {
+    // Attention prompt was cleared without triggering output change (e.g. prompt dismissed)
+    status = unread && lastCompletedAt !== null ? 'completed' : 'idle';
+    statusReason = status === 'completed' ? 'Completed' : null;
+  } else if (unread && (prev.status === 'completed' || lastCompletedAt !== null)) {
+    status = 'completed';
+    statusReason = prev.statusReason ?? 'Completed';
+  } else {
+    status = 'idle';
+    statusReason = null;
+  }
+
+  // Compute latestReply & enrichmentSource
+  let latestReply = prev.latestReply;
+  let enrichmentSource: EnrichmentSource = native
+    ? plainCapture !== null
+      ? 'hybrid'
+      : native.source
+    : prev.enrichmentSource;
+
+  if (native?.latestReply) {
+    latestReply = effectiveAttention.waiting
+      ? { ...native.latestReply, promptHint: effectiveAttention.hint }
+      : native.latestReply;
+    enrichmentSource = plainCapture !== null ? 'hybrid' : native.source;
+  } else if (plainCapture !== null && (outputChanged || justCompleted || !latestReply || effectiveAttention.waiting)) {
+    const extracted = extractTerminalReply(plainCapture, turnStartPlain, now);
+    if (extracted) {
+      latestReply = effectiveAttention.waiting
+        ? { ...extracted, promptHint: effectiveAttention.hint }
+        : extracted;
+    }
+    if (!native) enrichmentSource = 'tmux';
+  }
+
+  if (justCompleted && plainCapture !== null) {
+    turnStartPlain = plainCapture;
+  }
+
+  const conversationTitle = native?.conversationTitle ?? prev.conversationTitle;
+  if (native?.lastModifiedMs && native.lastModifiedMs > lastActivityAt) {
+    lastActivityAt = native.lastModifiedMs;
+  }
+
+  const nextLastNativeStatus = nativeHasStatus ? (native.status ?? null) : prevNativeStatus;
+  const nextLastNativeStepCount =
+    currentNativeStepCount !== null
+      ? Math.max(prevNativeStepCount ?? 0, currentNativeStepCount)
+      : prevNativeStepCount;
+
+  const promptProgress = resolvePromptAndProgress({
+    native,
+    nativeTemporarilyUnavailable,
+    plainCapture,
+    status,
+    statusReason,
+    goalProgress,
+    latestReply,
+    prev,
+    conversationChanged,
+  });
+
+  const runtime: PaneRuntimeState = {
+    lastHash: currentHash,
+    lastWidth: raw.width,
+    lastHeight: raw.height,
+    lastResizeAt,
+    lastConversationId: conversationId ?? prev.lastConversationId,
+    lastOutputChangeAt,
+    hadOutputChangeSinceIdle,
+    turnStartPlain,
+    lastPlain: plainCapture ?? prev.lastPlain,
+    lastNativeStatus: nextLastNativeStatus,
+    lastNativeStepCount: nextLastNativeStepCount,
+    lastCompletedStepCount: nextCompletedStepCount,
+    lastCompletedReplyHash: nextCompletedReplyHash,
+    status,
+    statusReason,
+    unread,
+    pinned: prev.pinned,
+    customAlias: prev.customAlias,
+    lastCompletedAt,
+    lastReadAt: prev.lastReadAt,
+    lastActivityAt,
+    latestReply,
+    latestPrompt: promptProgress.latestPrompt,
+    hasReplyForLatestPrompt: promptProgress.hasReplyForLatestPrompt,
+    currentProgress: promptProgress.currentProgress,
+    goalProgress,
+    enrichmentSource,
+    conversationTitle,
+  };
+
+  const shouldPersist =
+    runtime.unread !== prev.unread ||
+    runtime.pinned !== prev.pinned ||
+    runtime.customAlias !== prev.customAlias ||
+    runtime.lastCompletedAt !== prev.lastCompletedAt ||
+    runtime.lastReadAt !== prev.lastReadAt ||
+    !repliesEqual(runtime.latestReply, prev.latestReply);
+
+  return {
+    pane: buildPaneInfo(paneKey, hostId, hostName, raw, isAgent, agentKind, conversationId, runtime),
+    runtime,
+    emittedEvent,
+    shouldPersist,
+  };
+}
+
+export function buildPaneInfo(
+  paneKey: string,
+  hostId: string,
+  hostName: string,
+  raw: RawTmuxPane,
+  isAgent: boolean,
+  agentKind: AgentKind,
+  conversationId: string | null,
+  runtime: PaneRuntimeState
+): PaneInfo {
+  return {
+    key: paneKey,
+    hostId,
+    hostName,
+    sessionId: raw.sessionId,
+    sessionName: raw.sessionName,
+    windowId: raw.windowId,
+    windowIndex: raw.windowIndex,
+    windowName: raw.windowName,
+    paneId: raw.paneId,
+    paneIndex: raw.paneIndex,
+    target: `${raw.sessionName}:${raw.windowIndex}.${raw.paneIndex}`,
+    width: raw.width,
+    height: raw.height,
+    windowPaneCount: raw.windowPaneCount ?? 1,
+    windowZoomed: raw.windowZoomed ?? false,
+    active: raw.active,
+    dead: raw.dead,
+    currentCommand: raw.currentCommand,
+    paneTitle: raw.paneTitle,
+    currentPath: raw.currentPath,
+    pid: raw.pid,
+    isAgent,
+    agentKind,
+    conversationId,
+    conversationTitle: runtime.conversationTitle,
+    customAlias: runtime.customAlias,
+    status: runtime.status,
+    statusReason: runtime.statusReason,
+    unread: runtime.unread,
+    pinned: runtime.pinned,
+    lastCompletedAt: runtime.lastCompletedAt,
+    lastActivityAt: runtime.lastActivityAt,
+    lastReadAt: runtime.lastReadAt,
+    latestReply: runtime.latestReply,
+    latestPrompt: runtime.latestPrompt,
+    hasReplyForLatestPrompt: runtime.hasReplyForLatestPrompt,
+    currentProgress: runtime.currentProgress,
+    goalProgress: runtime.goalProgress,
+    enrichmentSource: runtime.enrichmentSource,
+  };
+}
+
+export function computeHostStats(panes: PaneInfo[]): HostStats {
+  let agentPanes = 0;
+  let needsAttention = 0;
+  let unreadCompleted = 0;
+  let running = 0;
+  let monitoring = 0;
+
+  for (const pane of panes) {
+    if (pane.isAgent) agentPanes++;
+    if (pane.status === 'needs_attention') {
+      needsAttention++;
+    } else if (pane.isAgent && pane.status === 'running') {
+      running++;
+    } else if (pane.status === 'monitoring' || Boolean(pane.goalProgress?.active)) {
+      monitoring++;
+    } else if (
+      !isPaneActivelyWorking(pane) &&
+      pane.unread &&
+      (pane.status === 'completed' || pane.lastCompletedAt !== null)
+    ) {
+      unreadCompleted++;
+    }
+  }
+
+  return {
+    totalPanes: panes.length,
+    agentPanes,
+    needsAttention,
+    unreadCompleted,
+    running,
+    monitoring,
+  };
+}
+
+export function buildSessionTrees(
+  panes: PaneInfo[],
+  rawSessionAttached: Map<string, boolean>,
+  rawWindowActive: Map<string, boolean>
+): TmuxSessionTree[] {
+  const sessionMap = new Map<
+    string,
+    {
+      sessionId: string;
+      sessionName: string;
+      attached: boolean;
+      windows: Map<
+        string,
+        {
+          windowId: string;
+          windowIndex: number;
+          windowName: string;
+          active: boolean;
+          panes: PaneInfo[];
+        }
+      >;
+    }
+  >();
+
+  for (const pane of panes) {
+    let sess = sessionMap.get(pane.sessionId);
+    if (!sess) {
+      sess = {
+        sessionId: pane.sessionId,
+        sessionName: pane.sessionName,
+        attached: rawSessionAttached.get(pane.sessionId) ?? false,
+        windows: new Map(),
+      };
+      sessionMap.set(pane.sessionId, sess);
+    }
+
+    let win = sess.windows.get(pane.windowId);
+    if (!win) {
+      win = {
+        windowId: pane.windowId,
+        windowIndex: pane.windowIndex,
+        windowName: pane.windowName,
+        active: rawWindowActive.get(pane.windowId) ?? false,
+        panes: [],
+      };
+      sess.windows.set(pane.windowId, win);
+    }
+
+    win.panes.push(pane);
+  }
+
+  const sessions: TmuxSessionTree[] = [];
+
+  for (const sess of sessionMap.values()) {
+    const windows: TmuxWindowTree[] = [];
+    let sessUnread = 0;
+    let sessAttention = 0;
+    let sessRunning = 0;
+    let sessMonitoring = 0;
+    let sessAgents = 0;
+    let sessTotal = 0;
+
+    for (const win of sess.windows.values()) {
+      win.panes.sort((a, b) => a.paneIndex - b.paneIndex);
+      let unreadCount = 0;
+      let attentionCount = 0;
+      let runningCount = 0;
+      let monitoringCount = 0;
+      let agentPaneCount = 0;
+
+      for (const pane of win.panes) {
+        if (!isPaneActivelyWorking(pane) && pane.status !== 'needs_attention' && pane.unread) {
+          unreadCount++;
+        }
+        if (pane.status === 'needs_attention') attentionCount++;
+        if (pane.isAgent && pane.status === 'running') runningCount++;
+        if (
+          pane.status === 'monitoring' ||
+          (pane.status !== 'needs_attention' &&
+            !(pane.isAgent && pane.status === 'running') &&
+            Boolean(pane.goalProgress?.active))
+        ) {
+          monitoringCount++;
+        }
+        if (pane.isAgent) agentPaneCount++;
+      }
+
+      sessUnread += unreadCount;
+      sessAttention += attentionCount;
+      sessRunning += runningCount;
+      sessMonitoring += monitoringCount;
+      sessAgents += agentPaneCount;
+      sessTotal += win.panes.length;
+
+      windows.push({
+        windowId: win.windowId,
+        windowIndex: win.windowIndex,
+        windowName: win.windowName,
+        active: win.active,
+        panes: win.panes,
+        unreadCount,
+        attentionCount,
+        runningCount,
+        monitoringCount,
+        agentPaneCount,
+      });
+    }
+
+    windows.sort((a, b) => a.windowIndex - b.windowIndex);
+
+    sessions.push({
+      sessionId: sess.sessionId,
+      sessionName: sess.sessionName,
+      attached: sess.attached,
+      windows,
+      unreadCount: sessUnread,
+      attentionCount: sessAttention,
+      runningCount: sessRunning,
+      monitoringCount: sessMonitoring,
+      agentPaneCount: sessAgents,
+      totalPaneCount: sessTotal,
+    });
+  }
+
+  sessions.sort((a, b) =>
+    a.sessionName.localeCompare(b.sessionName, undefined, { numeric: true, sensitivity: 'base' })
+  );
+  return sessions;
+}
+
+const BUCKET_RANK: Record<AttentionBucket, number> = {
+  needs_attention: 0,
+  unread_completed: 1,
+  pinned: 2,
+  running: 3,
+  monitoring: 4,
+};
+
+const BUCKET_BASE_SCORE: Record<AttentionBucket, number> = {
+  needs_attention: 5_000_000_000_000,
+  unread_completed: 4_000_000_000_000,
+  pinned: 3_000_000_000_000,
+  running: 2_000_000_000_000,
+  monitoring: 1_000_000_000_000,
+};
+
+/**
+ * Returns true when a pane's active supervisory state is a routine scheduled
+ * patrol (cron/timer alarm) rather than an active /goal or Swarm session.
+ * Routine scheduled patrols stay visible in the session tree and overview,
+ * but do not clutter the Priority Attention Queue while sleeping between runs.
+ */
+export function isRoutineScheduledMonitor(pane: Pick<PaneInfo, 'goalProgress'>): boolean {
+  const gp = pane.goalProgress;
+  if (!gp) return false;
+  if (gp.totalSteps > 0 || gp.steps.length > 0 || gp.mode === 'goal' || gp.mode === 'swarm') {
+    return false;
+  }
+  if (gp.mode === 'schedule') return true;
+  return Boolean(gp.scheduleInfo);
+}
+
+/**
+ * Builds the strictly prioritized attention queue:
+ * 1. needs_attention (newest activity first)
+ * 2. unread_completed (!isPaneActivelyWorking && unread && (completed || lastCompletedAt != null), lastCompletedAt DESC)
+ * 3. pinned (pinned panes not already in buckets 1-2, newest activity first)
+ * 4. running (active running agent panes not already in buckets 1-3, newest activity first)
+ * 5. monitoring (active /goal, Swarm, or continuous supervisory panes; excludes routine cron/timer patrols)
+ */
+export function buildAttentionQueue(allPanes: PaneInfo[]): AttentionItem[] {
+  const items: AttentionItem[] = [];
+
+  for (const pane of allPanes) {
+    let bucket: AttentionBucket | null = null;
+    let timeScore = pane.lastActivityAt;
+
+    if (pane.status === 'needs_attention') {
+      bucket = 'needs_attention';
+      timeScore = pane.lastActivityAt;
+    } else if (
+      !isPaneActivelyWorking(pane) &&
+      pane.unread &&
+      (pane.status === 'completed' || pane.lastCompletedAt !== null)
+    ) {
+      bucket = 'unread_completed';
+      timeScore = pane.lastCompletedAt ?? pane.lastActivityAt;
+    } else if (pane.pinned) {
+      bucket = 'pinned';
+      timeScore = pane.lastActivityAt;
+    } else if (pane.isAgent && pane.status === 'running') {
+      bucket = 'running';
+      timeScore = pane.lastActivityAt;
+    } else if (
+      (pane.status === 'monitoring' || pane.goalProgress?.active) &&
+      !isRoutineScheduledMonitor(pane)
+    ) {
+      bucket = 'monitoring';
+      timeScore = pane.lastActivityAt;
+    }
+
+    if (!bucket) continue;
+
+    // Normalize timestamp within 0..999_999_999_999ms range (fits easily within safe integers)
+    const normalizedTs = Math.max(0, Math.min(999_999_999_999, Math.floor(timeScore / 10)));
+    items.push({
+      paneKey: pane.key,
+      bucket,
+      priorityScore: BUCKET_BASE_SCORE[bucket] + normalizedTs,
+      pane,
+    });
+  }
+
+  items.sort((a, b) => {
+    const rankDiff = BUCKET_RANK[a.bucket] - BUCKET_RANK[b.bucket];
+    if (rankDiff !== 0) return rankDiff;
+
+    if (a.bucket === 'unread_completed') {
+      const aTime = a.pane.lastCompletedAt ?? a.pane.lastActivityAt;
+      const bTime = b.pane.lastCompletedAt ?? b.pane.lastActivityAt;
+      if (bTime !== aTime) return bTime - aTime;
+    } else {
+      if (b.pane.lastActivityAt !== a.pane.lastActivityAt) {
+        return b.pane.lastActivityAt - a.pane.lastActivityAt;
+      }
+    }
+
+    return a.paneKey.localeCompare(b.paneKey);
+  });
+
+  return items;
+}
+
+export function assembleSnapshot(hostTrees: HostTree[], now: number = Date.now()): MonitorSnapshot {
+  // Guarantee local host is always index 0, followed by remotes by order ASC
+  const sortedTrees = [...hostTrees].sort((a, b) => {
+    if (a.host.isLocal && !b.host.isLocal) return -1;
+    if (!a.host.isLocal && b.host.isLocal) return 1;
+    if (a.host.order !== b.host.order) return a.host.order - b.host.order;
+    return a.host.name.localeCompare(b.host.name);
+  });
+
+  const hosts = sortedTrees.map((t) => t.host);
+  const allPanes: PaneInfo[] = [];
+  for (const tree of sortedTrees) {
+    for (const sess of tree.sessions) {
+      for (const win of sess.windows) {
+        for (const pane of win.panes) {
+          allPanes.push(pane);
+        }
+      }
+    }
+  }
+
+  return {
+    hosts,
+    trees: sortedTrees,
+    attentionQueue: buildAttentionQueue(allPanes),
+    updatedAt: now,
+  };
+}

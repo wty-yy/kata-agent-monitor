@@ -1,0 +1,1259 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import type {
+  GoalProgress,
+  GoalStepItem,
+  GoalStepStatus,
+  GoalWorkMode,
+  LatestReplySummary,
+} from '@agent-monitor/shared';
+import {
+  buildCompactPreview,
+  cleanSingleLineText,
+  extractRealUserPrompt,
+  formatToolCallProgress,
+} from './terminal-cleaner.js';
+
+export interface AgyEnrichment {
+  conversationId: string;
+  title: string | null;
+  preview: string | null;
+  status: string;
+  notFullyIdle: boolean;
+  stepCount: number;
+  lastModifiedMs: number | null;
+  lastUserInputMs: number | null;
+  isRunning: boolean;
+  isMonitoring: boolean;
+  waitingForUser: boolean;
+  promptHint: string | null;
+  latestReply: LatestReplySummary | null;
+  latestPrompt: string | null;
+  hasReplyForLatestPrompt: boolean;
+  currentProgress: string | null;
+  goalProgress: GoalProgress | null;
+}
+
+interface SummaryRow {
+  conversation_id: string;
+  title: string;
+  preview: string;
+  status: string;
+  not_fully_idle: number | boolean;
+  step_count: number;
+  last_modified_time: string;
+  last_user_input_time: string;
+}
+
+interface TranscriptToolCall {
+  name?: string;
+  arguments?: unknown;
+  args?: unknown;
+}
+
+interface TranscriptEntry {
+  step_index?: number;
+  source?: string;
+  type?: string;
+  status?: string;
+  created_at?: string;
+  content?: unknown;
+  thinking?: unknown;
+  thought?: unknown;
+  tool_calls?: TranscriptToolCall[];
+}
+
+interface ParsedTranscriptInfo {
+  latestReply: LatestReplySummary | null;
+  latestPrompt: string | null;
+  hasReplyForLatestPrompt: boolean;
+  currentProgress: string | null;
+  waitingForUser: boolean;
+  promptHint: string | null;
+  isGoalTurn: boolean;
+  goalTitle: string | null;
+  steps: GoalStepItem[];
+  schedule: {
+    kind: 'timer' | 'cron';
+    intervalText: string;
+    prompt: string | null;
+    createdAtMs: number;
+    durationSec: number | null;
+    isDaemon: boolean;
+    activeByTranscript: boolean;
+  } | null;
+  hasRunningBackgroundTool: boolean;
+  hasSwarmActivityInCurrentTurn: boolean;
+  lastEntryAtMs: number | null;
+}
+
+interface CachedTranscript {
+  mtimeMs: number;
+  size: number;
+  info: ParsedTranscriptInfo;
+}
+
+const TAIL_BYTES = 512 * 1024;
+const FRESH_BACKGROUND_WINDOW_MS = 60 * 60 * 1000; // 60 minutes
+
+const WAITING_TOOL_NAMES = new Set([
+  'ask_question',
+  'ask_user',
+  'ask_user_question',
+  'request_user_input',
+  'notify_user',
+]);
+
+const SWARM_TOOL_NAMES = new Set([
+  'swarm',
+  'swarm_wait',
+  'post_message',
+  'read_board',
+]);
+
+const SWARM_DONE_PREFIX_RE = /^(?:@[a-z0-9_-]+\s+)*\[done\](?:\s|$)/i;
+
+const VALID_STEP_STATUSES = new Set<GoalStepStatus>([
+  'pending',
+  'in_progress',
+  'done',
+  'skipped',
+  'failed',
+]);
+
+export function parseAgyTimestamp(raw: string | null | undefined): number | null {
+  if (!raw || typeof raw !== 'string') return null;
+  if (raw.startsWith('0001-01-01')) return null;
+  const normalized = raw
+    .trim()
+    .replace(' ', 'T')
+    .replace(/\.(\d{3})\d+/, '.$1');
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function readTailUtf8(filePath: string, maxBytes: number = TAIL_BYTES): string {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    const size = stat.size;
+    if (size === 0) return '';
+    const start = Math.max(0, size - maxBytes);
+    const length = size - start;
+    const buffer = Buffer.allocUnsafe(length);
+    const bytesRead = fs.readSync(fd, buffer, 0, length, start);
+    let text = buffer.subarray(0, bytesRead).toString('utf8');
+    if (start > 0) {
+      const firstNewline = text.indexOf('\n');
+      if (firstNewline >= 0) {
+        text = text.slice(firstNewline + 1);
+      }
+    }
+    return text;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function parseToolArgs(toolCall: TranscriptToolCall): Record<string, unknown> | null {
+  const raw = toolCall.arguments ?? toolCall.args;
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof raw === 'object') {
+    return raw as Record<string, unknown>;
+  }
+  return null;
+}
+
+function unquoteJsonString(val: unknown): string | null {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === 'string') return parsed.trim();
+    } catch {
+      // fall through
+    }
+  }
+  return trimmed;
+}
+
+function parseStepsArg(rawSteps: unknown): GoalStepItem[] {
+  let arr: unknown = rawSteps;
+  if (typeof rawSteps === 'string') {
+    try {
+      arr = JSON.parse(rawSteps);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(arr)) return [];
+
+  const result: GoalStepItem[] = [];
+  for (const item of arr) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const title = typeof rec.title === 'string' ? rec.title.trim() : '';
+    const statusRaw = typeof rec.status === 'string' ? rec.status.trim().toLowerCase() : 'pending';
+    const status: GoalStepStatus = VALID_STEP_STATUSES.has(statusRaw as GoalStepStatus)
+      ? (statusRaw as GoalStepStatus)
+      : 'pending';
+    if (title) {
+      result.push({ title, status });
+    }
+  }
+  return result;
+}
+
+function formatDurationLabel(sec: number): string {
+  if (sec < 60) return `${Math.round(sec)}s`;
+  const mins = Math.round(sec / 60);
+  if (mins < 60) return `${mins} 分钟`;
+  const hours = (sec / 3600).toFixed(1).replace(/\.0$/, '');
+  return `${hours} 小时`;
+}
+
+function extractGoalTitleFromPrompt(content: string): string | null {
+  const reqMatch = content.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
+  const body = (reqMatch ? reqMatch[1] : content).trim();
+  const stripped = body.replace(/^\/goal\b\s*/i, '').trim();
+  if (!stripped) return null;
+  const firstLine = stripped.split(/\r?\n/)[0].trim();
+  return firstLine.length > 72 ? `${firstLine.slice(0, 71)}…` : firstLine;
+}
+
+function extractQuestionHint(toolCall: TranscriptToolCall): string {
+  const rec = parseToolArgs(toolCall);
+  if (rec) {
+    const q =
+      unquoteJsonString(rec.question) ??
+      unquoteJsonString(rec.prompt) ??
+      unquoteJsonString(rec.message) ??
+      unquoteJsonString(rec.title);
+    if (q) return q.slice(0, 140);
+    if (Array.isArray(rec.questions) && rec.questions.length > 0) {
+      const first = rec.questions[0] as Record<string, unknown>;
+      const fq = unquoteJsonString(first?.question);
+      if (fq) return fq.slice(0, 140);
+    }
+  }
+  return `Waiting for input (${toolCall.name ?? 'question'})`;
+}
+
+function isRealUserCandidate(entry: TranscriptEntry): boolean {
+  const type = String(entry.type ?? '').toUpperCase();
+  const source = String(entry.source ?? '').toUpperCase();
+  if (type === 'SYSTEM_MESSAGE' || source === 'SYSTEM') {
+    return false;
+  }
+  return (
+    type === 'USER_INPUT' ||
+    type === 'USER' ||
+    source === 'USER' ||
+    source === 'USER_EXPLICIT'
+  );
+}
+
+function extractVisibleAssistantReply(entry: TranscriptEntry): string | null {
+  const type = String(entry.type ?? '').toUpperCase();
+  const source = String(entry.source ?? '').toUpperCase();
+  const isAssistant =
+    type === 'PLANNER_RESPONSE' ||
+    type === 'ASSISTANT' ||
+    type === 'ASSISTANT_RESPONSE' ||
+    (type === '' && source === 'ASSISTANT');
+  if (!isAssistant) return null;
+
+  let raw = '';
+  if (typeof entry.content === 'string') {
+    raw = entry.content;
+  } else if (Array.isArray(entry.content)) {
+    raw = entry.content
+      .filter((blk): blk is { type?: string; text?: string } => Boolean(blk && typeof blk === 'object'))
+      .filter((blk) => blk.type !== 'thinking' && blk.type !== 'thought' && blk.type !== 'tool_use' && typeof blk.text === 'string')
+      .map((blk) => blk.text!.trim())
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  const cleaned = raw.replace(/<thought>[\s\S]*?<\/thought>/gi, '').trim();
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+function extractThoughtSnippet(entry: TranscriptEntry): string | null {
+  const rawThought =
+    typeof entry.thinking === 'string'
+      ? entry.thinking
+      : typeof entry.thought === 'string'
+        ? entry.thought
+        : null;
+  if (rawThought) {
+    const cleaned = cleanSingleLineText(rawThought, 110);
+    if (cleaned) return cleaned;
+  }
+  if (typeof entry.content === 'string') {
+    const m = entry.content.match(/<thought>([\s\S]*?)<\/thought>/i);
+    if (m?.[1]) {
+      const cleaned = cleanSingleLineText(m[1], 110);
+      if (cleaned) return cleaned;
+    }
+  }
+  return null;
+}
+
+function extractTranscriptProgress(entries: TranscriptEntry[], fromIdx: number): string | null {
+  if (fromIdx < 0 || fromIdx >= entries.length) return null;
+
+  let latestToolAction: string | null = null;
+  let latestThought: string | null = null;
+
+  for (let i = entries.length - 1; i >= fromIdx; i--) {
+    const entry = entries[i];
+
+    if (!latestToolAction && Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0) {
+      for (let j = entry.tool_calls.length - 1; j >= 0; j--) {
+        const tc = entry.tool_calls[j];
+        if (tc && typeof tc.name === 'string' && tc.name.trim()) {
+          latestToolAction = formatToolCallProgress(tc.name, parseToolArgs(tc));
+          break;
+        }
+      }
+    }
+
+    if (!latestThought) {
+      latestThought = extractThoughtSnippet(entry);
+    }
+
+    if (latestToolAction) break;
+  }
+
+  if (latestToolAction) return latestToolAction;
+  if (latestThought) return `思考中：${latestThought}`;
+  return null;
+}
+
+interface SwarmSnapshotInfo {
+  title: string;
+  liveWorkers: number;
+  liveNonMonitorWorkers: number;
+  totalWorkers: number;
+  workingWorkers: number;
+  workingNonMonitorWorkers: number;
+  dbCheckedNonMonitorWorkers: number;
+  postCount: number;
+  boardMtimeMs: number | null;
+  concludedByCoordinator: boolean;
+}
+
+interface BoardPostEntry {
+  agent?: string;
+  kind?: string;
+  text?: string;
+}
+
+function parseBoardSummary(boardPath: string): {
+  postCount: number;
+  boardMtimeMs: number | null;
+  concludedByCoordinator: boolean;
+} {
+  if (!fs.existsSync(boardPath)) {
+    return { postCount: 0, boardMtimeMs: null, concludedByCoordinator: false };
+  }
+
+  try {
+    const bStat = fs.statSync(boardPath);
+    const boardMtimeMs = Math.round(bStat.mtimeMs);
+    const content = fs.readFileSync(boardPath, 'utf8');
+    const nonEmptyLines = content.split('\n').filter((l) => l.trim().length > 0);
+    const postCount = nonEmptyLines.length;
+
+    const recentPosts: BoardPostEntry[] = [];
+    for (const line of nonEmptyLines.slice(-12)) {
+      try {
+        const parsed = JSON.parse(line) as BoardPostEntry;
+        if (parsed && typeof parsed === 'object') {
+          recentPosts.push(parsed);
+        }
+      } catch {
+        // Ignore malformed board entry
+      }
+    }
+
+    let concludedByCoordinator = false;
+    let lastCoordIdx = -1;
+    for (let i = recentPosts.length - 1; i >= 0; i--) {
+      if (recentPosts[i].agent === 'coordinator') {
+        lastCoordIdx = i;
+        const text = typeof recentPosts[i].text === 'string' ? recentPosts[i].text!.trim() : '';
+        if (recentPosts[i].kind !== 'brief' && SWARM_DONE_PREFIX_RE.test(text)) {
+          concludedByCoordinator = true;
+        }
+        break;
+      }
+    }
+
+    if (concludedByCoordinator && lastCoordIdx >= 0) {
+      for (let i = lastCoordIdx + 1; i < recentPosts.length; i++) {
+        if (recentPosts[i].kind === 'brief') {
+          concludedByCoordinator = false;
+          break;
+        }
+      }
+    }
+
+    return { postCount, boardMtimeMs, concludedByCoordinator };
+  } catch {
+    return { postCount: 0, boardMtimeMs: null, concludedByCoordinator: false };
+  }
+}
+
+function readSwarmInfo(
+  brainConvDir: string,
+  lookupSummary: (conversationId: string) => SummaryRow | null
+): SwarmSnapshotInfo | null {
+  const swarmDir = path.join(brainConvDir, '.system_generated', 'swarm');
+  const membersPath = path.join(swarmDir, 'members.json');
+  if (!fs.existsSync(membersPath)) return null;
+
+  try {
+    const membersRaw = JSON.parse(fs.readFileSync(membersPath, 'utf8')) as {
+      title?: string;
+      members?: Record<
+        string,
+        {
+          conversation_id?: string;
+          role?: string;
+          killed?: boolean;
+          phase?: string;
+          desired_state?: string;
+        }
+      >;
+    };
+
+    let title = typeof membersRaw.title === 'string' ? membersRaw.title.trim() : '';
+    const planPath = path.join(swarmDir, 'plan.json');
+    if (fs.existsSync(planPath)) {
+      try {
+        const plan = JSON.parse(fs.readFileSync(planPath, 'utf8')) as {
+          goal?: { title?: string };
+        };
+        if (plan.goal?.title?.trim()) {
+          title = plan.goal.title.trim();
+        }
+      } catch {
+        // Ignore malformed plan.json
+      }
+    }
+
+    let totalWorkers = 0;
+    let liveWorkers = 0;
+    let liveNonMonitorWorkers = 0;
+    let workingWorkers = 0;
+    let workingNonMonitorWorkers = 0;
+    let dbCheckedNonMonitorWorkers = 0;
+
+    for (const [memberName, m] of Object.entries(membersRaw.members ?? {})) {
+      if (m.role === 'coordinator' || memberName === 'coordinator') continue;
+      totalWorkers++;
+      const isLive = !m.killed && String(m.phase ?? '').toUpperCase() !== 'KILLED';
+      if (!isLive) continue;
+
+      liveWorkers++;
+      const isMonitor = memberName === 'monitor';
+      if (!isMonitor) {
+        liveNonMonitorWorkers++;
+      }
+
+      const workerCid = typeof m.conversation_id === 'string' ? m.conversation_id.trim() : '';
+      if (workerCid) {
+        const workerSummary = lookupSummary(workerCid);
+        if (workerSummary) {
+          if (!isMonitor) {
+            dbCheckedNonMonitorWorkers++;
+          }
+          const isWorking =
+            workerSummary.status === 'CASCADE_RUN_STATUS_RUNNING' ||
+            Boolean(workerSummary.not_fully_idle);
+          if (isWorking) {
+            workingWorkers++;
+            if (!isMonitor) {
+              workingNonMonitorWorkers++;
+            }
+          }
+        }
+      }
+    }
+
+    const boardPath = path.join(swarmDir, 'board.jsonl');
+    const board = parseBoardSummary(boardPath);
+
+    return {
+      title: title || 'Swarm',
+      liveWorkers,
+      liveNonMonitorWorkers,
+      totalWorkers,
+      workingWorkers,
+      workingNonMonitorWorkers,
+      dbCheckedNonMonitorWorkers,
+      postCount: board.postCount,
+      boardMtimeMs: board.boardMtimeMs,
+      concludedByCoordinator: board.concludedByCoordinator,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function discoverProfileDbPaths(primaryBaseDir: string): string[] {
+  const paths: string[] = [];
+  const primaryDb = path.join(primaryBaseDir, 'conversation_summaries.db');
+  paths.push(primaryDb);
+
+  // Auto-discover ~/.agy2-home, ~/.agy3-home, etc. CLI profiles when running against default user home.
+  // NOTE: Intentionally exclude ~/.gemini/antigravity/conversation_summaries.db (the desktop/sync DB),
+  // which bumps step_count with status=CASCADE_RUN_STATUS_IDLE mid-turn while CLI agy/agy2 is still running.
+  const defaultBase = path.join(os.homedir(), '.gemini', 'antigravity-cli');
+  if (path.resolve(primaryBaseDir) === path.resolve(defaultBase)) {
+    try {
+      const home = os.homedir();
+      for (const entry of fs.readdirSync(home)) {
+        if (!/^\.agy\d+-home$/.test(entry)) continue;
+        const candidate = path.join(home, entry, '.gemini', 'antigravity-cli', 'conversation_summaries.db');
+        if (fs.existsSync(candidate)) {
+          paths.push(candidate);
+        }
+      }
+    } catch {
+      // Ignore home scan errors
+    }
+  }
+
+  return paths;
+}
+
+export class AgyEnricher {
+  private readonly baseDir: string;
+  private readonly dbs = new Map<string, Database.Database>();
+  private readonly lastOpenAttemptAt = new Map<string, number>();
+  private profileDbPaths: string[] = [];
+  private lastProfileScanAt = 0;
+  private readonly transcriptCache = new Map<string, CachedTranscript>();
+  private readonly summaryCache = new Map<string, SummaryRow>();
+
+  constructor(baseDir: string = path.join(os.homedir(), '.gemini', 'antigravity-cli')) {
+    this.baseDir = baseDir;
+    this.profileDbPaths = discoverProfileDbPaths(baseDir);
+    this.lastProfileScanAt = Date.now();
+  }
+
+  private getDbPaths(): string[] {
+    const now = Date.now();
+    if (now - this.lastProfileScanAt > 30_000) {
+      this.profileDbPaths = discoverProfileDbPaths(this.baseDir);
+      this.lastProfileScanAt = now;
+    }
+    return this.profileDbPaths;
+  }
+
+  private getReadonlyDb(dbPath: string): Database.Database | null {
+    const existing = this.dbs.get(dbPath);
+    if (existing) return existing;
+
+    const now = Date.now();
+    const lastAttempt = this.lastOpenAttemptAt.get(dbPath) ?? 0;
+    if (now - lastAttempt < 5000) return null;
+    this.lastOpenAttemptAt.set(dbPath, now);
+
+    if (!fs.existsSync(dbPath)) return null;
+    try {
+      const db = new Database(dbPath, {
+        readonly: true,
+        fileMustExist: true,
+        timeout: 1500,
+      });
+      this.dbs.set(dbPath, db);
+      return db;
+    } catch {
+      return null;
+    }
+  }
+
+  private querySummary(conversationId: string): SummaryRow | null {
+    let bestRow: SummaryRow | null = null;
+    let bestModifiedMs = -1;
+    let bestScore = -1;
+    let hadReadError = false;
+
+    for (const dbPath of this.getDbPaths()) {
+      const db = this.getReadonlyDb(dbPath);
+      if (!db) {
+        if (fs.existsSync(dbPath)) hadReadError = true;
+        continue;
+      }
+      try {
+        const row = db
+          .prepare(
+            `SELECT conversation_id, title, preview, status, not_fully_idle, step_count, last_modified_time, last_user_input_time
+             FROM conversation_summaries
+             WHERE conversation_id = ?`
+          )
+          .get(conversationId) as SummaryRow | undefined;
+
+        if (!row) continue;
+
+        const modMs = parseAgyTimestamp(row.last_modified_time) ?? 0;
+        const activeBoost =
+          row.status === 'CASCADE_RUN_STATUS_RUNNING'
+            ? 3
+            : row.not_fully_idle
+              ? 2
+              : row.status
+                ? 1
+                : 0;
+
+        const sameStepPreferRicher =
+          bestRow !== null &&
+          row.step_count === bestRow.step_count &&
+          activeBoost > bestScore &&
+          Math.abs(modMs - bestModifiedMs) <= 5000;
+
+        if (
+          !bestRow ||
+          modMs > bestModifiedMs + 2000 ||
+          (Math.abs(modMs - bestModifiedMs) <= 2000 && activeBoost > bestScore) ||
+          sameStepPreferRicher
+        ) {
+          bestRow = row;
+          bestModifiedMs = modMs;
+          bestScore = activeBoost;
+        }
+      } catch (err) {
+        hadReadError = true;
+        const code = String((err as { code?: unknown })?.code ?? '');
+        if (!code.includes('BUSY') && !code.includes('LOCKED')) {
+          try {
+            db.close();
+          } catch {
+            // Ignore
+          }
+          this.dbs.delete(dbPath);
+        }
+      }
+    }
+
+    const cached = this.summaryCache.get(conversationId) ?? null;
+    if (hadReadError && cached) {
+      if (!bestRow) return cached;
+      const cachedMod = parseAgyTimestamp(cached.last_modified_time) ?? 0;
+      if (cached.step_count > bestRow.step_count || cachedMod > bestModifiedMs + 1000) {
+        return cached;
+      }
+    }
+
+    if (bestRow) {
+      if (this.summaryCache.size > 512) {
+        this.summaryCache.clear();
+      }
+      this.summaryCache.set(conversationId, bestRow);
+    }
+
+    return bestRow;
+  }
+
+  private readTranscript(conversationId: string): ParsedTranscriptInfo {
+    const empty: ParsedTranscriptInfo = {
+      latestReply: null,
+      latestPrompt: null,
+      hasReplyForLatestPrompt: false,
+      currentProgress: null,
+      waitingForUser: false,
+      promptHint: null,
+      isGoalTurn: false,
+      goalTitle: null,
+      steps: [],
+      schedule: null,
+      hasRunningBackgroundTool: false,
+      hasSwarmActivityInCurrentTurn: false,
+      lastEntryAtMs: null,
+    };
+
+    const logsDir = path.join(this.baseDir, 'brain', conversationId, '.system_generated', 'logs');
+    const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+    const compactPath = path.join(logsDir, 'transcript.jsonl');
+
+    const targetPath = fs.existsSync(fullPath)
+      ? fullPath
+      : fs.existsSync(compactPath)
+        ? compactPath
+        : null;
+
+    if (!targetPath) return empty;
+
+    try {
+      const stat = fs.statSync(targetPath);
+      const cached = this.transcriptCache.get(targetPath);
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        return cached.info;
+      }
+
+      const tailText = readTailUtf8(targetPath, TAIL_BYTES);
+      const lines = tailText.split('\n');
+      const entries: TranscriptEntry[] = [];
+
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || !trimmed.startsWith('{')) continue;
+        try {
+          entries.push(JSON.parse(trimmed) as TranscriptEntry);
+        } catch {
+          // Ignore malformed line
+        }
+      }
+
+      let latestReply: LatestReplySummary | null = null;
+      let waitingForUser = false;
+      let promptHint: string | null = null;
+      let lastEntryAtMs: number | null = Math.round(stat.mtimeMs);
+
+      const lastEntry = entries.length > 0 ? entries[entries.length - 1] : null;
+      if (lastEntry) {
+        lastEntryAtMs = parseAgyTimestamp(lastEntry.created_at) ?? lastEntryAtMs;
+        const lastStatus = String(lastEntry.status ?? '').toUpperCase();
+        if (
+          lastStatus.includes('WAITING') ||
+          lastStatus.includes('PENDING') ||
+          lastStatus.includes('APPROVAL')
+        ) {
+          waitingForUser = true;
+          promptHint =
+            typeof lastEntry.content === 'string' && lastEntry.content.trim()
+              ? buildCompactPreview(lastEntry.content, 1, 140)
+              : `Waiting (${lastEntry.status})`;
+        }
+
+        if (!waitingForUser && lastEntry.type === 'PLANNER_RESPONSE' && Array.isArray(lastEntry.tool_calls)) {
+          const askCall = lastEntry.tool_calls.find(
+            (tc) => tc && typeof tc.name === 'string' && WAITING_TOOL_NAMES.has(tc.name)
+          );
+          if (askCall) {
+            waitingForUser = true;
+            promptHint = extractQuestionHint(askCall);
+          }
+        }
+      }
+
+      // Walk backwards to find latest real user message (ignoring system-only wrappers without <USER_REQUEST>)
+      let lastRealUserIdx = -1;
+      let latestPrompt: string | null = null;
+      let isGoalTurn = false;
+      let goalTitle: string | null = null;
+      let hasSwarmActivityInCurrentTurn = false;
+
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        if (!isRealUserCandidate(entry)) continue;
+        const prompt = extractRealUserPrompt(entry.content, 180);
+        if (!prompt) continue;
+
+        lastRealUserIdx = i;
+        latestPrompt = prompt;
+        if (typeof entry.content === 'string') {
+          if (/(?:^|\s)\/goal\b|<GOAL_MODE>|<GOAL>/i.test(entry.content)) {
+            isGoalTurn = true;
+            goalTitle = extractGoalTitleFromPrompt(entry.content);
+          }
+          if (/(?:^|\s)\/swarm\b/i.test(entry.content)) {
+            hasSwarmActivityInCurrentTurn = true;
+          }
+        }
+        break;
+      }
+
+      // If `transcript_full.jsonl` had >512KB of tool outputs after the last USER_INPUT,
+      // scan compact `transcript.jsonl` to recover the latest user prompt cleanly.
+      if (lastRealUserIdx === -1 && targetPath === fullPath && fs.existsSync(compactPath)) {
+        try {
+          const compactTail = readTailUtf8(compactPath, TAIL_BYTES);
+          const compactLines = compactTail.split('\n');
+          for (let i = compactLines.length - 1; i >= 0; i--) {
+            const trimmed = compactLines[i].trim();
+            if (!trimmed || !trimmed.startsWith('{')) continue;
+            let entry: TranscriptEntry;
+            try {
+              entry = JSON.parse(trimmed) as TranscriptEntry;
+            } catch {
+              continue;
+            }
+            if (!isRealUserCandidate(entry)) continue;
+            const prompt = extractRealUserPrompt(entry.content, 180);
+            if (!prompt) continue;
+            latestPrompt = prompt;
+            if (typeof entry.content === 'string') {
+              if (/(?:^|\s)\/goal\b|<GOAL_MODE>|<GOAL>/i.test(entry.content)) {
+                isGoalTurn = true;
+                goalTitle = extractGoalTitleFromPrompt(entry.content);
+              }
+              if (/(?:^|\s)\/swarm\b/i.test(entry.content)) {
+                hasSwarmActivityInCurrentTurn = true;
+              }
+            }
+            break;
+          }
+        } catch {
+          // Ignore compact fallback errors
+        }
+      }
+
+      // Walk backwards to find latest assistant entry with visible reply content
+      let latestReplyIdx = -1;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        const text = extractVisibleAssistantReply(entry);
+        if (text) {
+          latestReplyIdx = i;
+          const capturedAt = parseAgyTimestamp(entry.created_at) ?? Math.round(stat.mtimeMs);
+          latestReply = {
+            format: 'markdown',
+            preview: buildCompactPreview(text, 3, 240),
+            fullText: text.slice(0, 24_000),
+            capturedAt,
+            promptHint: waitingForUser ? promptHint : null,
+          };
+          break;
+        }
+      }
+
+      const hasReplyForLatestPrompt =
+        lastRealUserIdx >= 0 ? latestReplyIdx > lastRealUserIdx : latestReply !== null;
+
+      const progressScanStart = hasReplyForLatestPrompt
+        ? latestReplyIdx >= 0
+          ? latestReplyIdx + 1
+          : entries.length
+        : lastRealUserIdx >= 0
+          ? lastRealUserIdx + 1
+          : Math.max(0, entries.length - 20);
+      const currentProgress = extractTranscriptProgress(entries, progressScanStart);
+
+      const latestUserIdx = lastRealUserIdx;
+
+      // Also check slightly earlier USER_INPUT if the last USER_INPUT was a short follow-up during an ongoing /goal
+      if (!isGoalTurn && latestUserIdx > 0) {
+        for (let i = latestUserIdx - 1; i >= Math.max(0, latestUserIdx - 18); i--) {
+          const entry = entries[i];
+          if (isRealUserCandidate(entry) && typeof entry.content === 'string') {
+            if (/(?:^|\s)\/goal\b|<GOAL_MODE>|<GOAL>/i.test(entry.content)) {
+              // Only carry over if there are subsequent steps/schedule still active later
+              goalTitle = extractGoalTitleFromPrompt(entry.content);
+              break;
+            }
+          }
+        }
+      }
+
+      const scanStart = Math.max(0, latestUserIdx >= 0 ? latestUserIdx : entries.length - 80);
+      let steps: GoalStepItem[] = [];
+      let schedule: ParsedTranscriptInfo['schedule'] = null;
+      let scheduleEntryIdx = -1;
+      let hasRunningBackgroundTool = false;
+
+      for (let i = scanStart; i < entries.length; i++) {
+        const entry = entries[i];
+        const entryTime = parseAgyTimestamp(entry.created_at) ?? Math.round(stat.mtimeMs);
+
+        if (entry.type === 'PLANNER_RESPONSE' && Array.isArray(entry.tool_calls)) {
+          for (const tc of entry.tool_calls) {
+            if (!tc?.name) continue;
+            if (SWARM_TOOL_NAMES.has(tc.name)) {
+              hasSwarmActivityInCurrentTurn = true;
+            }
+            if (tc.name === 'update_steps') {
+              const args = parseToolArgs(tc);
+              if (args && 'steps' in args) {
+                const parsed = parseStepsArg(args.steps);
+                if (parsed.length > 0) {
+                  steps = parsed;
+                }
+              }
+            } else if (tc.name === 'schedule') {
+              const args = parseToolArgs(tc);
+              if (args) {
+                const cron = unquoteJsonString(args.CronExpression);
+                const durRaw = args.DurationSeconds;
+                const durNum =
+                  typeof durRaw === 'number'
+                    ? durRaw
+                    : typeof durRaw === 'string'
+                      ? Number.parseFloat(unquoteJsonString(durRaw) ?? durRaw)
+                      : NaN;
+                const prompt = unquoteJsonString(args.Prompt);
+                const isDaemon = args.IsDaemon === true || String(args.IsDaemon) === 'true';
+
+                if (cron) {
+                  schedule = {
+                    kind: 'cron',
+                    intervalText: `Cron ${cron}`,
+                    prompt,
+                    createdAtMs: entryTime,
+                    durationSec: null,
+                    isDaemon,
+                    activeByTranscript: true,
+                  };
+                  scheduleEntryIdx = i;
+                } else if (Number.isFinite(durNum) && durNum > 0) {
+                  schedule = {
+                    kind: 'timer',
+                    intervalText: `每 ${formatDurationLabel(durNum)}`,
+                    prompt,
+                    createdAtMs: entryTime,
+                    durationSec: durNum,
+                    isDaemon,
+                    activeByTranscript: true,
+                  };
+                  scheduleEntryIdx = i;
+                }
+              }
+            } else if (tc.name === 'manage_task') {
+              const args = parseToolArgs(tc);
+              const action = unquoteJsonString(args?.Action)?.toLowerCase();
+              if (action === 'kill' && schedule && i > scheduleEntryIdx) {
+                schedule.activeByTranscript = false;
+              }
+            }
+          }
+        }
+
+        // If a SYSTEM_MESSAGE arrived after a one-shot timer, that timer already fired
+        if (entry.type === 'SYSTEM_MESSAGE') {
+          if (typeof entry.content === 'string' && entry.content.includes('[board]')) {
+            hasSwarmActivityInCurrentTurn = true;
+          }
+          if (schedule && schedule.kind === 'timer' && i > scheduleEntryIdx) {
+            schedule.activeByTranscript = false;
+          }
+        }
+      }
+
+      // Inspect last few entries for active GENERIC RUNNING background task (e.g. schedule timer or long command)
+      for (let i = Math.max(scanStart, entries.length - 5); i < entries.length; i++) {
+        const entry = entries[i];
+        if (entry.type === 'GENERIC' && String(entry.status ?? '').toUpperCase() === 'RUNNING') {
+          hasRunningBackgroundTool = true;
+          if (schedule && i > scheduleEntryIdx) {
+            schedule.activeByTranscript = true;
+          }
+        }
+      }
+
+      const info: ParsedTranscriptInfo = {
+        latestReply,
+        latestPrompt,
+        hasReplyForLatestPrompt,
+        currentProgress,
+        waitingForUser,
+        promptHint,
+        isGoalTurn,
+        goalTitle,
+        steps,
+        schedule,
+        hasRunningBackgroundTool,
+        hasSwarmActivityInCurrentTurn,
+        lastEntryAtMs,
+      };
+
+      if (this.transcriptCache.size > 128) {
+        this.transcriptCache.clear();
+      }
+      this.transcriptCache.set(targetPath, {
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        info,
+      });
+
+      return info;
+    } catch {
+      return empty;
+    }
+  }
+
+  public enrich(conversationId: string, now: number = Date.now()): AgyEnrichment | null {
+    if (!conversationId) return null;
+    try {
+      const summary = this.querySummary(conversationId);
+      const transcript = this.readTranscript(conversationId);
+      const brainConvDir = path.join(this.baseDir, 'brain', conversationId);
+      const swarm = readSwarmInfo(brainConvDir, (cid) => this.querySummary(cid));
+
+      if (
+        !summary &&
+        !transcript.latestReply &&
+        !transcript.latestPrompt &&
+        !transcript.currentProgress &&
+        !transcript.waitingForUser &&
+        transcript.steps.length === 0 &&
+        !swarm
+      ) {
+        return null;
+      }
+
+      const status = summary?.status ?? '';
+      const notFullyIdle = Boolean(summary?.not_fully_idle);
+      const isRunning = status === 'CASCADE_RUN_STATUS_RUNNING';
+      const statusWaiting =
+        status.toUpperCase().includes('WAITING') || status.toUpperCase().includes('PENDING');
+
+      const waitingForUser = transcript.waitingForUser || statusWaiting;
+      const promptHint = transcript.promptHint ?? (statusWaiting ? `Status: ${status}` : null);
+
+      const title = summary?.title?.trim() || summary?.preview?.trim() || null;
+      const summaryModifiedMs = parseAgyTimestamp(summary?.last_modified_time);
+      const lastModifiedMs =
+        Math.max(
+          summaryModifiedMs ?? 0,
+          transcript.lastEntryAtMs ?? 0,
+          transcript.latestReply?.capturedAt ?? 0,
+        ) || null;
+      const lastUserInputMs = parseAgyTimestamp(summary?.last_user_input_time);
+
+      const steps = transcript.steps;
+      const totalSteps = steps.length;
+      const doneSteps = steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
+      const hasUnfinishedSteps = steps.some((s) => s.status === 'in_progress' || s.status === 'pending');
+      const currentStep =
+        steps.find((s) => s.status === 'in_progress')?.title ??
+        steps.find((s) => s.status === 'pending')?.title ??
+        null;
+      const percent = totalSteps > 0 ? Math.round((doneSteps / totalSteps) * 100) : null;
+
+      // Determine whether a schedule timer/cron is actively waiting
+      let scheduleActive = false;
+      let scheduleInfo: GoalProgress['scheduleInfo'] = null;
+      if (transcript.schedule) {
+        const sched = transcript.schedule;
+        const timerNotExpired =
+          sched.kind === 'timer' &&
+          sched.durationSec !== null &&
+          sched.createdAtMs + sched.durationSec * 1000 + 45_000 > now;
+        const cronActive = sched.kind === 'cron' && sched.activeByTranscript && (notFullyIdle || sched.isDaemon);
+        scheduleActive =
+          (sched.activeByTranscript && (notFullyIdle || timerNotExpired || transcript.hasRunningBackgroundTool)) ||
+          cronActive;
+
+        if (scheduleActive) {
+          scheduleInfo = {
+            kind: sched.kind,
+            intervalText: sched.intervalText,
+            prompt: sched.prompt ? sched.prompt.slice(0, 140) : null,
+            nextWakeAt:
+              sched.kind === 'timer' && sched.durationSec !== null
+                ? sched.createdAtMs + sched.durationSec * 1000
+                : null,
+          };
+        }
+      }
+
+      const freshTimestamp = Math.max(lastModifiedMs ?? 0, transcript.lastEntryAtMs ?? 0);
+      const isRecentlyUpdated = freshTimestamp > 0 && now - freshTimestamp <= FRESH_BACKGROUND_WINDOW_MS;
+
+      // Determine whether a Swarm is genuinely active right now:
+      // NEVER treat parked/unkilled historical workers or members.json mtime alone as active!
+      let swarmActive = false;
+      if (swarm && swarm.liveNonMonitorWorkers > 0) {
+        const boardRecentForHandoff =
+          swarm.boardMtimeMs !== null && now - swarm.boardMtimeMs <= 2 * 60 * 1000;
+        const boardFreshFallback =
+          swarm.boardMtimeMs !== null && now - swarm.boardMtimeMs <= 15 * 60 * 1000;
+        const coordinatorEngagedInSwarm =
+          notFullyIdle || (isRunning && transcript.hasSwarmActivityInCurrentTurn);
+
+        if (swarm.dbCheckedNonMonitorWorkers > 0) {
+          // Ground-truth check via worker rows in conversation_summaries.db
+          swarmActive =
+            swarm.workingNonMonitorWorkers > 0 ||
+            (!swarm.concludedByCoordinator && boardRecentForHandoff && coordinatorEngagedInSwarm);
+        } else {
+          // Fallback when worker rows are absent: require unconcluded fresh board.jsonl AND active coordinator
+          swarmActive =
+            !swarm.concludedByCoordinator && boardFreshFallback && coordinatorEngagedInSwarm;
+        }
+      }
+
+      const displaySwarmActiveWorkers = swarm
+        ? swarm.workingWorkers > 0
+          ? swarm.workingWorkers
+          : swarm.liveNonMonitorWorkers
+        : 0;
+      const displaySwarmTotalWorkers = swarm
+        ? swarm.liveWorkers > 0
+          ? swarm.liveWorkers
+          : swarm.totalWorkers
+        : 0;
+
+      const backgroundActive =
+        notFullyIdle &&
+        (scheduleActive || swarmActive || (transcript.hasRunningBackgroundTool && isRecentlyUpdated) || isRecentlyUpdated);
+      const goalStepsActive =
+        (transcript.isGoalTurn || Boolean(transcript.goalTitle)) &&
+        hasUnfinishedSteps &&
+        (isRunning || backgroundActive || scheduleActive || swarmActive || isRecentlyUpdated);
+
+      const isMonitoring = !isRunning && (scheduleActive || swarmActive || goalStepsActive || backgroundActive);
+
+      let goalProgress: GoalProgress | null = null;
+      const shouldAttachProgress =
+        isMonitoring ||
+        (isRunning && (transcript.isGoalTurn || totalSteps > 0 || swarmActive)) ||
+        (totalSteps > 0 && (transcript.isGoalTurn || isRecentlyUpdated));
+
+      if (shouldAttachProgress) {
+        let mode: GoalWorkMode = 'background';
+        if (transcript.isGoalTurn || (transcript.goalTitle && hasUnfinishedSteps)) {
+          mode = 'goal';
+        } else if (swarmActive) {
+          mode = 'swarm';
+        } else if (totalSteps > 0) {
+          mode = 'goal';
+        } else if (scheduleActive) {
+          mode = 'schedule';
+        }
+
+        const active = isRunning || isMonitoring;
+        let phaseLabel: string;
+        if (active) {
+          if (mode === 'swarm' && swarm && swarmActive) {
+            phaseLabel = `Swarm 协作中 · ${displaySwarmActiveWorkers}/${displaySwarmTotalWorkers} 成员`;
+          } else if (scheduleInfo && totalSteps > 0) {
+            phaseLabel = `Goal 巡检 · ${doneSteps}/${totalSteps} 步 · ${scheduleInfo.intervalText}`;
+          } else if (scheduleInfo) {
+            phaseLabel = `定时监督中 · ${scheduleInfo.intervalText}`;
+          } else if (totalSteps > 0 && currentStep) {
+            phaseLabel = `${mode === 'goal' ? 'Goal' : '任务'} ${doneSteps}/${totalSteps} 步 · ${currentStep}`;
+          } else if (totalSteps > 0) {
+            phaseLabel = `${mode === 'goal' ? 'Goal' : '任务'} 进行中 · ${doneSteps}/${totalSteps} 步`;
+          } else if (isRunning) {
+            phaseLabel = mode === 'goal' ? 'Goal 持续执行中' : '执行中';
+          } else {
+            phaseLabel = mode === 'goal' ? 'Goal 持续监督中' : '后台任务持续监控中';
+          }
+        } else {
+          phaseLabel = totalSteps > 0 ? `已完成 ${doneSteps}/${totalSteps} 步` : '已完成';
+        }
+
+        goalProgress = {
+          mode,
+          active,
+          goalTitle: transcript.goalTitle ?? (swarmActive ? swarm?.title : null) ?? null,
+          phaseLabel: phaseLabel.slice(0, 120),
+          steps,
+          doneSteps,
+          totalSteps,
+          percent,
+          currentStep,
+          scheduleInfo,
+          swarmInfo:
+            swarmActive && swarm
+              ? {
+                  title: swarm.title,
+                  activeWorkers: displaySwarmActiveWorkers,
+                  totalWorkers: displaySwarmTotalWorkers,
+                  postCount: swarm.postCount,
+                }
+              : null,
+          updatedAt: freshTimestamp || now,
+        };
+      }
+
+      const goalOrSwarmProgress =
+        swarmActive && swarm
+          ? `Swarm 协作中 · ${displaySwarmActiveWorkers}/${displaySwarmTotalWorkers} 成员`
+          : goalProgress?.currentStep ?? (goalProgress?.active ? goalProgress.phaseLabel : null);
+
+      let currentProgress: string | null = null;
+      if (!transcript.hasReplyForLatestPrompt) {
+        const parts: string[] = [];
+        if (transcript.currentProgress) {
+          parts.push(transcript.currentProgress);
+        }
+        if (
+          goalOrSwarmProgress &&
+          !parts.some((p) => p.includes(goalOrSwarmProgress) || goalOrSwarmProgress.includes(p))
+        ) {
+          parts.push(goalOrSwarmProgress);
+        }
+        if (parts.length > 0) {
+          currentProgress = parts.slice(0, 2).join('\n');
+        } else if (waitingForUser && promptHint) {
+          currentProgress = `等待确认：${promptHint}`;
+        } else if (transcript.hasRunningBackgroundTool) {
+          currentProgress = '后台任务执行中...';
+        } else if (isRunning) {
+          currentProgress = '正在思考并处理中...';
+        } else if (isMonitoring) {
+          currentProgress = goalProgress?.phaseLabel ?? '持续监督中...';
+        }
+      } else if (isRunning || isMonitoring) {
+        const parts: string[] = [];
+        if (transcript.currentProgress) {
+          parts.push(transcript.currentProgress);
+        }
+        if (
+          goalOrSwarmProgress &&
+          !parts.some((p) => p.includes(goalOrSwarmProgress) || goalOrSwarmProgress.includes(p))
+        ) {
+          parts.push(goalOrSwarmProgress);
+        }
+        if (parts.length > 0) {
+          currentProgress = parts.slice(0, 2).join('\n');
+        } else if (isRunning) {
+          currentProgress = '正在思考并处理中...';
+        } else if (isMonitoring) {
+          currentProgress = goalProgress?.phaseLabel ?? '持续监督中...';
+        }
+      }
+
+      return {
+        conversationId,
+        title,
+        preview: summary?.preview?.trim() || null,
+        status,
+        notFullyIdle,
+        stepCount: summary?.step_count ?? 0,
+        lastModifiedMs,
+        lastUserInputMs,
+        isRunning,
+        isMonitoring,
+        waitingForUser,
+        promptHint,
+        latestReply: transcript.latestReply,
+        latestPrompt: transcript.latestPrompt,
+        hasReplyForLatestPrompt: transcript.hasReplyForLatestPrompt,
+        currentProgress,
+        goalProgress,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  public close(): void {
+    for (const db of this.dbs.values()) {
+      try {
+        db.close();
+      } catch {
+        // Ignore
+      }
+    }
+    this.dbs.clear();
+  }
+}

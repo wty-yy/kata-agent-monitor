@@ -1,0 +1,507 @@
+@import 'tailwindcss';
+@import '@xterm/xterm/css/xterm.css';
+@import './styles/theme.css';
+
+@layer base {
+  :root {
+    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC',
+      'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+    --font-mono: 'JetBrains Mono', 'Geist Mono', 'SFMono-Regular', Menlo, Monaco, Consolas,
+      'Liberation Mono', monospace;
+  }
+
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+    border-color: var(--border-subtle);
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    height: 100dvh;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    transition:
+      background-color 150ms ease,
+      color 150ms ease;
+  }
+
+  /* Smooth theme color transitions on primary containers */
+  header,
+  aside,
+  main,
+  nav,
+  section,
+  footer,
+  input,
+  textarea,
+  select,
+  button {
+    transition:
+      background-color 150ms ease,
+      border-color 150ms ease,
+      color 150ms ease;
+  }
+
+  button,
+  [role='button'] {
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 1px;
+  }
+}
+
+/* Tabular Numbers & Mono Helpers */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+}
+
+/* Slim Native Scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* Safe area helpers for mobile PWA */
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+/* Calm Semantic Lamp Animations */
+@keyframes am-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.86);
+  }
+}
+
+.am-pulse-attention {
+  animation: am-breathe 1.8s ease-in-out infinite;
+}
+
+@keyframes am-running-bar {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(250%);
+  }
+}
+
+.am-running-shimmer {
+  animation: am-running-bar 1.6s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Markdown Viewer Typography (Latest Reply Panel) */
+.am-markdown {
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.55;
+  word-break: break-word;
+}
+
+.am-markdown > *:first-child {
+  margin-top: 0;
+}
+
+.am-markdown > *:last-child {
+  margin-bottom: 0;
+}
+
+.am-markdown p {
+  margin: 0.45em 0;
+}
+
+.am-markdown h1,
+.am-markdown h2,
+.am-markdown h3,
+.am-markdown h4 {
+  font-weight: 600;
+  margin: 0.75em 0 0.35em;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.am-markdown h1 {
+  font-size: 15px;
+}
+
+.am-markdown h2 {
+  font-size: 14px;
+}
+
+.am-markdown h3,
+.am-markdown h4 {
+  font-size: 13px;
+}
+
+.am-markdown ul,
+.am-markdown ol {
+  margin: 0.4em 0;
+  padding-left: 1.35em;
+}
+
+.am-markdown ul {
+  list-style-type: disc;
+}
+
+.am-markdown ol {
+  list-style-type: decimal;
+}
+
+.am-markdown li {
+  margin: 0.18em 0;
+}
+
+.am-markdown code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background-color: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+}
+
+.am-markdown pre {
+  margin: 0.5em 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background-color: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  overflow-x: auto;
+}
+
+.am-markdown pre code {
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.am-markdown blockquote {
+  margin: 0.45em 0;
+  padding-left: 10px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.am-markdown table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  margin: 0;
+  font-size: 12px;
+}
+
+.am-markdown th,
+.am-markdown td {
+  border: 1px solid var(--border-subtle);
+  padding: 5px 8px;
+  text-align: left;
+  max-width: 300px;
+  vertical-align: top;
+}
+
+.am-markdown th {
+  white-space: nowrap;
+}
+
+.am-markdown th {
+  background-color: var(--bg-surface-2);
+  font-weight: 600;
+}
+
+.am-markdown a {
+  color: var(--color-cyan);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.am-markdown hr {
+  border: 0;
+  border-top: 1px solid var(--border-subtle);
+  margin: 0.75em 0;
+}
+
+/* xterm.js container hygiene — spacious, crisp rendering */
+.am-xterm-host {
+  background-color: var(--term-bg);
+  touch-action: pan-x pan-y;
+  overscroll-behavior: contain;
+}
+
+.am-xterm-host .xterm {
+  height: 100%;
+  width: 100%;
+  padding: 10px 14px;
+}
+
+/* Disable Chrome's contextual CJK punctuation half-width compression (chws / text-spacing-trim).
+   Without this, xterm.js DomRenderer's WidthCache measures "，".repeat(32) at half width and adds
+   excessive letter-spacing (~+11px) to every single Chinese punctuation mark (，。？！：；（）),
+   making commas look oversized and shifting subsequent text right of the IME composition overlay. */
+.am-xterm-host .xterm,
+.am-xterm-host .xterm-rows,
+.am-xterm-host .xterm-rows span,
+.xterm-char-measure-element,
+.xterm-width-cache-measure-container,
+.am-xterm-host .composition-view {
+  font-kerning: none;
+  font-variant-ligatures: none;
+  font-feature-settings: "chws" 0, "vchw" 0, "halt" 0, "palt" 0, "kern" 0;
+  text-spacing-trim: space-all;
+}
+
+.am-xterm-host .xterm .composition-view {
+  background-color: var(--term-bg);
+  color: var(--term-fg);
+  border-bottom: 1.5px solid var(--color-accent);
+}
+
+.am-xterm-host-mobile {
+  -webkit-overflow-scrolling: touch;
+}
+
+.am-xterm-host-mobile .xterm {
+  width: max-content;
+  min-width: 100%;
+  padding: 6px 8px;
+}
+
+/* Mobile alt-screen TUI (agy/claude/codex/vim): full pane rows rendered once so browser GPU
+   compositor handles 2D panning & vertical fling natively at 60/120fps with zero row-jump stutter */
+.am-xterm-host-native-scroll {
+  overflow: auto !important;
+  touch-action: pan-x pan-y;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.am-xterm-host-native-scroll .xterm {
+  width: max-content;
+  min-width: 100%;
+  height: max-content !important;
+  min-height: 100%;
+  padding: 2px 6px;
+  overflow: hidden;
+}
+
+.am-xterm-host.am-xterm-host-native-scroll .xterm-viewport {
+  overflow: hidden !important;
+}
+
+/* Mobile phone-width auto-wrap mode: lock vertical GPU scrolling with zero horizontal wiggle */
+.am-xterm-host-mobile-wrap.am-xterm-host-native-scroll {
+  overflow-x: hidden !important;
+  overflow-y: auto !important;
+  touch-action: pan-y;
+}
+
+.am-xterm-host-mobile-wrap .xterm {
+  width: 100%;
+}
+
+/* Mobile normal-buffer scrollback: let capture-phase JS touch controller own both axes without compositor fighting */
+.am-xterm-host-js-touch {
+  touch-action: none;
+}
+
+.am-xterm-host .xterm-viewport {
+  overflow-y: auto !important;
+  background-color: var(--term-bg) !important;
+  scrollbar-width: thin;
+}
+
+.am-xterm-host .xterm-viewport::-webkit-scrollbar {
+  width: 8px;
+}
+
+.am-xterm-host .xterm-viewport::-webkit-scrollbar-track {
+  background: var(--term-bg);
+}
+
+.am-xterm-host .xterm-viewport::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 4px;
+}
+
+.am-panel {
+  border-radius: 12px;
+  border: 1px solid var(--border-panel);
+  background-color: var(--bg-surface-1);
+  box-shadow: var(--shadow-panel);
+}
+
+.am-card {
+  border-radius: 10px;
+  border: 1px solid var(--border-panel);
+  background-color: var(--bg-surface-1);
+  box-shadow: var(--shadow-card);
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease,
+    background-color 150ms ease;
+}
+
+.am-card:hover {
+  border-color: var(--border-hover);
+  box-shadow: var(--shadow-card-hover);
+}
+
+/* Crisp 1.2s semantic ring flash when jumping to an Overview section from a KPI tile */
+@keyframes am-section-flash {
+  0% {
+    box-shadow: 0 0 0 2px var(--section-flash-color, var(--color-accent));
+    background-color: var(--section-flash-bg, var(--bg-accent-tint));
+  }
+  65% {
+    box-shadow: 0 0 0 2px var(--section-flash-color, var(--color-accent));
+    background-color: var(--section-flash-bg, var(--bg-accent-tint));
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    background-color: transparent;
+  }
+}
+
+.am-section-flash {
+  animation: am-section-flash 1.2s ease-out both;
+}
+
+/* Direct In-Place Mobile Terminal Selection HUD (pill + teardrop handles right over xterm) */
+.am-term-select-pill {
+  background-color: color-mix(in srgb, var(--term-toolbar-bg) 92%, transparent);
+  border-color: var(--term-border);
+  box-shadow: var(--shadow-floating);
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+}
+
+.am-term-select-handle {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 36px;
+  height: 36px;
+  margin-left: -18px;
+  margin-top: -4px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 4px;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab;
+  z-index: 25;
+}
+
+.am-term-select-handle:active {
+  cursor: grabbing;
+}
+
+.am-term-select-handle-drop {
+  width: 15px;
+  height: 15px;
+  background-color: var(--color-accent);
+  border: 2px solid var(--term-bg);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+
+.am-term-select-handle-start .am-term-select-handle-drop {
+  border-radius: 50% 0 50% 50%;
+  transform: translate(-6px, 0);
+}
+
+.am-term-select-handle-end .am-term-select-handle-drop {
+  border-radius: 0 50% 50% 50%;
+  transform: translate(6px, 0);
+}
+
+/* Lock touch scrolling on xterm host while in-place selection mode is active */
+.am-xterm-host-selecting {
+  touch-action: none !important;
+  overscroll-behavior: none;
+}
+
+/* Mobile Terminal Shortcut Keybar hygiene: compact, crisp, zero horizontal overflow */
+.am-mobile-keybar-shell {
+  background-color: var(--term-toolbar-bg);
+  border-color: var(--term-border);
+  max-width: 100%;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: manipulation;
+}
+
+/* Suppress unwanted OS callout / text highlight while holding mobile terminal canvas before long-press */
+.am-xterm-host-mobile,
+.am-xterm-host-native-scroll {
+  -webkit-touch-callout: none;
+}

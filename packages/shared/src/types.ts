@@ -1,0 +1,315 @@
+export type HostType = 'local' | 'ssh';
+
+export type HostConnectionState = 'connected' | 'connecting' | 'disconnected' | 'error';
+
+export type AgentKind =
+  | 'agy'
+  | 'agy2'
+  | 'claude'
+  | 'codex'
+  | 'opencode'
+  | 'aider'
+  | 'generic_agent'
+  | 'shell';
+
+export type PaneActivityStatus =
+  | 'needs_attention'
+  | 'completed'
+  | 'running'
+  | 'monitoring'
+  | 'idle'
+  | 'error';
+
+export type AttentionBucket =
+  | 'needs_attention'
+  | 'unread_completed'
+  | 'pinned'
+  | 'running'
+  | 'monitoring';
+
+export type GoalStepStatus = 'pending' | 'in_progress' | 'done' | 'skipped' | 'failed';
+
+export interface GoalStepItem {
+  title: string;
+  status: GoalStepStatus;
+}
+
+export type GoalWorkMode = 'goal' | 'schedule' | 'swarm' | 'background';
+
+export interface GoalProgress {
+  mode: GoalWorkMode;
+  active: boolean;
+  goalTitle?: string | null;
+  phaseLabel: string;
+  steps: GoalStepItem[];
+  doneSteps: number;
+  totalSteps: number;
+  percent: number | null;
+  currentStep: string | null;
+  scheduleInfo?: {
+    kind: 'timer' | 'cron';
+    intervalText: string;
+    prompt?: string | null;
+    nextWakeAt?: number | null;
+  } | null;
+  swarmInfo?: {
+    title: string;
+    activeWorkers: number;
+    totalWorkers: number;
+    postCount: number;
+  } | null;
+  updatedAt: number;
+}
+
+export type EnrichmentSource = 'native' | 'tmux' | 'hybrid';
+
+export type PaneSourceKind = 'tmux' | 'feishu';
+
+export interface FeishuPendingApproval {
+  approvalId: string;
+  actionType: string;
+  docLabel: string;
+  summary: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+export interface FeishuGoalItem {
+  goalId: string;
+  taskKind: string;
+  status: string;
+  goalPrompt: string;
+  iterationCount: number;
+  maxIterations: number;
+  intervalSeconds: number;
+  lastRunAt: number | null;
+  nextRunAt: number | null;
+  lastSummary: string;
+}
+
+export interface FeishuWorkspaceOption {
+  name: string;
+  path: string;
+  description?: string;
+}
+
+export interface FeishuSessionMeta {
+  chatId: string;
+  threadId: string | null;
+  workspaceName: string;
+  workspacePath: string;
+  docAlias: string;
+  modelOverride: string | null;
+  accountOverride: string | null;
+  autoApproveMode: string | null;
+  isFeishuActiveTurn: boolean;
+  isWebRunningTurn: boolean;
+  pendingApprovals: FeishuPendingApproval[];
+  activeGoals: FeishuGoalItem[];
+  availableWorkspaces: FeishuWorkspaceOption[];
+  availableAccounts: string[];
+}
+
+export interface ConversationToolStep {
+  id: string;
+  name: string;
+  summary: string;
+  argsPreview?: string | null;
+  outputPreview?: string | null;
+  status: 'running' | 'done' | 'error';
+  exitCode?: number | null;
+  createdAt: number | null;
+}
+
+export interface ConversationTurnItem {
+  turnIndex: number;
+  stepIndex: number;
+  userPrompt: string;
+  createdAt: number | null;
+  completedAt: number | null;
+  model: string | null;
+  thinkingBlocks: string[];
+  toolSteps: ConversationToolStep[];
+  assistantReply: string | null;
+  isRunning: boolean;
+}
+
+export interface ConversationTranscriptResponse {
+  paneKey: string;
+  conversationId: string | null;
+  title: string | null;
+  totalTurns: number;
+  turns: ConversationTurnItem[];
+  updatedAt: number;
+  feishuMeta: FeishuSessionMeta | null;
+}
+
+export interface HostStats {
+  totalPanes: number;
+  agentPanes: number;
+  needsAttention: number;
+  unreadCompleted: number;
+  running: number;
+  monitoring?: number;
+}
+
+export interface HostInfo {
+  id: string;
+  name: string;
+  type: HostType;
+  sshHost?: string;
+  sshPort?: number;
+  sshUser?: string;
+  enabled: boolean;
+  isLocal: boolean;
+  order: number;
+  connectionState: HostConnectionState;
+  lastSeenAt: number | null;
+  latencyMs: number | null;
+  errorMessage: string | null;
+  stats: HostStats;
+}
+
+export interface LatestReplySummary {
+  format: 'markdown' | 'terminal';
+  preview: string;
+  fullText: string;
+  /** True when `fullText` was stripped from a compact wire snapshot and can be fetched lazily via `/api/panes/:paneKey/reply`. */
+  hasFullText?: boolean;
+  capturedAt: number;
+  promptHint?: string | null;
+}
+
+export interface PaneInfo {
+  /** Composite globally unique key: `${hostId}::${paneId}` */
+  key: string;
+  hostId: string;
+  hostName: string;
+  sessionId: string;
+  sessionName: string;
+  windowId: string;
+  windowIndex: number;
+  windowName: string;
+  paneId: string;
+  paneIndex: number;
+  /** Human-readable tmux target e.g. `go2:1.1` */
+  target: string;
+  width: number;
+  height: number;
+  windowPaneCount?: number;
+  windowZoomed?: boolean;
+  active: boolean;
+  dead: boolean;
+  currentCommand: string;
+  paneTitle: string;
+  currentPath: string;
+  pid: number;
+  isAgent: boolean;
+  agentKind: AgentKind;
+  conversationId: string | null;
+  conversationTitle: string | null;
+  customAlias: string | null;
+  status: PaneActivityStatus;
+  statusReason: string | null;
+  unread: boolean;
+  pinned: boolean;
+  lastCompletedAt: number | null;
+  lastActivityAt: number;
+  lastReadAt: number | null;
+  latestReply: LatestReplySummary | null;
+  latestPrompt?: string | null;
+  hasReplyForLatestPrompt?: boolean;
+  currentProgress?: string | null;
+  goalProgress?: GoalProgress | null;
+  enrichmentSource: EnrichmentSource;
+  /** Distinguishes standard tmux panes from headless `feishu-agent` sessions. Defaults to `'tmux'`. */
+  sourceKind?: PaneSourceKind;
+  /** Rich metadata for `feishu-agent` sessions (`sourceKind === 'feishu'`). */
+  feishuMeta?: FeishuSessionMeta | null;
+}
+
+export interface TmuxWindowTree {
+  windowId: string;
+  windowIndex: number;
+  windowName: string;
+  active: boolean;
+  panes: PaneInfo[];
+  unreadCount: number;
+  attentionCount: number;
+  runningCount: number;
+  monitoringCount?: number;
+  agentPaneCount: number;
+}
+
+export interface TmuxSessionTree {
+  sessionId: string;
+  sessionName: string;
+  attached: boolean;
+  windows: TmuxWindowTree[];
+  unreadCount: number;
+  attentionCount: number;
+  runningCount: number;
+  monitoringCount?: number;
+  agentPaneCount: number;
+  totalPaneCount: number;
+}
+
+export interface HostTree {
+  host: HostInfo;
+  sessions: TmuxSessionTree[];
+}
+
+export interface AttentionItem {
+  paneKey: string;
+  bucket: AttentionBucket;
+  priorityScore: number;
+  pane: PaneInfo;
+}
+
+export interface MonitorSnapshot {
+  hosts: HostInfo[];
+  trees: HostTree[];
+  attentionQueue: AttentionItem[];
+  updatedAt: number;
+}
+
+export interface SshConfigHost {
+  alias: string;
+  hostname?: string;
+  user?: string;
+  port?: number;
+  alreadyAdded: boolean;
+}
+
+export interface AppSettings {
+  webhookUrl: string;
+  webhookEnabled: boolean;
+  webhookEvents: Array<'needs_attention' | 'completed'>;
+  pollIntervalMs: number;
+  silenceThresholdMs: number;
+  soundEnabled: boolean;
+  browserNotificationsEnabled: boolean;
+  autoMarkReadDelayMs: number;
+}
+
+export interface PaneCaptureResponse {
+  paneKey: string;
+  ansi: string;
+  plain: string;
+  width: number;
+  height: number;
+  capturedAt: number;
+}
+
+export function makePaneKey(hostId: string, paneId: string): string {
+  return `${hostId}::${paneId}`;
+}
+
+export function parsePaneKey(paneKey: string): { hostId: string; paneId: string } | null {
+  const idx = paneKey.indexOf('::');
+  if (idx <= 0 || idx >= paneKey.length - 2) return null;
+  return {
+    hostId: paneKey.slice(0, idx),
+    paneId: paneKey.slice(idx + 2),
+  };
+}

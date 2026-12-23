@@ -1,0 +1,632 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import { z } from 'zod';
+import { ALLOWED_TMUX_KEYS, type MonitorSnapshot, type PaneReplyResponse } from '@agent-monitor/shared';
+import type { AuthService } from '../auth.js';
+import { checkAndSetEtag, weakEtagFromText } from '../compression.js';
+import type { MonitorEngine } from '../engine/monitor.js';
+
+const loginSchema = z.object({
+  password: z.string().min(1, 'Password is required').max(512),
+});
+
+const createHostSchema = z.object({
+  name: z.string().trim().min(1, 'Host name is required').max(80),
+  sshHost: z.string().trim().min(1, 'SSH host is required').max(255),
+  sshPort: z.number().int().min(1).max(65535).optional(),
+  sshUser: z.string().trim().max(128).optional(),
+});
+
+const updateHostSchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  sshHost: z.string().trim().min(1).max(255).optional(),
+  sshPort: z.number().int().min(1).max(65535).optional(),
+  sshUser: z.string().trim().max(128).optional(),
+  enabled: z.boolean().optional(),
+  order: z.number().int().min(1).max(10000).optional(),
+});
+
+const sendMessageSchema = z.object({
+  text: z.string().max(100_000),
+  submit: z.boolean().optional().default(true),
+});
+
+const sendKeySchema = z.object({
+  key: z.string().refine((k) => ALLOWED_TMUX_KEYS.has(k), 'Unsupported tmux key'),
+});
+
+const ALLOWED_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/bmp',
+]);
+
+const pasteImageSchema = z.object({
+  mimeType: z.string().refine((m) => ALLOWED_IMAGE_MIMES.has(m), 'Unsupported image MIME type'),
+  dataBase64: z.string().min(1, 'Image data is required').max(34 * 1024 * 1024),
+});
+
+const setReadSchema = z.object({
+  unread: z.boolean(),
+});
+
+const setPinSchema = z.object({
+  pinned: z.boolean(),
+});
+
+const updatePaneMetaSchema = z.object({
+  customAlias: z.string().max(120).nullable(),
+});
+
+const killPaneSchema = z.object({
+  confirm: z.literal(true),
+});
+
+const zoomPaneSchema = z
+  .object({
+    zoomed: z.boolean().optional(),
+  })
+  .optional()
+  .default({});
+
+const markAllReadSchema = z
+  .object({
+    hostId: z.string().trim().min(1).optional(),
+  })
+  .optional()
+  .default({});
+
+const newWindowSchema = z.object({
+  hostId: z.string().trim().min(1),
+  sessionName: z.string().trim().min(1).max(128),
+  windowName: z.string().trim().max(128).optional(),
+  cwd: z.string().trim().max(1024).optional(),
+  command: z.string().trim().max(2048).optional(),
+});
+
+const renameSessionSchema = z.object({
+  hostId: z.string().trim().min(1),
+  sessionName: z.string().trim().min(1).max(128),
+  newSessionName: z.string().trim().min(1).max(128),
+});
+
+const updateFeishuSessionSchema = z.object({
+  workspaceName: z.string().trim().min(1).max(120).optional(),
+  modelOverride: z.string().trim().max(120).nullable().optional(),
+  accountOverride: z.string().trim().max(60).nullable().optional(),
+  autoApproveMode: z.string().trim().max(60).nullable().optional(),
+  docAlias: z.string().trim().max(120).optional(),
+  resetConversation: z.boolean().optional(),
+});
+
+const sendFeishuMessageSchema = z.object({
+  text: z.string().trim().min(1, '消息内容不能为空').max(100_000),
+});
+
+const openFeishuInTmuxSchema = z
+  .object({
+    sessionName: z.string().trim().min(1).max(128).optional(),
+    windowName: z.string().trim().max(128).optional(),
+  })
+  .optional()
+  .default({});
+
+const updateSettingsSchema = z.object({
+  webhookUrl: z.string().max(2048).optional(),
+  webhookEnabled: z.boolean().optional(),
+  webhookEvents: z.array(z.enum(['needs_attention', 'completed'])).optional(),
+  pollIntervalMs: z.number().int().min(500).max(60_000).optional(),
+  silenceThresholdMs: z.number().int().min(1000).max(300_000).optional(),
+  soundEnabled: z.boolean().optional(),
+  browserNotificationsEnabled: z.boolean().optional(),
+  autoMarkReadDelayMs: z.number().int().min(0).max(30_000).optional(),
+});
+
+const testWebhookSchema = z
+  .object({
+    webhookUrl: z.string().max(2048).optional(),
+  })
+  .optional()
+  .default({});
+
+function sendZodError(reply: FastifyReply, err: z.ZodError): void {
+  const msg = err.issues.map((i) => `${i.path.join('.') || 'body'}: ${i.message}`).join('; ');
+  void reply.code(400).send({ error: msg || 'Invalid request payload' });
+}
+
+export function registerApiRoutes(
+  app: FastifyInstance,
+  auth: AuthService,
+  monitor: MonitorEngine
+): void {
+  const startedAt = Date.now();
+
+  // ---- Health ----
+  app.get('/api/health', async () => ({
+    ok: true,
+    uptimeMs: Date.now() - startedAt,
+    timestamp: Date.now(),
+  }));
+
+  // ---- Auth ----
+  app.get('/api/auth/status', async (request) => auth.getStatus(request));
+
+  app.post('/api/auth/login', async (request, reply) => {
+    const parsed = loginSchema.safeParse(request.body);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+
+    const result = auth.authenticateOrInitialize(parsed.data.password);
+    if (!result.ok) {
+      return reply.code(401).send({ error: '密码错误' });
+    }
+
+    auth.setSessionCookie(reply, request);
+    return {
+      authenticated: true,
+      authRequired: true,
+      setupRequired: false,
+    };
+  });
+
+  app.post('/api/auth/logout', async (request, reply) => {
+    auth.clearSessionCookie(reply, request);
+    return { ok: true };
+  });
+
+  // ---- Monitor Snapshot ----
+  let cachedStateSnap: MonitorSnapshot | null = null;
+  let cachedStateJson = '';
+  let cachedStateEtag = '';
+
+  app.get('/api/state', async (request, reply) => {
+    const snap = monitor.getSnapshot();
+    if (snap !== cachedStateSnap) {
+      cachedStateSnap = snap;
+      cachedStateJson = JSON.stringify(snap);
+      // Compute stable ETag ignoring per-tick `updatedAt`, `lastSeenAt` ticks, and sub-10ms latency jitter
+      const stableSignature = JSON.stringify({
+        hosts: snap.hosts.map((h) => ({
+          ...h,
+          lastSeenAt: h.lastSeenAt !== null,
+          latencyMs: h.latencyMs !== null ? Math.round(h.latencyMs / 10) : null,
+        })),
+        trees: snap.trees.map((t) => ({
+          hostId: t.host.id,
+          sessions: t.sessions,
+        })),
+        attentionQueue: snap.attentionQueue.map((a) => ({
+          paneKey: a.paneKey,
+          bucket: a.bucket,
+          priorityScore: a.priorityScore,
+        })),
+      });
+      cachedStateEtag = weakEtagFromText(stableSignature);
+    }
+
+    if (checkAndSetEtag(request, reply, cachedStateEtag, 'no-cache')) {
+      return reply.send();
+    }
+    return reply.type('application/json; charset=utf-8').send(cachedStateJson);
+  });
+
+  // ---- Hosts ----
+  app.get('/api/hosts/ssh-config', async () => ({
+    candidates: monitor.getSshConfigCandidates(),
+  }));
+
+  app.post('/api/hosts', async (request, reply) => {
+    const parsed = createHostSchema.safeParse(request.body);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+
+    const host = monitor.addHost(parsed.data);
+    return reply.code(201).send(host);
+  });
+
+  app.patch<{ Params: { hostId: string } }>('/api/hosts/:hostId', async (request, reply) => {
+    const { hostId } = request.params;
+    if (hostId === 'local') {
+      return reply.code(400).send({ error: 'Cannot modify local host' });
+    }
+    const parsed = updateHostSchema.safeParse(request.body);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+
+    const updated = await monitor.updateHost(hostId, parsed.data);
+    if (!updated) {
+      return reply.code(404).send({ error: 'Host not found' });
+    }
+    return updated;
+  });
+
+  app.delete<{ Params: { hostId: string } }>('/api/hosts/:hostId', async (request, reply) => {
+    const { hostId } = request.params;
+    if (hostId === 'local') {
+      return reply.code(400).send({ error: 'Cannot delete local host' });
+    }
+    const ok = await monitor.deleteHost(hostId);
+    if (!ok) {
+      return reply.code(404).send({ error: 'Host not found' });
+    }
+    return { ok: true };
+  });
+
+  app.post<{ Params: { hostId: string } }>('/api/hosts/:hostId/reconnect', async (request, reply) => {
+    const { hostId } = request.params;
+    const host = await monitor.reconnectHost(hostId);
+    if (!host) {
+      return reply.code(404).send({ error: 'Host not found' });
+    }
+    return host;
+  });
+
+  // ---- Panes ----
+  app.post('/api/panes/mark-all-read', async (request, reply) => {
+    const parsed = markAllReadSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    const updated = monitor.markAllRead(parsed.data.hostId);
+    return { ok: true, updated };
+  });
+
+  app.get<{ Params: { paneKey: string }; Querystring: { lines?: string } }>(
+    '/api/panes/:paneKey/capture',
+    async (request, reply) => {
+      const { paneKey } = request.params;
+      const linesRaw = request.query?.lines;
+      const lines = linesRaw !== undefined ? Number.parseInt(linesRaw, 10) : 300;
+      const clampedLines = Number.isFinite(lines) ? Math.max(10, Math.min(2000, lines)) : 300;
+
+      try {
+        return await monitor.capturePane(paneKey, clampedLines);
+      } catch (err) {
+        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  );
+
+  // Lazy-fetch full latest reply text for a selected pane (paired with compact WS snapshots)
+  app.get<{ Params: { paneKey: string } }>(
+    '/api/panes/:paneKey/reply',
+    async (request, reply) => {
+      const pane = monitor.getPane(request.params.paneKey);
+      if (!pane) {
+        return reply.code(404).send({ error: 'Pane not found' });
+      }
+      const payload: PaneReplyResponse = {
+        paneKey: pane.key,
+        latestReply: pane.latestReply,
+      };
+      const json = JSON.stringify(payload);
+      const etag = weakEtagFromText(json);
+      if (checkAndSetEtag(request, reply, etag, 'no-cache')) {
+        return reply.send();
+      }
+      return reply.type('application/json; charset=utf-8').send(json);
+    }
+  );
+
+  app.post<{ Params: { paneKey: string } }>('/api/panes/:paneKey/send', async (request, reply) => {
+    const parsed = sendMessageSchema.safeParse(request.body);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    try {
+      await monitor.sendText(request.params.paneKey, parsed.data.text, parsed.data.submit);
+      return { ok: true };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post<{ Params: { paneKey: string } }>('/api/panes/:paneKey/key', async (request, reply) => {
+    const parsed = sendKeySchema.safeParse(request.body);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    try {
+      await monitor.sendKey(request.params.paneKey, parsed.data.key);
+      return { ok: true };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post<{ Params: { paneKey: string } }>(
+    '/api/panes/:paneKey/paste-image',
+    { bodyLimit: 36 * 1024 * 1024 },
+    async (request, reply) => {
+      const parsed = pasteImageSchema.safeParse(request.body);
+      if (!parsed.success) {
+        sendZodError(reply, parsed.error);
+        return;
+      }
+      const bytes = Buffer.from(parsed.data.dataBase64, 'base64');
+      if (bytes.length === 0 || bytes.length > 24 * 1024 * 1024) {
+        return reply.code(400).send({ error: 'Invalid or oversized image payload (max 24 MB)' });
+      }
+      try {
+        const result = await monitor.pasteImage(
+          request.params.paneKey,
+          bytes,
+          parsed.data.mimeType
+        );
+        return { ok: true, ...result };
+      } catch (err) {
+        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  );
+
+  app.post<{ Params: { paneKey: string } }>('/api/panes/:paneKey/read', async (request, reply) => {
+    const parsed = setReadSchema.safeParse(request.body);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    const updated = monitor.setPaneRead(request.params.paneKey, parsed.data.unread);
+    if (!updated) {
+      return { ok: true, paneKey: request.params.paneKey, unread: parsed.data.unread };
+    }
+    return updated;
+  });
+
+  app.post<{ Params: { paneKey: string } }>('/api/panes/:paneKey/pin', async (request, reply) => {
+    const parsed = setPinSchema.safeParse(request.body);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    const updated = monitor.setPanePin(request.params.paneKey, parsed.data.pinned);
+    if (!updated) {
+      return { ok: true, paneKey: request.params.paneKey, pinned: parsed.data.pinned };
+    }
+    return updated;
+  });
+
+  app.patch<{ Params: { paneKey: string } }>('/api/panes/:paneKey/meta', async (request, reply) => {
+    const parsed = updatePaneMetaSchema.safeParse(request.body);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    const updated = monitor.updatePaneMeta(request.params.paneKey, parsed.data.customAlias);
+    if (!updated) {
+      return { ok: true, paneKey: request.params.paneKey, customAlias: parsed.data.customAlias };
+    }
+    return updated;
+  });
+
+  app.post<{ Params: { paneKey: string } }>('/api/panes/:paneKey/zoom', async (request, reply) => {
+    const parsed = zoomPaneSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    try {
+      const result = await monitor.toggleZoomPane(request.params.paneKey, parsed.data.zoomed);
+      return { ok: true, changed: result.changed, zoomed: result.zoomed };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post<{ Params: { paneKey: string } }>('/api/panes/:paneKey/kill', async (request, reply) => {
+    const parsed = killPaneSchema.safeParse(request.body);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    try {
+      await monitor.killPane(request.params.paneKey);
+      return { ok: true };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // ---- Tmux Operations ----
+  app.post('/api/tmux/new-window', async (request, reply) => {
+    const parsed = newWindowSchema.safeParse(request.body);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    try {
+      await monitor.newWindow(parsed.data);
+      return { ok: true };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/tmux/rename-session', async (request, reply) => {
+    const parsed = renameSessionSchema.safeParse(request.body);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    try {
+      await monitor.renameSession(parsed.data);
+      return { ok: true };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // ---- Feishu Agent Headless Conversations ----
+  app.get<{ Params: { paneKey: string }; Querystring: { maxTurns?: string } }>(
+    '/api/feishu/sessions/:paneKey/transcript',
+    async (request, reply) => {
+      const rawMax = Number.parseInt(request.query?.maxTurns ?? '40', 10);
+      const maxTurns = Number.isFinite(rawMax) ? Math.max(5, Math.min(120, rawMax)) : 40;
+      try {
+        const transcript = monitor.getFeishuTranscript(request.params.paneKey, maxTurns);
+        // Hash content excluding volatile `updatedAt` so polling unchanged chats returns 304 Not Modified
+        const contentHashInput = JSON.stringify({
+          paneKey: transcript.paneKey,
+          conversationId: transcript.conversationId,
+          title: transcript.title,
+          totalTurns: transcript.totalTurns,
+          turns: transcript.turns,
+          feishuMeta: transcript.feishuMeta,
+        });
+        const etag = weakEtagFromText(contentHashInput);
+        if (checkAndSetEtag(request, reply, etag, 'no-cache')) {
+          return reply.send();
+        }
+        return reply.type('application/json; charset=utf-8').send(JSON.stringify(transcript));
+      } catch (err) {
+        return reply.code(404).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  );
+
+  app.patch<{ Params: { paneKey: string } }>(
+    '/api/feishu/sessions/:paneKey',
+    async (request, reply) => {
+      const parsed = updateFeishuSessionSchema.safeParse(request.body);
+      if (!parsed.success) {
+        sendZodError(reply, parsed.error);
+        return;
+      }
+      try {
+        const updated = await monitor.updateFeishuSession(request.params.paneKey, parsed.data);
+        return { ok: true, pane: updated };
+      } catch (err) {
+        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  );
+
+  app.post<{ Params: { paneKey: string } }>(
+    '/api/feishu/sessions/:paneKey/send',
+    async (request, reply) => {
+      const parsed = sendFeishuMessageSchema.safeParse(request.body);
+      if (!parsed.success) {
+        sendZodError(reply, parsed.error);
+        return;
+      }
+      try {
+        return await monitor.sendFeishuMessage(request.params.paneKey, parsed.data.text);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const status = /正在执行|正在运行/.test(msg) ? 409 : 400;
+        return reply.code(status).send({ error: msg });
+      }
+    }
+  );
+
+  app.post<{ Params: { paneKey: string } }>(
+    '/api/feishu/sessions/:paneKey/upload-image',
+    { bodyLimit: 36 * 1024 * 1024 },
+    async (request, reply) => {
+      const pane = monitor.getPane(request.params.paneKey);
+      if (!pane || pane.sourceKind !== 'feishu') {
+        return reply.code(404).send({ error: '未找到对应的飞书会话' });
+      }
+      const parsed = pasteImageSchema.safeParse(request.body);
+      if (!parsed.success) {
+        sendZodError(reply, parsed.error);
+        return;
+      }
+      const bytes = Buffer.from(parsed.data.dataBase64, 'base64');
+      if (bytes.length === 0 || bytes.length > 24 * 1024 * 1024) {
+        return reply.code(400).send({ error: '图片无效或超过 24 MB 上限' });
+      }
+      const extMap: Record<string, string> = {
+        'image/png': 'png',
+        'image/jpeg': 'jpg',
+        'image/webp': 'webp',
+        'image/gif': 'gif',
+        'image/bmp': 'bmp',
+      };
+      const ext = extMap[parsed.data.mimeType] ?? 'png';
+      try {
+        const dir = '/tmp/am-paste';
+        await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+        const filePath = path.join(
+          dir,
+          `feishu-img-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`
+        );
+        await fs.writeFile(filePath, bytes, { mode: 0o600 });
+        return { ok: true, path: filePath };
+      } catch (err) {
+        return reply
+          .code(500)
+          .send({ error: err instanceof Error ? err.message : '保存图片失败' });
+      }
+    }
+  );
+
+  app.post<{ Params: { paneKey: string } }>(
+    '/api/feishu/sessions/:paneKey/cancel',
+    async (request, reply) => {
+      try {
+        const cancelled = monitor.cancelFeishuTurn(request.params.paneKey);
+        return { ok: true, cancelled };
+      } catch (err) {
+        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  );
+
+  app.post<{ Params: { paneKey: string } }>(
+    '/api/feishu/sessions/:paneKey/open-tmux',
+    async (request, reply) => {
+      const parsed = openFeishuInTmuxSchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        sendZodError(reply, parsed.error);
+        return;
+      }
+      try {
+        return await monitor.openFeishuInTmux(request.params.paneKey, parsed.data);
+      } catch (err) {
+        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  );
+
+  // ---- Settings ----
+  app.get('/api/settings', async (request, reply) => {
+    const json = JSON.stringify(monitor.getSettings());
+    const etag = weakEtagFromText(json);
+    if (checkAndSetEtag(request, reply, etag, 'no-cache')) {
+      return reply.send();
+    }
+    return reply.type('application/json; charset=utf-8').send(json);
+  });
+
+  app.patch('/api/settings', async (request, reply) => {
+    const parsed = updateSettingsSchema.safeParse(request.body);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    return monitor.updateSettings(parsed.data);
+  });
+
+  app.post('/api/settings/test-webhook', async (request, reply) => {
+    const parsed = testWebhookSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    return monitor.testWebhook(parsed.data.webhookUrl);
+  });
+}

@@ -1,0 +1,1701 @@
+const ANSI_TOKEN_RE =
+  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
+
+const PURE_RULE_RE = /^[\s─━═┄┅┈┉\-_=~•·]+$/;
+const RULE_CHAR_RE = /[─━═┄┅┈┉\-_=~]/g;
+
+const TABLE_RULE_CHARS_RE = /^[\s─━═┌┬┐├┼┤└┴┘╭╮╰╯╔╦╗╠╬╣╚╩╝]+$/;
+const TABLE_JUNCTION_RE = /[┼┬┴╬╦╩]/;
+const TABLE_VBAR_SET = new Set(['│', '┃', '║']);
+const TABLE_LEFT_BORDER_SET = new Set(['┌', '├', '└', '╭', '╰', '╔', '╠', '╚']);
+const TABLE_RIGHT_BORDER_SET = new Set(['┐', '┤', '┘', '╮', '╯', '╗', '╣', '╝']);
+
+export interface VisualRowMapping {
+  logicalLine: number;
+  colOffset: number;
+  /** True when this visual row is a soft-wrap continuation of the preceding visual row (never set on reflowed table rows). */
+  softWrapped?: boolean;
+}
+
+export interface ReflowSelectionBufferLine {
+  readonly isWrapped: boolean;
+  translateToString(trimRight?: boolean, startColumn?: number, endColumn?: number): string;
+}
+
+export interface ReflowSelectionBuffer {
+  readonly length: number;
+  getLine(y: number): ReflowSelectionBufferLine | undefined;
+}
+
+export interface ReflowSelectionPosition {
+  start: { x: number; y: number };
+  end: { x: number; y: number };
+}
+
+export interface AdaptedTerminalLines {
+  lines: string[];
+  totalVisualRows: number;
+  cursorVisualRow: number;
+  cursorVisualCol: number;
+  visualRowMap: VisualRowMapping[];
+}
+
+type AnsiToken =
+  | { kind: 'esc'; raw: string }
+  | { kind: 'char'; raw: string; width: number };
+
+/**
+ * Estimates terminal display cell width (0, 1, or 2) for a Unicode code point,
+ * matching xterm.js East Asian Wide / Fullwidth & emoji cell behavior.
+ */
+export function getCharDisplayWidth(cp: number): number {
+  if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
+  // Zero-width combining marks, variation selectors, ZWJ/ZWS
+  if (
+    (cp >= 0x0300 && cp <= 0x036f) ||
+    (cp >= 0x1ab0 && cp <= 0x1aff) ||
+    (cp >= 0x1dc0 && cp <= 0x1dff) ||
+    (cp >= 0x200b && cp <= 0x200f) ||
+    (cp >= 0x202a && cp <= 0x202e) ||
+    (cp >= 0x2060 && cp <= 0x206f) ||
+    (cp >= 0x20d0 && cp <= 0x20ff) ||
+    (cp >= 0xfe00 && cp <= 0xfe0f) ||
+    (cp >= 0xfe20 && cp <= 0xfe2f) ||
+    cp === 0xfeff
+  ) {
+    return 0;
+  }
+  // East Asian Wide / Fullwidth / CJK / Hangul / Wide Emoji
+  if (
+    (cp >= 0x1100 && cp <= 0x115f) ||
+    cp === 0x2329 ||
+    cp === 0x232a ||
+    (cp >= 0x23e9 && cp <= 0x23f3) ||
+    cp === 0x26a1 ||
+    cp === 0x2705 ||
+    cp === 0x2728 ||
+    cp === 0x274c ||
+    cp === 0x2b50 ||
+    (cp >= 0x2e80 && cp <= 0x303e) ||
+    (cp >= 0x3041 && cp <= 0x33ff) ||
+    (cp >= 0x3400 && cp <= 0x4dbf) ||
+    (cp >= 0x4e00 && cp <= 0xa4cf) ||
+    (cp >= 0xa960 && cp <= 0xa97f) ||
+    (cp >= 0xac00 && cp <= 0xd7a3) ||
+    (cp >= 0xf900 && cp <= 0xfaff) ||
+    (cp >= 0xfe10 && cp <= 0xfe19) ||
+    (cp >= 0xfe30 && cp <= 0xfe6f) ||
+    (cp >= 0xff00 && cp <= 0xff60) ||
+    (cp >= 0xffe0 && cp <= 0xffe6) ||
+    (cp >= 0x1f300 && cp <= 0x1faff) ||
+    (cp >= 0x20000 && cp <= 0x3fffd)
+  ) {
+    return 2;
+  }
+  return 1;
+}
+
+function isSgrReset(esc: string): boolean {
+  return esc === '\x1b[0m' || esc === '\x1b[m' || esc === '\x1b[00m';
+}
+
+function isSgrCode(esc: string): boolean {
+  return esc.startsWith('\x1b[') && esc.endsWith('m');
+}
+
+function updateSgrState(current: string, esc: string): string {
+  if (!isSgrCode(esc)) return current;
+  if (isSgrReset(esc)) return '';
+  return current + esc;
+}
+
+function tokenizeAnsiLine(line: string): AnsiToken[] {
+  const tokens: AnsiToken[] = [];
+  let lastIndex = 0;
+  ANSI_TOKEN_RE.lastIndex = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = ANSI_TOKEN_RE.exec(line)) !== null) {
+    if (match.index > lastIndex) {
+      const plain = line.slice(lastIndex, match.index);
+      for (const ch of plain) {
+        const cp = ch.codePointAt(0) ?? 0;
+        tokens.push({ kind: 'char', raw: ch, width: getCharDisplayWidth(cp) });
+      }
+    }
+    tokens.push({ kind: 'esc', raw: match[0] });
+    lastIndex = match.index + match[0].length;
+  }
+
+  if (lastIndex < line.length) {
+    const plain = line.slice(lastIndex);
+    for (const ch of plain) {
+      const cp = ch.codePointAt(0) ?? 0;
+      tokens.push({ kind: 'char', raw: ch, width: getCharDisplayWidth(cp) });
+    }
+  }
+
+  return tokens;
+}
+
+function tokensDisplayWidth(tokens: AnsiToken[]): number {
+  let w = 0;
+  for (const t of tokens) {
+    if (t.kind === 'char') w += t.width;
+  }
+  return w;
+}
+
+function tokensPlainText(tokens: AnsiToken[]): string {
+  let out = '';
+  for (const t of tokens) {
+    if (t.kind === 'char') out += t.raw;
+  }
+  return out;
+}
+
+function trimTrailingSpaces(tokens: AnsiToken[]): AnsiToken[] {
+  let lastNonSpace = -1;
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    const t = tokens[i];
+    if (t.kind === 'char' && t.raw !== ' ' && t.raw !== '\t') {
+      lastNonSpace = i;
+      break;
+    }
+  }
+  if (lastNonSpace < 0) return [];
+
+  const out = tokens.slice(0, lastNonSpace + 1);
+  for (let i = lastNonSpace + 1; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.kind === 'esc') {
+      out.push(t);
+    }
+  }
+  return out;
+}
+
+function trimBothSpacesWithMeta(tokens: AnsiToken[]): {
+  trimmed: AnsiToken[];
+  leadSpaces: number;
+  trailSpaces: number;
+  width: number;
+} {
+  let firstNonSpace = -1;
+  let lastNonSpace = -1;
+  let leadSpaces = 0;
+  let trailSpaces = 0;
+  let sgrBeforeFirst = '';
+
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.kind === 'esc') {
+      if (firstNonSpace === -1) {
+        sgrBeforeFirst = updateSgrState(sgrBeforeFirst, t.raw);
+      }
+      continue;
+    }
+    if (t.raw === ' ' || t.raw === '\t') {
+      if (firstNonSpace === -1) {
+        leadSpaces += t.width || 1;
+      } else {
+        trailSpaces += t.width || 1;
+      }
+    } else {
+      if (firstNonSpace === -1) firstNonSpace = i;
+      lastNonSpace = i;
+      trailSpaces = 0;
+    }
+  }
+
+  if (firstNonSpace === -1 || lastNonSpace === -1) {
+    return { trimmed: [], leadSpaces, trailSpaces: 0, width: 0 };
+  }
+
+  const out: AnsiToken[] = [];
+  if (sgrBeforeFirst) {
+    out.push({ kind: 'esc', raw: sgrBeforeFirst });
+  }
+  let width = 0;
+  for (let i = firstNonSpace; i <= lastNonSpace; i++) {
+    const t = tokens[i];
+    out.push(t);
+    if (t.kind === 'char') width += t.width;
+  }
+  return { trimmed: out, leadSpaces, trailSpaces, width };
+}
+
+function tokensToString(tokens: AnsiToken[]): string {
+  let out = '';
+  for (const t of tokens) out += t.raw;
+  return out;
+}
+
+function truncateTokensToCols(tokens: AnsiToken[], targetCols: number): string {
+  let col = 0;
+  let out = '';
+  let truncated = false;
+  for (const t of tokens) {
+    if (t.kind === 'esc') {
+      out += t.raw;
+      continue;
+    }
+    if (col + t.width > targetCols) {
+      truncated = true;
+      break;
+    }
+    out += t.raw;
+    col += t.width;
+  }
+  if (truncated) {
+    out += '\x1b[0m';
+  }
+  return out;
+}
+
+export type TerminalCursorStyle = 'bar' | 'block' | 'underline';
+
+const INSERT_MODE_RE = /(?:--\s*INSERT(?:\s*\([^)]*\))?\s*--|^\s*INSERT\s*[│|])/;
+const REPLACE_MODE_RE = /(?:--\s*(?:V-)?REPLACE\s*--|^\s*REPLACE\s*[│|])/;
+const BLOCK_MODE_RE = /(?:--\s*(?:NORMAL|VISUAL(?:\s+(?:LINE|BLOCK))?|V-LINE|V-BLOCK|SELECT)\s*--|^\s*(?:NORMAL|VISUAL|V-LINE|V-BLOCK|COMMAND)\s*[│|])/;
+
+/**
+ * Infers the active terminal cursor shape (`bar` / `underline` / `block`) from the bottom
+ * status bar lines of a captured screen (since tmux 3.4 `capture-pane` / `display-message`
+ * does not expose DECSCUSR cursor shape).
+ *
+ * Matches `agy` / Claude Code / Vim / Neovim mode indicators:
+ * - `-- INSERT --` / `INSERT ` -> `'bar'`
+ * - `-- REPLACE --` / `REPLACE ` -> `'underline'`
+ * - `-- NORMAL --` / `-- VISUAL --` / default -> `'block'`
+ */
+export function inferTerminalCursorStyle(screenLines: string[]): TerminalCursorStyle {
+  let checkedNonEmpty = 0;
+  for (let i = screenLines.length - 1; i >= 0 && checkedNonEmpty < 4; i--) {
+    const plain = screenLines[i].replace(ANSI_TOKEN_RE, '').trim();
+    if (!plain) continue;
+    checkedNonEmpty += 1;
+    if (INSERT_MODE_RE.test(plain)) return 'bar';
+    if (REPLACE_MODE_RE.test(plain)) return 'underline';
+    if (BLOCK_MODE_RE.test(plain)) return 'block';
+  }
+  return 'block';
+}
+
+/**
+ * Compresses wide interior whitespace gaps (e.g. right-aligned TUI status footers
+ * like `-- INSERT --  ? for shortcuts           Gemini 4 Neon · xhigh`) OR excessive
+ * right-alignment leading padding (e.g. `          Gemini 4 Neon · xhigh · 2 subagent(s)`)
+ * so single-line status bars stay cleanly on 1 line at `targetCols` instead of wrapping
+ * onto a ragged 2nd line with a blank row above.
+ */
+function tryCompactWideSpaces(tokens: AnsiToken[], totalWidth: number, targetCols: number): string | null {
+  const excess = totalWidth - targetCols;
+  if (excess <= 0) return null;
+
+  let firstNonSpace = -1;
+  const leadingSpaceIndices: number[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.kind === 'char' && t.raw === ' ') {
+      leadingSpaceIndices.push(i);
+    } else if (t.kind === 'char') {
+      firstNonSpace = i;
+      break;
+    }
+  }
+  if (firstNonSpace < 0) return null;
+
+  interface SpaceRun {
+    spaceIndices: number[];
+  }
+  const runs: SpaceRun[] = [];
+  let curIndices: number[] = [];
+
+  for (let i = firstNonSpace; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.kind === 'char' && t.raw === ' ') {
+      curIndices.push(i);
+    } else if (t.kind === 'char') {
+      if (curIndices.length >= 6) {
+        runs.push({ spaceIndices: curIndices });
+      }
+      curIndices = [];
+    }
+  }
+
+  const MIN_GAP = 2;
+  let maxInteriorReducible = 0;
+  for (const r of runs) {
+    maxInteriorReducible += Math.max(0, r.spaceIndices.length - MIN_GAP);
+  }
+
+  // 1) Prefer compressing wide interior gaps first (preserves any small intentional left indent)
+  if (runs.length > 0 && maxInteriorReducible >= excess) {
+    const sorted = [...runs].sort((a, b) => b.spaceIndices.length - a.spaceIndices.length);
+    const dropSet = new Set<number>();
+    let remaining = excess;
+
+    for (const run of sorted) {
+      if (remaining <= 0) break;
+      const canDrop = Math.min(remaining, Math.max(0, run.spaceIndices.length - MIN_GAP));
+      for (let k = 0; k < canDrop; k++) {
+        dropSet.add(run.spaceIndices[run.spaceIndices.length - 1 - k]);
+      }
+      remaining -= canDrop;
+    }
+
+    if (remaining === 0) {
+      let out = '';
+      for (let i = 0; i < tokens.length; i++) {
+        if (!dropSet.has(i)) {
+          out += tokens[i].raw;
+        }
+      }
+      return out;
+    }
+  }
+
+  // 2) Right-aligned single-line status bar with large leading padding (no left text, e.g. agy NORMAL/typing footer)
+  if (leadingSpaceIndices.length >= 12 && leadingSpaceIndices.length >= excess) {
+    const dropSet = new Set<number>();
+    for (let k = 0; k < excess; k++) {
+      dropSet.add(leadingSpaceIndices[k]);
+    }
+    let out = '';
+    for (let i = 0; i < tokens.length; i++) {
+      if (!dropSet.has(i)) {
+        out += tokens[i].raw;
+      }
+    }
+    return out;
+  }
+
+  return null;
+}
+
+/**
+ * Fallback for narrow viewports (e.g., 360-390px mobile phones) where a left+right aligned
+ * TUI status footer (`-- INSERT -- ? for shortcuts   ...   Gemini Neon · xhigh`) or
+ * right-aligned footer (`       Gemini Neon · xhigh · 2 subagent(s)`) still exceeds `targetCols`
+ * even after collapsing all alignment padding. Instead of wrapping 100+ alignment spaces into
+ * empty blank spacer rows, splits cleanly at the wide alignment gap (or strips leading padding)
+ * and wraps each compact part.
+ */
+function tryCompactNarrowStatusLine(
+  tokens: AnsiToken[],
+  targetCols: number,
+): { text: string; lines: string[]; rowOffsets: number[] } | null {
+  let firstNonSpace = -1;
+  const leadingSpaceIndices: number[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.kind === 'char' && t.raw === ' ') {
+      leadingSpaceIndices.push(i);
+    } else if (t.kind === 'char') {
+      firstNonSpace = i;
+      break;
+    }
+  }
+  if (firstNonSpace < 0) return null;
+
+  interface WideGap {
+    startIdx: number;
+    endIdx: number; // inclusive
+    spaceIndices: number[];
+    endLogicalCol: number;
+  }
+  const wideGaps: WideGap[] = [];
+  let curIndices: number[] = [];
+  let logicalCol = leadingSpaceIndices.length;
+
+  for (let i = firstNonSpace; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.kind === 'char' && t.raw === ' ') {
+      curIndices.push(i);
+      logicalCol += t.width;
+    } else if (t.kind === 'char') {
+      if (curIndices.length >= 16) {
+        wideGaps.push({
+          startIdx: curIndices[0],
+          endIdx: curIndices[curIndices.length - 1],
+          spaceIndices: curIndices,
+          endLogicalCol: logicalCol,
+        });
+      }
+      curIndices = [];
+      logicalCol += t.width;
+    }
+  }
+
+  // Single wide left-vs-right alignment gap (e.g. `-- INSERT -- ? for shortcuts [140 spaces] Gemini Neon · xhigh`)
+  if (wideGaps.length === 1) {
+    const gap = wideGaps[0];
+    const leftTokens = trimTrailingSpaces(tokens.slice(0, gap.startIdx));
+    let activeSgrBeforeRight = '';
+    for (let i = 0; i <= gap.endIdx; i++) {
+      if (tokens[i].kind === 'esc') {
+        activeSgrBeforeRight = updateSgrState(activeSgrBeforeRight, tokens[i].raw);
+      }
+    }
+    const rawRight = tokens.slice(gap.endIdx + 1);
+    const rightTokens: AnsiToken[] = activeSgrBeforeRight
+      ? [{ kind: 'esc', raw: activeSgrBeforeRight }, ...rawRight]
+      : rawRight;
+
+    const leftWrapped = wrapTokensToExplicitLines(leftTokens, targetCols, { wordBreak: false });
+    const rightWrapped = wrapTokensToExplicitLines(rightTokens, targetCols, { wordBreak: false });
+    const combinedLines = [...leftWrapped.lines, ...rightWrapped.lines];
+    const combinedOffsets = [
+      ...leftWrapped.rowOffsets,
+      ...rightWrapped.rowOffsets.map((off) => gap.endLogicalCol + off),
+    ];
+    return {
+      text: `${tokensToString(leftTokens)}  ${tokensToString(rightTokens)}`,
+      lines: combinedLines,
+      rowOffsets: combinedOffsets,
+    };
+  }
+
+  // Multiple wide alignment gaps: collapse each wide gap down to 2 spaces before wrapping
+  if (wideGaps.length > 1) {
+    const dropSet = new Set<number>();
+    for (const gap of wideGaps) {
+      for (let k = 2; k < gap.spaceIndices.length; k++) {
+        dropSet.add(gap.spaceIndices[k]);
+      }
+    }
+    const collapsed = tokens.filter((_, idx) => !dropSet.has(idx));
+    const wrapped = wrapTokensToExplicitLines(collapsed, targetCols, { wordBreak: false });
+    return {
+      text: tokensToString(collapsed),
+      lines: wrapped.lines,
+      rowOffsets: wrapped.rowOffsets,
+    };
+  }
+
+  // Right-aligned-only status line with large leading padding (>= 20 spaces)
+  if (leadingSpaceIndices.length >= 20) {
+    const leadingSet = new Set(leadingSpaceIndices);
+    const stripped = tokens.filter((_, idx) => !leadingSet.has(idx));
+    const wrapped = wrapTokensToExplicitLines(stripped, targetCols, { wordBreak: false });
+    return {
+      text: tokensToString(stripped),
+      lines: wrapped.lines,
+      rowOffsets: wrapped.rowOffsets.map((off) => leadingSpaceIndices.length + off),
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Simulates xterm.js exact line-wrapping row offsets for a tokenized line at `targetCols`.
+ * Returns an array of starting logical column offsets for each visual row produced by this line.
+ */
+function computeWrappedRowOffsets(tokens: AnsiToken[], targetCols: number): number[] {
+  const offsets: number[] = [0];
+  let col = 0;
+  let logicalCol = 0;
+
+  for (const t of tokens) {
+    if (t.kind === 'esc') continue;
+    const w = t.width;
+    if (w === 0) continue;
+    if (col + w > targetCols && col > 0) {
+      offsets.push(logicalCol);
+      col = w;
+    } else {
+      col += w;
+    }
+    logicalCol += w;
+  }
+
+  return offsets;
+}
+
+/**
+ * Explicitly splits a tokenized ANSI line into visual lines of display width <= `maxCols`,
+ * carrying active SGR styling across line breaks and returning exact logical column offsets.
+ */
+function wrapTokensToExplicitLines(
+  tokens: AnsiToken[],
+  maxCols: number,
+  options?: { wordBreak?: boolean },
+): { lines: string[]; widths: number[]; rowOffsets: number[] } {
+  const safeMax = Math.max(1, maxCols);
+  if (tokens.length === 0) {
+    return { lines: [''], widths: [0], rowOffsets: [0] };
+  }
+
+  const lines: string[] = [];
+  const widths: number[] = [];
+  const rowOffsets: number[] = [];
+
+  let activeSgr = '';
+  let curOut = '';
+  let curWidth = 0;
+  let logicalCol = 0;
+  let rowStartCol = 0;
+  // Optional soft break checkpoint at a space for readable table cell prose wrapping
+  let lastSpaceCheckpoint: {
+    outBeforeSpace: string;
+    widthBeforeSpace: number;
+    sgrAfterSpace: string;
+    tokenIdxAfterSpace: number;
+    logicalColAfterSpace: number;
+  } | null = null;
+
+  const wordBreak = Boolean(options?.wordBreak);
+
+  let i = 0;
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (t.kind === 'esc') {
+      curOut += t.raw;
+      activeSgr = updateSgrState(activeSgr, t.raw);
+      i += 1;
+      continue;
+    }
+
+    const w = t.width;
+    if (w === 0) {
+      curOut += t.raw;
+      i += 1;
+      continue;
+    }
+
+    if (curWidth + w > safeMax && curWidth > 0) {
+      if (
+        wordBreak &&
+        lastSpaceCheckpoint &&
+        lastSpaceCheckpoint.widthBeforeSpace >= Math.floor(safeMax * 0.45)
+      ) {
+        const cp = lastSpaceCheckpoint;
+        lines.push(cp.outBeforeSpace + (activeSgr ? '\x1b[0m' : ''));
+        widths.push(cp.widthBeforeSpace);
+        rowOffsets.push(rowStartCol);
+        activeSgr = cp.sgrAfterSpace;
+        curOut = activeSgr;
+        curWidth = 0;
+        i = cp.tokenIdxAfterSpace;
+        logicalCol = cp.logicalColAfterSpace;
+        rowStartCol = logicalCol;
+        lastSpaceCheckpoint = null;
+        continue;
+      }
+
+      lines.push(curOut + (activeSgr ? '\x1b[0m' : ''));
+      widths.push(curWidth);
+      rowOffsets.push(rowStartCol);
+
+      // In wordBreak mode (table cells), skip leading plain spaces at the start of the wrapped line
+      if (wordBreak && t.raw === ' ') {
+        logicalCol += w;
+        i += 1;
+        while (i < tokens.length) {
+          const nt = tokens[i];
+          if (nt.kind === 'esc') {
+            activeSgr = updateSgrState(activeSgr, nt.raw);
+            i += 1;
+          } else if (nt.raw === ' ') {
+            logicalCol += nt.width;
+            i += 1;
+          } else {
+            break;
+          }
+        }
+        curOut = activeSgr;
+        curWidth = 0;
+        rowStartCol = logicalCol;
+        lastSpaceCheckpoint = null;
+        continue;
+      }
+
+      curOut = activeSgr + t.raw;
+      curWidth = w;
+      rowStartCol = logicalCol;
+      logicalCol += w;
+      lastSpaceCheckpoint = null;
+      i += 1;
+      continue;
+    }
+
+    if (wordBreak && t.raw === ' ' && curWidth > 0) {
+      // Record break point right before this space; if we break here, skip trailing spaces
+      let nextIdx = i + 1;
+      let nextLogicalCol = logicalCol + w;
+      let nextSgr = activeSgr;
+      while (nextIdx < tokens.length) {
+        const nt = tokens[nextIdx];
+        if (nt.kind === 'esc') {
+          nextSgr = updateSgrState(nextSgr, nt.raw);
+          nextIdx += 1;
+        } else if (nt.raw === ' ') {
+          nextLogicalCol += nt.width;
+          nextIdx += 1;
+        } else {
+          break;
+        }
+      }
+      lastSpaceCheckpoint = {
+        outBeforeSpace: curOut,
+        widthBeforeSpace: curWidth,
+        sgrAfterSpace: nextSgr,
+        tokenIdxAfterSpace: nextIdx,
+        logicalColAfterSpace: nextLogicalCol,
+      };
+    }
+
+    curOut += t.raw;
+    curWidth += w;
+    logicalCol += w;
+    i += 1;
+  }
+
+  lines.push(curOut + (activeSgr ? '\x1b[0m' : ''));
+  widths.push(curWidth);
+  rowOffsets.push(rowStartCol);
+
+  return { lines, widths, rowOffsets };
+}
+
+// ---------- Box-drawing Table Detection & Full-Block Re-layout ----------
+
+type CellAlign = 'left' | 'right' | 'center';
+
+interface ParsedTableCell {
+  tokens: AnsiToken[];
+  trimmed: AnsiToken[];
+  width: number;
+  origInnerWidth: number;
+  align: CellAlign;
+}
+
+interface ParsedRuleRow {
+  kind: 'rule';
+  logicalLine: number;
+  indent: number;
+  hasOuterBorder: boolean;
+  allBarCols: number[];
+  leftChar: string;
+  midChar: string;
+  rightChar: string;
+  fillChar: string;
+  stylePrefix: string;
+  rawWidth: number;
+}
+
+interface ParsedDataRow {
+  kind: 'data';
+  logicalLine: number;
+  trimmed: AnsiToken[];
+  indent: number;
+  allBarCols: number[];
+  vbarTokenIndices: number[];
+  vbarChar: string;
+  vbarStyle: string;
+  hasTextBeforeFirstBar: boolean;
+  hasTextAfterLastBar: boolean;
+  rawWidth: number;
+}
+
+type ParsedTableRow = ParsedRuleRow | ParsedDataRow;
+
+function parseTableRow(line: string, logicalLine: number): ParsedTableRow | null {
+  const tokens = tokenizeAnsiLine(line);
+  const trimmed = trimTrailingSpaces(tokens);
+  if (trimmed.length === 0) return null;
+
+  const plain = tokensPlainText(trimmed);
+  const rawWidth = tokensDisplayWidth(trimmed);
+
+  // 1) Check table rule row (e.g. `  ────┼────┼────` or `┌───┬───┐` / `├───┼───┤` / `└───┴───┘`)
+  if (TABLE_RULE_CHARS_RE.test(plain) && TABLE_JUNCTION_RE.test(plain)) {
+    let indent = 0;
+    let firstBoxIdx = -1;
+    let stylePrefix = '';
+    let activeSgr = '';
+    for (let i = 0; i < trimmed.length; i++) {
+      const t = trimmed[i];
+      if (t.kind === 'esc') {
+        activeSgr = updateSgrState(activeSgr, t.raw);
+        continue;
+      }
+      if (t.raw === ' ') {
+        indent += t.width;
+      } else {
+        firstBoxIdx = i;
+        stylePrefix = activeSgr;
+        break;
+      }
+    }
+    if (firstBoxIdx < 0) return null;
+
+    let lastBoxIdx = firstBoxIdx;
+    for (let i = trimmed.length - 1; i >= firstBoxIdx; i--) {
+      const t = trimmed[i];
+      if (t.kind === 'char' && t.raw !== ' ') {
+        lastBoxIdx = i;
+        break;
+      }
+    }
+
+    const firstBoxChar = trimmed[firstBoxIdx].kind === 'char' ? trimmed[firstBoxIdx].raw : '';
+    const lastBoxChar = trimmed[lastBoxIdx].kind === 'char' ? trimmed[lastBoxIdx].raw : '';
+    const hasOuterBorder =
+      TABLE_LEFT_BORDER_SET.has(firstBoxChar) && TABLE_RIGHT_BORDER_SET.has(lastBoxChar);
+
+    const allBarCols: number[] = [];
+    let col = 0;
+    let midChar = '┼';
+    let fillChar = '─';
+    for (let i = 0; i < trimmed.length; i++) {
+      const t = trimmed[i];
+      if (t.kind === 'esc') continue;
+      if (hasOuterBorder && (i === firstBoxIdx || i === lastBoxIdx)) {
+        allBarCols.push(col);
+      } else if (TABLE_JUNCTION_RE.test(t.raw)) {
+        allBarCols.push(col);
+        midChar = t.raw;
+      } else if (t.raw === '─' || t.raw === '━' || t.raw === '═') {
+        fillChar = t.raw;
+      }
+      col += t.width;
+    }
+
+    const minBars = hasOuterBorder ? 3 : 1;
+    if (allBarCols.length < minBars) return null;
+    return {
+      kind: 'rule',
+      logicalLine,
+      indent,
+      hasOuterBorder,
+      allBarCols,
+      leftChar: hasOuterBorder ? firstBoxChar : '',
+      midChar,
+      rightChar: hasOuterBorder ? lastBoxChar : '',
+      fillChar,
+      stylePrefix,
+      rawWidth,
+    };
+  }
+
+  // 2) Check table data row containing vertical bar separators (`│`, `┃`, `║`)
+  const vbarTokenIndices: number[] = [];
+  const allBarCols: number[] = [];
+  const vbarStyles: string[] = [];
+  let col = 0;
+  let activeSgr = '';
+  let firstCharIdx = -1;
+  let lastCharIdx = -1;
+  let indent = 0;
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const t = trimmed[i];
+    if (t.kind === 'esc') {
+      activeSgr = updateSgrState(activeSgr, t.raw);
+      continue;
+    }
+    if (firstCharIdx === -1) {
+      if (t.raw === ' ') {
+        indent += t.width;
+      } else {
+        firstCharIdx = i;
+      }
+    }
+    if (t.raw !== ' ') {
+      lastCharIdx = i;
+    }
+    if (TABLE_VBAR_SET.has(t.raw)) {
+      vbarTokenIndices.push(i);
+      allBarCols.push(col);
+      vbarStyles.push(activeSgr);
+    }
+    col += t.width;
+  }
+
+  if (vbarTokenIndices.length === 0 || firstCharIdx < 0 || lastCharIdx < 0) {
+    return null;
+  }
+
+  const hasTextBeforeFirstBar = firstCharIdx < vbarTokenIndices[0];
+  const hasTextAfterLastBar = lastCharIdx > vbarTokenIndices[vbarTokenIndices.length - 1];
+
+  // Reject single leading `│` blockquotes (`  │ some quoted text`) where the bar sits at col <= 3
+  if (vbarTokenIndices.length === 1 && !hasTextBeforeFirstBar && allBarCols[0] <= 3) {
+    return null;
+  }
+
+  const vbarChar = trimmed[vbarTokenIndices[0]].raw;
+  const vbarStyle = vbarStyles[0] ?? '';
+
+  return {
+    kind: 'data',
+    logicalLine,
+    trimmed,
+    indent,
+    allBarCols,
+    vbarTokenIndices,
+    vbarChar,
+    vbarStyle,
+    hasTextBeforeFirstBar,
+    hasTextAfterLastBar,
+    rawWidth,
+  };
+}
+
+function resolveBlockHasOuterBorder(rows: ParsedTableRow[]): boolean {
+  const rule = rows.find((r): r is ParsedRuleRow => r.kind === 'rule');
+  if (rule) return rule.hasOuterBorder;
+  const dataRows = rows.filter((r): r is ParsedDataRow => r.kind === 'data');
+  if (dataRows.length === 0 || dataRows[0].allBarCols.length < 3) return false;
+  return dataRows.every((r) => !r.hasTextBeforeFirstBar && !r.hasTextAfterLastBar);
+}
+
+function sliceDataRowCells(
+  row: ParsedDataRow,
+  hasOuterBorder: boolean,
+  blockIndent: number,
+): ParsedTableCell[] {
+  const { trimmed, vbarTokenIndices } = row;
+  const innerVbarIndices = hasOuterBorder
+    ? vbarTokenIndices.slice(1, -1)
+    : vbarTokenIndices;
+
+  const boundaries: Array<[number, number]> = [];
+  const startIdx = hasOuterBorder ? vbarTokenIndices[0] + 1 : 0;
+  const endIdx = hasOuterBorder ? vbarTokenIndices[vbarTokenIndices.length - 1] : trimmed.length;
+
+  let prev = startIdx;
+  for (const idx of innerVbarIndices) {
+    boundaries.push([prev, idx]);
+    prev = idx + 1;
+  }
+  boundaries.push([prev, endIdx]);
+
+  const sgrAtIndex: string[] = new Array(trimmed.length + 1);
+  let curSgr = '';
+  for (let i = 0; i < trimmed.length; i++) {
+    sgrAtIndex[i] = curSgr;
+    const t = trimmed[i];
+    if (t.kind === 'esc') {
+      curSgr = updateSgrState(curSgr, t.raw);
+    }
+  }
+  sgrAtIndex[trimmed.length] = curSgr;
+
+  return boundaries.map(([s, e], cellIdx) => {
+    const rawSlice: AnsiToken[] = [];
+    if (sgrAtIndex[s]) {
+      rawSlice.push({ kind: 'esc', raw: sgrAtIndex[s] });
+    }
+    for (let k = s; k < e; k++) {
+      rawSlice.push(trimmed[k]);
+    }
+
+    let sliceForMeta = rawSlice;
+    if (!hasOuterBorder && cellIdx === 0 && blockIndent > 0) {
+      let toSkip = Math.min(blockIndent, 2);
+      const stripped: AnsiToken[] = [];
+      for (const tok of rawSlice) {
+        if (toSkip > 0 && tok.kind === 'char' && tok.raw === ' ') {
+          toSkip -= tok.width;
+          continue;
+        }
+        stripped.push(tok);
+      }
+      sliceForMeta = stripped;
+    }
+
+    const meta = trimBothSpacesWithMeta(sliceForMeta);
+    const origInnerWidth = Math.max(0, tokensDisplayWidth(sliceForMeta) - 2);
+    const innerLead = Math.max(0, meta.leadSpaces - 1);
+    const innerTrail = Math.max(0, meta.trailSpaces - 1);
+    let align: CellAlign = 'left';
+    if (meta.width > 0) {
+      if (innerLead >= 2 && innerTrail <= 1) {
+        align = 'right';
+      } else if (innerLead >= 2 && innerTrail >= 2 && Math.abs(innerLead - innerTrail) <= 2) {
+        align = 'center';
+      }
+    }
+
+    return {
+      tokens: sliceForMeta,
+      trimmed: meta.trimmed,
+      width: meta.width,
+      origInnerWidth,
+      align,
+    };
+  });
+}
+
+function sepColsCompatible(a: number[], b: number[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (Math.abs(a[i] - b[i]) > 1) return false;
+  }
+  return true;
+}
+
+function isValidTableBlock(rows: ParsedTableRow[]): boolean {
+  if (rows.length < 2) return false;
+  const hasRule = rows.some((r) => r.kind === 'rule');
+  const dataRows = rows.filter((r): r is ParsedDataRow => r.kind === 'data');
+  if (dataRows.length === 0) return false;
+  if (hasRule) return true;
+
+  // Headerless / scrolled table block: require >= 2 data rows with exact aligned `│` columns
+  if (dataRows.length < 2) return false;
+  const first = dataRows[0];
+  if (first.allBarCols.length >= 2) {
+    return true;
+  }
+  // 2-column table without visible rule row: require >= 1 row with content on BOTH sides of `│`
+  const hasBothSides = dataRows.some(
+    (r) => r.hasTextBeforeFirstBar && r.hasTextAfterLastBar,
+  );
+  return hasBothSides && first.allBarCols[0] >= 3;
+}
+
+function shouldConcatDirectly(prevText: string, nextText: string, prevWidth: number, origColW: number): boolean {
+  if (!prevText || !nextText) return false;
+  const lastCh = prevText[prevText.length - 1];
+  const firstCh = nextText[0];
+  const lastCp = prevText.codePointAt(prevText.length - 1) ?? 0;
+  const firstCp = nextText.codePointAt(0) ?? 0;
+
+  // Hard path/identifier wrap: ends or starts with path/identifier glue chars
+  if (/[/_\-(（\[【「：:]$/.test(lastCh) || /^[_./\-）)\]】」,.，。：；、]/.test(firstCh)) {
+    return true;
+  }
+  // CJK-to-CJK continuation without space
+  if (getCharDisplayWidth(lastCp) === 2 && getCharDisplayWidth(firstCp) === 2) {
+    return true;
+  }
+  // Previous line filled right up to the column wrap edge (soft mid-word wrap like `issue04_router_compare` + `_and...` or `dataset_2026122` + `0_135813`)
+  if (origColW >= 8 && prevWidth >= origColW - 2) {
+    if (/[A-Za-z0-9]/.test(lastCh) && /[A-Za-z0-9]/.test(firstCh)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function joinCellTokens(
+  existing: AnsiToken[],
+  next: AnsiToken[],
+  prevWidth: number,
+  origColW: number,
+): AnsiToken[] {
+  if (existing.length === 0) return next;
+  if (next.length === 0) return existing;
+
+  const prevPlain = tokensPlainText(existing);
+  const nextPlain = tokensPlainText(next);
+  const direct = shouldConcatDirectly(prevPlain, nextPlain, prevWidth, origColW);
+
+  if (direct) {
+    return [...existing, { kind: 'esc', raw: '\x1b[0m' }, ...next];
+  }
+  return [...existing, { kind: 'esc', raw: '\x1b[0m' }, { kind: 'char', raw: ' ', width: 1 }, ...next];
+}
+
+interface LogicalTableRow {
+  kind: 'rule' | 'data';
+  rule?: ParsedRuleRow;
+  logicalLines: number[];
+  cells: Array<{
+    tokens: AnsiToken[];
+    align: CellAlign;
+    width: number;
+    lastPhysWidth: number;
+  }>;
+}
+
+function mergeLogicalTableRows(
+  rows: ParsedTableRow[],
+  hasOuterBorder: boolean,
+  blockIndent: number,
+): LogicalTableRow[] {
+  const result: LogicalTableRow[] = [];
+  const numCols = hasOuterBorder ? rows[0].allBarCols.length - 1 : rows[0].allBarCols.length + 1;
+
+  const slicedPerRow: Array<ParsedTableCell[] | null> = rows.map((r) =>
+    r.kind === 'data' ? sliceDataRowCells(r, hasOuterBorder, blockIndent) : null,
+  );
+
+  const origColWidths = new Array<number>(numCols).fill(0);
+  for (const cells of slicedPerRow) {
+    if (!cells) continue;
+    for (let j = 0; j < numCols; j++) {
+      origColWidths[j] = Math.max(origColWidths[j], cells[j]?.origInnerWidth ?? 0);
+    }
+  }
+
+  for (let idx = 0; idx < rows.length; idx++) {
+    const r = rows[idx];
+    if (r.kind === 'rule') {
+      result.push({
+        kind: 'rule',
+        rule: r,
+        logicalLines: [r.logicalLine],
+        cells: [],
+      });
+      continue;
+    }
+
+    const cells = slicedPerRow[idx]!;
+    const prev = result.length > 0 ? result[result.length - 1] : null;
+    const nextIsRule = idx + 1 < rows.length && rows[idx + 1].kind === 'rule';
+    const hasAnyNonZeroCol = cells.slice(1).some((c) => c.width > 0);
+    const isContinuation =
+      prev !== null &&
+      prev.kind === 'data' &&
+      !nextIsRule &&
+      cells[0].width === 0 &&
+      hasAnyNonZeroCol &&
+      prev.cells[0].width > 0;
+
+    if (isContinuation) {
+      prev.logicalLines.push(r.logicalLine);
+      for (let j = 1; j < numCols; j++) {
+        const cell = cells[j];
+        if (cell.width > 0) {
+          const prevCell = prev.cells[j];
+          prevCell.tokens = joinCellTokens(
+            prevCell.tokens,
+            cell.trimmed,
+            prevCell.lastPhysWidth,
+            origColWidths[j],
+          );
+          prevCell.width = tokensDisplayWidth(prevCell.tokens);
+          prevCell.lastPhysWidth = cell.width;
+        }
+      }
+    } else {
+      result.push({
+        kind: 'data',
+        logicalLines: [r.logicalLine],
+        cells: cells.map((c) => ({
+          tokens: c.trimmed,
+          align: c.align,
+          width: c.width,
+          lastPhysWidth: c.width,
+        })),
+      });
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Water-filling column width allocation:
+ * 1) Never exceeds each column's natural desired width (trims wasted empty padding first!).
+ * 2) When total width exceeds `budget`, shrinks the widest columns first so short label/number
+ *    columns (`#`, `IP`, `MP4`, `valid=True`) stay crisp on 1 line while wide prose/path columns
+ *    wrap cleanly inside their cells.
+ */
+function allocateTableColumnWidths(desired: number[], budget: number): number[] {
+  const n = desired.length;
+  const widths = desired.map((d) => Math.max(2, d));
+  let total = widths.reduce((a, b) => a + b, 0);
+  if (total <= budget) {
+    return widths;
+  }
+
+  const minFloor = widths.map((w) => Math.min(w, Math.max(2, Math.min(5, Math.floor(budget / Math.max(1, n))))));
+
+  let guard = 0;
+  while (total > budget && guard < 10_000) {
+    guard += 1;
+    let maxW = -1;
+    for (let j = 0; j < n; j++) {
+      if (widths[j] > minFloor[j] && widths[j] > maxW) {
+        maxW = widths[j];
+      }
+    }
+    if (maxW <= 0) {
+      let anyShrunk = false;
+      for (let j = 0; j < n && total > budget; j++) {
+        if (widths[j] > 1) {
+          widths[j] -= 1;
+          total -= 1;
+          anyShrunk = true;
+        }
+      }
+      if (!anyShrunk) break;
+      continue;
+    }
+
+    for (let j = 0; j < n && total > budget; j++) {
+      if (widths[j] === maxW && widths[j] > minFloor[j]) {
+        widths[j] -= 1;
+        total -= 1;
+      }
+    }
+  }
+
+  return widths;
+}
+
+function padAlignedCell(text: string, width: number, targetW: number, align: CellAlign): string {
+  const pad = Math.max(0, targetW - width);
+  if (pad === 0) return text;
+  if (align === 'right') {
+    return `${' '.repeat(pad)}${text}`;
+  }
+  if (align === 'center') {
+    const left = Math.floor(pad / 2);
+    const right = pad - left;
+    return `${' '.repeat(left)}${text}${' '.repeat(right)}`;
+  }
+  return `${text}${' '.repeat(pad)}`;
+}
+
+function renderReflowedTableBlock(
+  rows: ParsedTableRow[],
+  safeCols: number,
+): { lines: string[]; visualRowMap: VisualRowMapping[] } | null {
+  const hasOuterBorder = resolveBlockHasOuterBorder(rows);
+  const numCols = hasOuterBorder ? rows[0].allBarCols.length - 1 : rows[0].allBarCols.length + 1;
+  if (numCols < 2) return null;
+
+  const firstData = rows.find((r): r is ParsedDataRow => r.kind === 'data');
+  const firstRule = rows.find((r): r is ParsedRuleRow => r.kind === 'rule');
+  if (!firstData) return null;
+
+  const baseIndent = firstRule
+    ? firstRule.indent
+    : Math.min(...rows.map((r) => r.indent));
+  const logicalRows = mergeLogicalTableRows(rows, hasOuterBorder, baseIndent);
+
+  const desired = new Array<number>(numCols).fill(2);
+  for (const lr of logicalRows) {
+    if (lr.kind === 'data') {
+      for (let j = 0; j < numCols; j++) {
+        desired[j] = Math.max(desired[j], lr.cells[j].width);
+      }
+    }
+  }
+
+  let indent = Math.min(baseIndent, 2);
+  let cellPad = 1;
+
+  const computeOverhead = (ind: number, pad: number) =>
+    ind + (hasOuterBorder ? 2 : 0) + (numCols - 1) + numCols * pad * 2;
+
+  let overhead = computeOverhead(indent, cellPad);
+  if (safeCols - overhead < numCols * 3) {
+    indent = 0;
+    overhead = computeOverhead(indent, cellPad);
+  }
+  if (safeCols - overhead < numCols * 2) {
+    cellPad = 0;
+    overhead = computeOverhead(indent, cellPad);
+  }
+
+  const budget = safeCols - overhead;
+  if (budget < numCols * 2) {
+    return null;
+  }
+
+  const colWidths = allocateTableColumnWidths(desired, budget);
+  const indentStr = ' '.repeat(indent);
+  const padStr = ' '.repeat(cellPad);
+  const vbarStyled = firstData.vbarStyle
+    ? `${firstData.vbarStyle}${firstData.vbarChar}\x1b[0m`
+    : firstData.vbarChar;
+
+  const outLines: string[] = [];
+  const outMap: VisualRowMapping[] = [];
+
+  for (const lr of logicalRows) {
+    if (lr.kind === 'rule' && lr.rule) {
+      const rule = lr.rule;
+      const segs = colWidths.map((w) => rule.fillChar.repeat(w + cellPad * 2));
+      const inner = segs.join(rule.midChar);
+      const rawRule = hasOuterBorder
+        ? `${rule.leftChar}${inner}${rule.rightChar}`
+        : inner;
+      const style = rule.stylePrefix || firstRule?.stylePrefix || firstData.vbarStyle;
+      const styled = style ? `${indentStr}${style}${rawRule}\x1b[0m` : `${indentStr}${rawRule}`;
+      outLines.push(styled);
+      outMap.push({ logicalLine: lr.logicalLines[0], colOffset: 0 });
+      continue;
+    }
+
+    const wrappedPerCol = lr.cells.map((cell, j) =>
+      wrapTokensToExplicitLines(cell.tokens, colWidths[j], { wordBreak: true }),
+    );
+    const height = Math.max(1, ...wrappedPerCol.map((w) => w.lines.length));
+
+    for (let r = 0; r < height; r++) {
+      const renderedCells: string[] = [];
+      for (let j = 0; j < numCols; j++) {
+        const wCell = wrappedPerCol[j];
+        const cellLine = r < wCell.lines.length ? wCell.lines[r] : '';
+        const cellWidth = r < wCell.widths.length ? wCell.widths[r] : 0;
+        const padded = padAlignedCell(cellLine, cellWidth, colWidths[j], lr.cells[j].align);
+        renderedCells.push(`${padStr}${padded}${padStr}`);
+      }
+      const joined = renderedCells.join(vbarStyled);
+      const lineStr = hasOuterBorder
+        ? `${indentStr}${vbarStyled}${joined}${vbarStyled}`
+        : `${indentStr}${joined}`;
+      outLines.push(lineStr);
+      const srcLine = lr.logicalLines[Math.min(r, lr.logicalLines.length - 1)];
+      outMap.push({ logicalLine: srcLine, colOffset: 0 });
+    }
+  }
+
+  return { lines: outLines, visualRowMap: outMap };
+}
+
+// ---------- Single-line Adaptation & Full-Frame Entry Point ----------
+
+export function adaptAnsiLineToCols(
+  line: string,
+  targetCols: number,
+): { text: string; lines: string[]; rowOffsets: number[] } {
+  const safeCols = Math.max(20, Math.floor(targetCols));
+  const tokens = tokenizeAnsiLine(line);
+  const rawWidth = tokensDisplayWidth(tokens);
+
+  if (rawWidth <= safeCols) {
+    return { text: line, lines: [line], rowOffsets: [0] };
+  }
+
+  const trimmed = trimTrailingSpaces(tokens);
+  const trimmedWidth = tokensDisplayWidth(trimmed);
+  if (trimmedWidth <= safeCols) {
+    const text = tokensToString(trimmed);
+    return { text, lines: [text], rowOffsets: [0] };
+  }
+
+  // Pure horizontal rule / border line (e.g. ───────) -> clamp cleanly to targetCols
+  const plain = tokensPlainText(trimmed);
+  if (PURE_RULE_RE.test(plain) && (plain.match(RULE_CHAR_RE)?.length ?? 0) >= 8) {
+    const text = truncateTokensToCols(trimmed, safeCols);
+    return {
+      text,
+      lines: [text],
+      rowOffsets: [0],
+    };
+  }
+
+  // Right-aligned single-line status/footer chrome with wide interior gap -> compress gap to fit 1 line,
+  // or split cleanly on narrow viewports so alignment padding never produces blank spacer lines.
+  // Never run on lines containing table `│` bars (those are handled by full-block table reflow).
+  if (!plain.includes('│') && !plain.includes('┃') && !plain.includes('║')) {
+    const compacted = tryCompactWideSpaces(trimmed, trimmedWidth, safeCols);
+    if (compacted !== null) {
+      return { text: compacted, lines: [compacted], rowOffsets: [0] };
+    }
+    const narrowStatus = tryCompactNarrowStatusLine(trimmed, safeCols);
+    if (narrowStatus !== null) {
+      return narrowStatus;
+    }
+  }
+
+  // Regular content line -> emit explicit pre-wrapped visual lines carrying SGR styling
+  const wrapped = wrapTokensToExplicitLines(trimmed, safeCols, { wordBreak: false });
+  return {
+    text: tokensToString(trimmed),
+    lines: wrapped.lines,
+    rowOffsets: computeWrappedRowOffsets(trimmed, safeCols),
+  };
+}
+
+/**
+ * Adapts a full list of ANSI lines to fit `targetCols` without horizontal clipping or table misalignment:
+ * - Detects contiguous box-drawing tables (`│` / `─┼─` / `┌┬┐` / scrolled partial tables) and re-lays out
+ *   the ENTIRE table to `targetCols` with aligned vertical bars, water-filled column widths, and cell wrapping.
+ * - Pure horizontal divider lines clamp cleanly to `targetCols`.
+ * - Single-line status bars with wide padding compress interior spaces to stay on 1 row.
+ * - Prose/code/command lines pre-wrap explicitly at `targetCols` preserving ANSI colors/styles.
+ * - Computes exact post-wrap visual row counts, cursor coordinates, and click-row mapping.
+ */
+export function adaptAnsiLinesToCols(
+  lines: string[],
+  targetCols: number,
+  cursorLogicalLine: number,
+  cursorLogicalCol: number,
+): AdaptedTerminalLines {
+  const safeCols = Math.max(20, Math.floor(targetCols));
+  const outLines: string[] = [];
+  const visualRowMap: VisualRowMapping[] = [];
+
+  let cursorVisualRow = 0;
+  let cursorVisualCol = Math.max(0, Math.min(safeCols - 1, cursorLogicalCol));
+  const clampedCursorLine = Math.max(0, Math.min(Math.max(0, lines.length - 1), cursorLogicalLine));
+
+  // Pre-parse potential table rows so contiguous table blocks can be detected & reflowed as a unit
+  const parsedTableRows: Array<ParsedTableRow | null> = lines.map((line, idx) =>
+    parseTableRow(line, idx),
+  );
+
+  let i = 0;
+  while (i < lines.length) {
+    const firstParsed = parsedTableRows[i];
+    if (firstParsed) {
+      // Collect maximal contiguous block with compatible vertical bar column positions
+      const block: ParsedTableRow[] = [firstParsed];
+      let j = i + 1;
+      while (j < lines.length) {
+        const cand = parsedTableRows[j];
+        if (cand && sepColsCompatible(cand.allBarCols, firstParsed.allBarCols)) {
+          block.push(cand);
+          j += 1;
+        } else {
+          break;
+        }
+      }
+
+      if (isValidTableBlock(block)) {
+        const blockMaxWidth = block.reduce((m, r) => Math.max(m, r.rawWidth), 0);
+        const startVisualRow = outLines.length;
+
+        if (blockMaxWidth <= safeCols) {
+          // Entire table already fits within safeCols — emit trimmed lines intact
+          for (let k = i; k < j; k++) {
+            const single = adaptAnsiLineToCols(lines[k], safeCols);
+            const rowStart = outLines.length;
+            for (let r = 0; r < single.lines.length; r++) {
+              outLines.push(single.lines[r]);
+              visualRowMap.push({ logicalLine: k, colOffset: single.rowOffsets[r] ?? 0 });
+            }
+            if (k === clampedCursorLine) {
+              cursorVisualRow = rowStart;
+              cursorVisualCol = Math.max(0, Math.min(safeCols - 1, cursorLogicalCol));
+            }
+          }
+          i = j;
+          continue;
+        }
+
+        const reflowed = renderReflowedTableBlock(block, safeCols);
+        if (reflowed) {
+          for (let r = 0; r < reflowed.lines.length; r++) {
+            outLines.push(reflowed.lines[r]);
+            visualRowMap.push(reflowed.visualRowMap[r]);
+          }
+          if (clampedCursorLine >= i && clampedCursorLine < j) {
+            const matchIdx = reflowed.visualRowMap.findIndex(
+              (m) => m.logicalLine === clampedCursorLine,
+            );
+            cursorVisualRow = startVisualRow + (matchIdx >= 0 ? matchIdx : 0);
+            cursorVisualCol = Math.max(0, Math.min(safeCols - 1, cursorLogicalCol));
+          }
+          i = j;
+          continue;
+        }
+      }
+    }
+
+    // Standard non-table line
+    const startVisualRow = outLines.length;
+    const adapted = adaptAnsiLineToCols(lines[i], safeCols);
+    for (let r = 0; r < adapted.lines.length; r++) {
+      outLines.push(adapted.lines[r]);
+      visualRowMap.push(
+        r > 0
+          ? { logicalLine: i, colOffset: adapted.rowOffsets[r] ?? 0, softWrapped: true }
+          : { logicalLine: i, colOffset: adapted.rowOffsets[r] ?? 0 },
+      );
+    }
+
+    if (i === clampedCursorLine) {
+      const targetX = Math.max(0, cursorLogicalCol);
+      let subRowIdx = 0;
+      for (let r = 0; r < adapted.rowOffsets.length; r++) {
+        if (targetX >= adapted.rowOffsets[r]) {
+          subRowIdx = r;
+        } else {
+          break;
+        }
+      }
+      cursorVisualRow = startVisualRow + subRowIdx;
+      const offsetInSubRow = targetX - adapted.rowOffsets[subRowIdx];
+      cursorVisualCol = Math.max(0, Math.min(safeCols - 1, offsetInSubRow));
+    }
+
+    i += 1;
+  }
+
+  return {
+    lines: outLines,
+    totalVisualRows: Math.max(1, outLines.length),
+    cursorVisualRow,
+    cursorVisualCol,
+    visualRowMap,
+  };
+}
+
+/**
+ * Resolves the `VisualRowMapping` entry for each buffer row in `[0 .. maxRow]`,
+ * staying aligned even if xterm.js introduced an extra native `isWrapped` row
+ * for any exotic Unicode character width mismatch.
+ */
+export function resolveVisualRowMappingAtBufferRow(
+  buffer: ReflowSelectionBuffer,
+  targetRow: number,
+  visualRowMap?: readonly VisualRowMapping[] | null,
+): VisualRowMapping | undefined {
+  if (!visualRowMap || visualRowMap.length === 0 || targetRow < 0 || targetRow >= buffer.length) {
+    return undefined;
+  }
+  const targetLine = buffer.getLine(targetRow);
+  if (targetLine?.isWrapped) {
+    return undefined;
+  }
+  let sourceIdx = -1;
+  for (let y = 0; y <= targetRow; y++) {
+    const line = buffer.getLine(y);
+    if (!line?.isWrapped) {
+      sourceIdx += 1;
+    }
+  }
+  return sourceIdx >= 0 && sourceIdx < visualRowMap.length ? visualRowMap[sourceIdx] : undefined;
+}
+
+/**
+ * Extracts selected text from an xterm.js buffer while rejoining soft-wrapped rows
+ * introduced by client-side viewport reflow (`adaptAnsiLinesToCols`) so zoomed/narrow
+ * terminal selections copy long paths, URLs, and shell commands without spurious `\n` breaks.
+ *
+ * Real hard newlines, reflowed box-drawing table rows, and Alt+Drag rectangular column
+ * selections remain untouched.
+ */
+export function extractReflowAwareSelection(
+  buffer: ReflowSelectionBuffer,
+  selectionPos: ReflowSelectionPosition,
+  visualRowMap?: readonly VisualRowMapping[] | null,
+  fallbackSelection?: string,
+): string {
+  if (buffer.length <= 0) {
+    return fallbackSelection ?? '';
+  }
+
+  let startX = selectionPos.start.x;
+  let startY = selectionPos.start.y;
+  let endX = selectionPos.end.x;
+  let endY = selectionPos.end.y;
+
+  if (startY > endY || (startY === endY && startX > endX)) {
+    const tmpX = startX;
+    const tmpY = startY;
+    startX = endX;
+    startY = endY;
+    endX = tmpX;
+    endY = tmpY;
+  }
+
+  if (startY === endY && startX === endX) {
+    return '';
+  }
+
+  const clampedStartY = Math.max(0, startY);
+  const clampedEndY = Math.min(buffer.length - 1, endY);
+  if (clampedStartY > clampedEndY) {
+    return fallbackSelection ?? '';
+  }
+
+  // Single visual row has no wrap boundaries to rejoin
+  if (clampedStartY === clampedEndY) {
+    if (fallbackSelection !== undefined) {
+      return fallbackSelection;
+    }
+    const line = buffer.getLine(clampedStartY);
+    return line ? line.translateToString(true, startX, endX).replace(/\u00a0/g, ' ') : '';
+  }
+
+  // Map buffer rows in [clampedStartY .. clampedEndY] to visualRowMap entries
+  const rowMeta = new Map<number, VisualRowMapping | undefined>();
+  let hasAnyReflowSoftWrap = false;
+  if (visualRowMap && visualRowMap.length > 0) {
+    let sourceIdx = -1;
+    for (let y = 0; y <= clampedEndY; y++) {
+      const line = buffer.getLine(y);
+      if (!line?.isWrapped) {
+        sourceIdx += 1;
+      }
+      if (y >= clampedStartY) {
+        const meta =
+          !line?.isWrapped && sourceIdx >= 0 && sourceIdx < visualRowMap.length
+            ? visualRowMap[sourceIdx]
+            : undefined;
+        rowMeta.set(y, meta);
+        if (y > clampedStartY && meta?.softWrapped) {
+          hasAnyReflowSoftWrap = true;
+        }
+      }
+    }
+  }
+
+  // Fast path: selection does not cross any client-reflow soft-wrap boundary
+  if (!hasAnyReflowSoftWrap && fallbackSelection !== undefined) {
+    return fallbackSelection;
+  }
+
+  // Preserve xterm.js Alt+Drag rectangular column selection untouched
+  if (fallbackSelection !== undefined && startX !== endX) {
+    const colLeft = Math.min(startX, endX);
+    const colRight = Math.max(startX, endX);
+    const colLines: string[] = [];
+    for (let y = clampedStartY; y <= clampedEndY; y++) {
+      const ln = buffer.getLine(y);
+      colLines.push(ln ? ln.translateToString(true, colLeft, colRight).replace(/\u00a0/g, ' ') : '');
+    }
+    const normalizedFallback = fallbackSelection.replace(/\r\n/g, '\n');
+    if (normalizedFallback === colLines.join('\n')) {
+      const normalLines: string[] = [];
+      for (let y = clampedStartY; y <= clampedEndY; y++) {
+        const ln = buffer.getLine(y);
+        const seg = ln
+          ? ln
+              .translateToString(
+                true,
+                y === clampedStartY ? startX : 0,
+                y === clampedEndY ? endX : undefined,
+              )
+              .replace(/\u00a0/g, ' ')
+          : '';
+        if (y > clampedStartY && ln?.isWrapped && normalLines.length > 0) {
+          normalLines[normalLines.length - 1] += seg;
+        } else {
+          normalLines.push(seg);
+        }
+      }
+      if (normalizedFallback !== normalLines.join('\n')) {
+        return fallbackSelection;
+      }
+    }
+  }
+
+  const logicalLines: string[] = [];
+  for (let y = clampedStartY; y <= clampedEndY; y++) {
+    const line = buffer.getLine(y);
+    const colStart = y === clampedStartY ? startX : 0;
+    const colEnd = y === clampedEndY ? endX : undefined;
+    const segment = line
+      ? line.translateToString(true, colStart, colEnd).replace(/\u00a0/g, ' ')
+      : '';
+    const isContinuation =
+      y > clampedStartY && (Boolean(line?.isWrapped) || Boolean(rowMeta.get(y)?.softWrapped));
+
+    if (isContinuation && logicalLines.length > 0) {
+      logicalLines[logicalLines.length - 1] += segment;
+    } else {
+      logicalLines.push(segment);
+    }
+  }
+
+  return logicalLines.join('\n');
+}
+
+export interface RestoredSelectionRange {
+  startCol: number;
+  startRow: number;
+  length: number;
+}
+
+/**
+ * Computes the restored linear xterm.js selection (`term.select(startCol, startRow, length)`)
+ * after a full-frame rewrite (`\x1b[3J\x1b[2J\x1b[H...`).
+ *
+ * Without this, `\x1b[3J` triggers xterm.js `CircularList.trimStart(baseY)` -> `SelectionModel.handleTrim(baseY)`,
+ * which shifts an active blue selection highlight upward by `baseY` rows on every live frame tick
+ * (e.g. a 1-second timer ticking in a zoomed/reflowed `agy` pane).
+ */
+export function computeRestoredSelectionRange(
+  prevSel: ReflowSelectionPosition,
+  prevCols: number,
+  prevTotalLines: number,
+  anchorRowText: string,
+  anchorOffsetFromStart: number,
+  nextBuffer: ReflowSelectionBuffer,
+  nextCols: number,
+  nextTotalLines: number,
+): RestoredSelectionRange | null {
+  if (nextCols <= 0 || nextCols !== prevCols || nextBuffer.length <= 0) {
+    return null;
+  }
+
+  let startX = prevSel.start.x;
+  let startY = prevSel.start.y;
+  let endX = prevSel.end.x;
+  let endY = prevSel.end.y;
+
+  if (startY > endY || (startY === endY && startX > endX)) {
+    const tmpX = startX;
+    const tmpY = startY;
+    startX = endX;
+    startY = endY;
+    endX = tmpX;
+    endY = tmpY;
+  }
+
+  if (startY === endY && startX === endX) {
+    return null;
+  }
+
+  const trimmedAnchor = anchorRowText.trim();
+  const safeAnchorOffset = Math.max(0, Math.min(endY - startY, anchorOffsetFromStart));
+  const origAnchorY = startY + safeAnchorOffset;
+  const maxBufRow = nextBuffer.length - 1;
+  const lineDelta = nextTotalLines - prevTotalLines;
+
+  const rowMatchesAnchor = (rowIdx: number): boolean => {
+    if (rowIdx < 0 || rowIdx > maxBufRow) return false;
+    const line = nextBuffer.getLine(rowIdx);
+    if (!line) return false;
+    return line.translateToString(true).trim() === trimmedAnchor;
+  };
+
+  let rowShift = 0;
+  if (trimmedAnchor.length > 0) {
+    if (rowMatchesAnchor(origAnchorY)) {
+      rowShift = 0;
+    } else if (lineDelta !== 0 && rowMatchesAnchor(origAnchorY + lineDelta)) {
+      rowShift = lineDelta;
+    } else {
+      let found: number | null = null;
+      for (let d = 1; d <= 12; d++) {
+        if (rowMatchesAnchor(origAnchorY - d)) {
+          found = -d;
+          break;
+        }
+        if (rowMatchesAnchor(origAnchorY + d)) {
+          found = d;
+          break;
+        }
+      }
+      // If selected text itself updated in-place (e.g. a ticking timer line), keep exact row instead of jumping
+      rowShift = found !== null ? found : 0;
+    }
+  } else {
+    rowShift = lineDelta;
+  }
+
+  const nextStartY = startY + rowShift;
+  const nextEndY = endY + rowShift;
+  if (nextStartY < 0 || nextEndY > maxBufRow) {
+    return null;
+  }
+
+  const clampedStartX = Math.max(0, Math.min(nextCols, startX));
+  const clampedEndX = Math.max(0, Math.min(nextCols, endX));
+  const length = (nextEndY - nextStartY) * nextCols + (clampedEndX - clampedStartX);
+  if (length <= 0) {
+    return null;
+  }
+
+  return {
+    startCol: clampedStartX,
+    startRow: nextStartY,
+    length,
+  };
+}

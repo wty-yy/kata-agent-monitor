@@ -1,0 +1,770 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it } from 'vitest';
+import { AgyEnricher, parseAgyTimestamp } from '../enrichment/agy-enricher.js';
+import { detectAgent, extractConversationId } from '../enrichment/agent-detector.js';
+import { ClaudeCodexEnricher } from '../enrichment/claude-codex-enricher.js';
+import type { RawTmuxPane } from '../drivers/types.js';
+
+describe('Native Agent Enrichers (Agy, Claude, Codex)', () => {
+  const dirs: string[] = [];
+
+  afterEach(() => {
+    while (dirs.length > 0) {
+      fs.rmSync(dirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it('parses nanosecond agy timestamps cleanly', () => {
+    const ms = parseAgyTimestamp('2026-12-17 12:06:34.787197381+00:00');
+    expect(ms).toBe(Date.parse('2026-12-17T12:06:34.787+00:00'));
+    expect(parseAgyTimestamp('0001-01-01 00:00:00+00:00')).toBeNull();
+  });
+
+  it('enriches agy conversation from read-only SQLite DB + transcript_full.jsonl and detects ask_question', () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'am-agy-test-'));
+    dirs.push(baseDir);
+
+    const dbPath = path.join(baseDir, 'conversation_summaries.db');
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        not_fully_idle INTEGER NOT NULL DEFAULT 0,
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time TEXT NOT NULL DEFAULT '',
+        last_user_input_time TEXT NOT NULL DEFAULT ''
+      );
+    `);
+
+    const convId = '12345678-1234-1234-1234-1234567890ab';
+    db.prepare(
+      `INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      convId,
+      'Deploy Backend Service',
+      'Checking deployment logs',
+      'CASCADE_RUN_STATUS_IDLE',
+      1,
+      42,
+      '2026-12-17 12:06:34.787197381+00:00',
+      '2026-12-17 12:00:00.000+00:00'
+    );
+    db.close();
+
+    const logsDir = path.join(baseDir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const transcriptLines = [
+      JSON.stringify({
+        step_index: 40,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-17T12:05:00.000Z',
+        content: '## Summary\n- Built server package\n- All 20 tests pass',
+      }),
+      JSON.stringify({
+        step_index: 41,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-17T12:06:00.000Z',
+        content: 'Ready to deploy to staging?',
+        tool_calls: [{ name: 'ask_question', arguments: JSON.stringify({ question: 'Deploy to staging now?' }) }],
+      }),
+    ];
+    fs.writeFileSync(path.join(logsDir, 'transcript_full.jsonl'), transcriptLines.join('\n') + '\n');
+
+    const enricher = new AgyEnricher(baseDir);
+    try {
+      const result = enricher.enrich(convId);
+      expect(result).not.toBeNull();
+      expect(result!.title).toBe('Deploy Backend Service');
+      expect(result!.isRunning).toBe(false);
+      expect(result!.stepCount).toBe(42);
+      expect(result!.waitingForUser).toBe(true);
+      expect(result!.promptHint).toBe('Deploy to staging now?');
+      expect(result!.latestReply?.format).toBe('markdown');
+      expect(result!.latestReply?.fullText).toContain('Ready to deploy to staging?');
+    } finally {
+      enricher.close();
+    }
+  });
+
+  it('enriches Claude and Codex replies from their local JSONL session logs', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'am-ext-enrich-'));
+    dirs.push(root);
+
+    const claudeDir = path.join(root, 'claude-projects');
+    const projDir = path.join(claudeDir, '-home-dev-my-app');
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projDir, 'session-1.jsonl'),
+      [
+        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Fix bug' } }),
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: '2026-12-17T10:00:00.000Z',
+          message: {
+            role: 'assistant',
+            content: [{ type: 'text', text: 'Fixed the race condition in [`worker.ts`](file:///home/dev/my-app/worker.ts#L42).' }],
+          },
+        }),
+      ].join('\n') + '\n'
+    );
+
+    const codexDir = path.join(root, 'codex-sessions');
+    const dayDir = path.join(codexDir, '2026', '12', '17');
+    fs.mkdirSync(dayDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dayDir, 'rollout-1.jsonl'),
+      [
+        JSON.stringify({
+          timestamp: '2026-12-17T11:00:00.000Z',
+          type: 'session_meta',
+          payload: { cwd: '/home/dev/codex-repo' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-17T11:05:00.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'Refactored SQLite queries with prepared statements.' }],
+          },
+        }),
+      ].join('\n') + '\n'
+    );
+
+    const enricher = new ClaudeCodexEnricher({
+      claudeProjectsDir: claudeDir,
+      codexSessionsDir: codexDir,
+    });
+
+    const claude = enricher.enrichClaude('/home/dev/my-app');
+    expect(claude?.latestReply?.format).toBe('markdown');
+    expect(claude?.latestReply?.fullText).toContain('[`worker.ts`](file:///home/dev/my-app/worker.ts#L42)');
+    expect(claude?.latestReply?.preview).toBe('Fixed the race condition in worker.ts.');
+    expect(claude?.latestReply?.preview).not.toContain('file://');
+
+    const codex = enricher.enrichCodex('/home/dev/codex-repo');
+    expect(codex?.latestReply?.format).toBe('markdown');
+    expect(codex?.latestReply?.fullText).toContain('Refactored SQLite queries');
+  });
+
+  it('extracts /goal steps checklist, schedule timer, and monitoring state from agy transcript', () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'am-agy-goal-test-'));
+    dirs.push(baseDir);
+
+    const dbPath = path.join(baseDir, 'conversation_summaries.db');
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        not_fully_idle INTEGER NOT NULL DEFAULT 0,
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time TEXT NOT NULL DEFAULT '',
+        last_user_input_time TEXT NOT NULL DEFAULT ''
+      );
+    `);
+
+    const convId = 'aaaaaaaa-1111-2222-3333-444444444444';
+    const nowIso = new Date().toISOString();
+    db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      convId,
+      'Supervise G1 Training Goal',
+      'Monitoring training',
+      'CASCADE_RUN_STATUS_IDLE',
+      1,
+      58,
+      nowIso,
+      nowIso
+    );
+    db.close();
+
+    const logsDir = path.join(baseDir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const lines = [
+      JSON.stringify({
+        step_index: 50,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: nowIso,
+        content: '<USER_REQUEST>\n/goal 监督 g1 训练完成后自动复核指标并导出 ONNX\n</USER_REQUEST>',
+      }),
+      JSON.stringify({
+        step_index: 51,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: nowIso,
+        tool_calls: [
+          {
+            name: 'update_steps',
+            args: {
+              steps: JSON.stringify([
+                { status: 'done', title: '检查训练进程启动' },
+                { status: 'done', title: '确认显存与步速正常' },
+                { status: 'in_progress', title: '轮询等待训练收敛' },
+                { status: 'pending', title: '导出并校验 ONNX 模型' },
+              ]),
+            },
+          },
+          {
+            name: 'schedule',
+            args: {
+              DurationSeconds: '120',
+              Prompt: '"Check training progress on g1"',
+            },
+          },
+        ],
+      }),
+      JSON.stringify({
+        step_index: 52,
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: nowIso,
+        content: 'Tool is running as a background task',
+      }),
+      JSON.stringify({
+        step_index: 53,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: nowIso,
+        content: '当前已迭代 1200/3000 步，继续等待 2 分钟后再次巡检。',
+      }),
+    ];
+    fs.writeFileSync(path.join(logsDir, 'transcript.jsonl'), lines.join('\n') + '\n');
+
+    const enricher = new AgyEnricher(baseDir);
+    try {
+      const res = enricher.enrich(convId);
+      expect(res).not.toBeNull();
+      expect(res!.isRunning).toBe(false);
+      expect(res!.isMonitoring).toBe(true);
+      expect(res!.goalProgress).not.toBeNull();
+      expect(res!.goalProgress!.mode).toBe('goal');
+      expect(res!.goalProgress!.active).toBe(true);
+      expect(res!.goalProgress!.doneSteps).toBe(2);
+      expect(res!.goalProgress!.totalSteps).toBe(4);
+      expect(res!.goalProgress!.percent).toBe(50);
+      expect(res!.goalProgress!.currentStep).toBe('轮询等待训练收敛');
+      expect(res!.goalProgress!.scheduleInfo?.intervalText).toBe('每 2 分钟');
+    } finally {
+      enricher.close();
+    }
+  });
+
+  it('does NOT classify a completed Swarm with unkilled parked workers and freshly touched members.json as monitoring', () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'am-agy-swarm-done-'));
+    dirs.push(baseDir);
+
+    const dbPath = path.join(baseDir, 'conversation_summaries.db');
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        not_fully_idle INTEGER NOT NULL DEFAULT 0,
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time TEXT NOT NULL DEFAULT '',
+        last_user_input_time TEXT NOT NULL DEFAULT ''
+      );
+    `);
+
+    const coordId = '6e81c48b-0966-4cc5-a684-ab08f2c52731';
+    const worker1Id = '09d6461f-9a2f-4c0f-8bd6-2ce6651ff3fb';
+    const worker2Id = 'dc63b609-acfe-4e25-ae13-1b30c9a85f6b';
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const oldIso = new Date(nowMs - 12 * 60 * 60 * 1000).toISOString();
+
+    const insert = db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    insert.run(coordId, 'Reading Go2 Terminal Content', 'Verified print', 'CASCADE_RUN_STATUS_IDLE', 0, 1274, nowIso, nowIso);
+    insert.run(worker1Id, '', '', 'CASCADE_RUN_STATUS_IDLE', 0, 737, oldIso, '');
+    insert.run(worker2Id, '', '', 'CASCADE_RUN_STATUS_IDLE', 0, 714, oldIso, '');
+    db.close();
+
+    const swarmDir = path.join(baseDir, 'brain', coordId, '.system_generated', 'swarm');
+    fs.mkdirSync(swarmDir, { recursive: true });
+    // Exact go2:4.3 repro: workers stayed phase=RUNNING, killed=false and members.json was just touched!
+    fs.writeFileSync(
+      path.join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Go2 D435i Dual-Side Armor Bumper Shroud v27',
+        members: {
+          coordinator: { conversation_id: coordId, role: 'coordinator', phase: 'RUNNING', killed: false },
+          'shroud-cad': { conversation_id: worker1Id, role: 'worker', phase: 'RUNNING', killed: false },
+          verifier: { conversation_id: worker2Id, role: 'worker', phase: 'RUNNING', killed: false },
+          monitor: { role: 'worker', phase: 'RUNNING', killed: false },
+        },
+      })
+    );
+    const boardPath = path.join(swarmDir, 'board.jsonl');
+    fs.writeFileSync(
+      boardPath,
+      [
+        JSON.stringify({ seq: 101, agent: 'verifier', text: '@coordinator [done] All checks passed' }),
+        JSON.stringify({ seq: 102, agent: 'coordinator', text: '[done] v27 finalized' }),
+      ].join('\n') + '\n'
+    );
+
+    const logsDir = path.join(baseDir, 'brain', coordId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 1272, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: 'Check updated gcode.3mf' }),
+        JSON.stringify({ step_index: 1273, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso, content: '100% pass, ready to print!' }),
+      ].join('\n') + '\n'
+    );
+
+    const enricher = new AgyEnricher(baseDir);
+    try {
+      const res = enricher.enrich(coordId, nowMs);
+      expect(res).not.toBeNull();
+      expect(res!.isRunning).toBe(false);
+      expect(res!.isMonitoring).toBe(false);
+      expect(res!.goalProgress).toBeNull();
+    } finally {
+      enricher.close();
+    }
+  });
+
+  it('classifies a genuinely active Swarm (working worker in DB) as monitoring with accurate worker counts', () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'am-agy-swarm-active-'));
+    dirs.push(baseDir);
+
+    const dbPath = path.join(baseDir, 'conversation_summaries.db');
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        not_fully_idle INTEGER NOT NULL DEFAULT 0,
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time TEXT NOT NULL DEFAULT '',
+        last_user_input_time TEXT NOT NULL DEFAULT ''
+      );
+    `);
+
+    const coordId = '88fd75fe-4f05-461b-b326-5987903041bf';
+    const wActive1 = 'd62cc414-1591-4c91-bf4f-88a5e33fb754';
+    const wActive2 = 'fae58d90-e3fe-462c-a748-76a626928553';
+    const wParked = '3d487edc-dc26-4f65-9b89-b0d0af21b3fd';
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const insert = db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    insert.run(coordId, 'Dashboard Swarm', 'Working', 'CASCADE_RUN_STATUS_IDLE', 1, 483, nowIso, nowIso);
+    insert.run(wActive1, '', '', 'CASCADE_RUN_STATUS_RUNNING', 1, 10, nowIso, '');
+    insert.run(wActive2, '', '', 'CASCADE_RUN_STATUS_RUNNING', 1, 8, nowIso, '');
+    insert.run(wParked, '', '', 'CASCADE_RUN_STATUS_IDLE', 0, 4, nowIso, '');
+    db.close();
+
+    const swarmDir = path.join(baseDir, 'brain', coordId, '.system_generated', 'swarm');
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Active Upgrade Swarm',
+        members: {
+          coordinator: { conversation_id: coordId, role: 'coordinator', phase: 'RUNNING', killed: false },
+          'backend-fixer': { conversation_id: wActive1, role: 'worker', phase: 'RUNNING', killed: false },
+          'frontend-fixer': { conversation_id: wActive2, role: 'worker', phase: 'RUNNING', killed: false },
+          'qa-verifier': { conversation_id: wParked, role: 'worker', phase: 'RUNNING', killed: false },
+          'old-worker': { role: 'worker', phase: 'KILLED', killed: true },
+        },
+      })
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, 'board.jsonl'),
+      JSON.stringify({ seq: 1, agent: 'coordinator', kind: 'brief', text: '@backend-fixer Fix bug' }) + '\n'
+    );
+
+    const enricher = new AgyEnricher(baseDir);
+    try {
+      const res = enricher.enrich(coordId, nowMs);
+      expect(res).not.toBeNull();
+      expect(res!.isRunning).toBe(false);
+      expect(res!.isMonitoring).toBe(true);
+      expect(res!.goalProgress).not.toBeNull();
+      expect(res!.goalProgress!.mode).toBe('swarm');
+      expect(res!.goalProgress!.active).toBe(true);
+      expect(res!.goalProgress!.swarmInfo).toMatchObject({
+        title: 'Active Upgrade Swarm',
+        activeWorkers: 2,
+        totalWorkers: 3,
+        postCount: 1,
+      });
+    } finally {
+      enricher.close();
+    }
+  });
+
+  it('tracks latestPrompt, hasReplyForLatestPrompt=false, and live currentProgress when a new <USER_REQUEST> has only tool calls/thoughts, ignoring <SYSTEM_MESSAGE>', () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'am-agy-context-'));
+    dirs.push(baseDir);
+
+    const dbPath = path.join(baseDir, 'conversation_summaries.db');
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        not_fully_idle INTEGER NOT NULL DEFAULT 0,
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time TEXT NOT NULL DEFAULT '',
+        last_user_input_time TEXT NOT NULL DEFAULT ''
+      );
+    `);
+
+    const convId = '99999999-aaaa-bbbb-cccc-dddddddddddd';
+    const nowIso = new Date().toISOString();
+    db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      convId,
+      'Card Context Extraction',
+      'Working on new prompt',
+      'CASCADE_RUN_STATUS_RUNNING',
+      1,
+      18,
+      nowIso,
+      nowIso
+    );
+
+    const logsDir = path.join(baseDir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const transcriptPath = path.join(logsDir, 'transcript_full.jsonl');
+
+    // Phase 1: Previous completed turn + new <USER_REQUEST> + system wrapper + only tool call (no reply yet!)
+    const phase1Entries = [
+      {
+        step_index: 10,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: nowIso,
+        content: '<USER_REQUEST>\n上一轮的旧问题\n</USER_REQUEST>',
+      },
+      {
+        step_index: 11,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: nowIso,
+        content: '这是上一轮的旧回复，绝对不应该被当成新问题的答案。',
+      },
+      {
+        step_index: 12,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: nowIso,
+        content:
+          '<USER_REQUEST>\n  帮我修复状态机\n  并补充单元测试  \n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-18T16:00:00+08:00.\n</ADDITIONAL_METADATA>',
+      },
+      {
+        step_index: 13,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: nowIso,
+        content: 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>[board] latest is #42</SYSTEM_MESSAGE>',
+      },
+      {
+        step_index: 14,
+        source: 'user',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: nowIso,
+        content: '<SYSTEM_MESSAGE>\nBackground timer wakeup notification\n</SYSTEM_MESSAGE>',
+      },
+      {
+        step_index: 15,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: nowIso,
+        thinking: 'Checking state machine transitions before editing.',
+        tool_calls: [
+          {
+            name: 'run_command',
+            args: {
+              toolSummary: '"Unit test execution"',
+              CommandLine: '"pnpm --filter @agent-monitor/server test"',
+            },
+          },
+        ],
+      },
+    ];
+    fs.writeFileSync(transcriptPath, phase1Entries.map((e) => JSON.stringify(e)).join('\n') + '\n');
+
+    const enricher = new AgyEnricher(baseDir);
+    try {
+      const res1 = enricher.enrich(convId);
+      expect(res1).not.toBeNull();
+      expect(res1!.latestPrompt).toBe('帮我修复状态机 并补充单元测试');
+      expect(res1!.hasReplyForLatestPrompt).toBe(false);
+      expect(res1!.currentProgress).toBe('正在执行：Unit test execution');
+
+      // Phase 2: Thought-only entry after new prompt (no tool_calls, no reply yet)
+      const thoughtOnlyEntries = [
+        ...phase1Entries.slice(0, 5),
+        {
+          step_index: 16,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: nowIso,
+          thinking: 'Analyzing edge cases in resolvePromptAndProgress.',
+        },
+      ];
+      fs.writeFileSync(
+        transcriptPath,
+        thoughtOnlyEntries.map((e) => JSON.stringify(e)).join('\n') + '\n'
+      );
+      // Bump mtime/size cleanly for cache invalidation
+      const future = new Date(Date.now() + 2000);
+      fs.utimesSync(transcriptPath, future, future);
+
+      const resThought = enricher.enrich(convId);
+      expect(resThought!.latestPrompt).toBe('帮我修复状态机 并补充单元测试');
+      expect(resThought!.hasReplyForLatestPrompt).toBe(false);
+      expect(resThought!.currentProgress).toBe('思考中：Analyzing edge cases in resolvePromptAndProgress.');
+
+      // Phase 3: Assistant finally replies after the latest <USER_REQUEST> and turns IDLE
+      db.prepare(
+        `UPDATE conversation_summaries SET status = ?, not_fully_idle = 0, step_count = 20 WHERE conversation_id = ?`
+      ).run('CASCADE_RUN_STATUS_IDLE', convId);
+
+      const phase3Entries = [
+        ...phase1Entries,
+        {
+          step_index: 17,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: nowIso,
+          content: '状态机已修复，新增 12 个单元测试全部通过。',
+        },
+      ];
+      fs.writeFileSync(transcriptPath, phase3Entries.map((e) => JSON.stringify(e)).join('\n') + '\n');
+      const future2 = new Date(Date.now() + 4000);
+      fs.utimesSync(transcriptPath, future2, future2);
+
+      const res3 = enricher.enrich(convId);
+      expect(res3).not.toBeNull();
+      expect(res3!.latestPrompt).toBe('帮我修复状态机 并补充单元测试');
+      expect(res3!.hasReplyForLatestPrompt).toBe(true);
+      expect(res3!.latestReply?.fullText).toBe('状态机已修复，新增 12 个单元测试全部通过。');
+      expect(res3!.currentProgress).toBeNull();
+    } finally {
+      enricher.close();
+      db.close();
+    }
+  });
+
+  it('extracts latestPrompt, hasReplyForLatestPrompt=false, and tool_use/function_call progress for Claude and Codex in-flight turns', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'am-ext-inflight-'));
+    dirs.push(root);
+
+    const claudeDir = path.join(root, 'claude-projects');
+    const projDir = path.join(claudeDir, '-home-dev-live-claude');
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(projDir, 'session-2.jsonl'),
+      [
+        JSON.stringify({ type: 'user', message: { role: 'user', content: 'Old question' } }),
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: '2026-12-18T10:00:00.000Z',
+          message: { role: 'assistant', content: [{ type: 'text', text: 'Old answer' }] },
+        }),
+        JSON.stringify({
+          type: 'user',
+          message: { role: 'user', content: '<local-command-caveat>ignore me</local-command-caveat>' },
+        }),
+        JSON.stringify({
+          type: 'user',
+          message: { role: 'user', content: '优化 WebSocket 断线重连逻辑' },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: '2026-12-18T10:02:00.000Z',
+          message: {
+            role: 'assistant',
+            content: [
+              {
+                type: 'tool_use',
+                name: 'Edit',
+                input: { file_path: '/home/dev/live-claude/src/ws-client.ts' },
+              },
+            ],
+          },
+        }),
+      ].join('\n') + '\n'
+    );
+
+    const codexDir = path.join(root, 'codex-sessions');
+    const dayDir = path.join(codexDir, '2026', '12', '18');
+    fs.mkdirSync(dayDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dayDir, 'rollout-2.jsonl'),
+      [
+        JSON.stringify({
+          timestamp: '2026-12-18T11:00:00.000Z',
+          type: 'session_meta',
+          payload: { cwd: '/home/dev/live-codex' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-18T11:00:01.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: '# AGENTS.md instructions for repo' }],
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-18T11:01:00.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'Previous codex reply' }],
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-18T11:02:00.000Z',
+          type: 'event_msg',
+          payload: { type: 'user_message', message: '运行 cargo test 检查回归' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-18T11:02:05.000Z',
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            name: 'shell',
+            arguments: JSON.stringify({ command: 'cargo test --workspace' }),
+          },
+        }),
+      ].join('\n') + '\n'
+    );
+
+    const enricher = new ClaudeCodexEnricher({
+      claudeProjectsDir: claudeDir,
+      codexSessionsDir: codexDir,
+    });
+
+    const claude = enricher.enrichClaude('/home/dev/live-claude');
+    expect(claude).not.toBeNull();
+    expect(claude!.latestPrompt).toBe('优化 WebSocket 断线重连逻辑');
+    expect(claude!.hasReplyForLatestPrompt).toBe(false);
+    expect(claude!.currentProgress).toBe('正在修改 ws-client.ts');
+
+    const codex = enricher.enrichCodex('/home/dev/live-codex');
+    expect(codex).not.toBeNull();
+    expect(codex!.latestPrompt).toBe('运行 cargo test 检查回归');
+    expect(codex!.hasReplyForLatestPrompt).toBe(false);
+    expect(codex!.currentProgress).toBe('正在执行：cargo test --workspace');
+  });
+});
+
+describe('Agent Detector remote patterns', () => {
+  const baseRaw: RawTmuxPane = {
+    sessionId: '$1',
+    sessionName: 'g1',
+    sessionAttached: true,
+    windowId: '@1',
+    windowIndex: 1,
+    windowName: 'main',
+    windowActive: true,
+    windowZoomed: false,
+    windowPaneCount: 1,
+    paneId: '%1',
+    paneIndex: 1,
+    active: true,
+    pid: 12345,
+    currentCommand: 'zsh',
+    currentPath: '/home/user',
+    paneTitle: 'user@host:~',
+    width: 120,
+    height: 40,
+    dead: false,
+  };
+
+  it('extracts conversation UUID from --conversation and --resume flags', () => {
+    expect(extractConversationId('agy --conversation=3cf823b0-b4b5-4991-ade8-8abd31ecdf12')).toBe(
+      '3cf823b0-b4b5-4991-ade8-8abd31ecdf12'
+    );
+    expect(extractConversationId('agy --resume 82693798-b86d-485f-9f7d-4c887d6dc829')).toBe(
+      '82693798-b86d-485f-9f7d-4c887d6dc829'
+    );
+    expect(extractConversationId('agy2 --resume=8E51BF5C-5201-4EE3-892F-919CEDE41F0A')).toBe(
+      '8e51bf5c-5201-4ee3-892f-919cede41f0a'
+    );
+  });
+
+  it('detects remote agy --resume, agy2, codex, opencode, and Gemini CLI panes', () => {
+    const agyResume = detectAgent(
+      { ...baseRaw, currentCommand: 'agy', paneTitle: 'agy --resume 82693798-b86d-485f-9f7d-4c887d6dc829' },
+      false
+    );
+    expect(agyResume).toEqual({
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: '82693798-b86d-485f-9f7d-4c887d6dc829',
+    });
+
+    const agy2 = detectAgent(
+      { ...baseRaw, currentCommand: 'agy', paneTitle: 'agy2 --conversation=8e51bf5c-5201-4ee3-892f-919cede41f0a' },
+      false
+    );
+    expect(agy2).toEqual({
+      isAgent: true,
+      agentKind: 'agy2',
+      conversationId: '8e51bf5c-5201-4ee3-892f-919cede41f0a',
+    });
+
+    const gemini = detectAgent(
+      { ...baseRaw, currentCommand: 'node', paneTitle: '✦ 🐋 trainer CUDA占用与容器下载' },
+      false
+    );
+    expect(gemini).toEqual({
+      isAgent: true,
+      agentKind: 'generic_agent',
+      conversationId: null,
+    });
+
+    const opencodeMentioningCodex = detectAgent(
+      { ...baseRaw, currentCommand: 'opencode', paneTitle: 'OC | 阅读 Codex 对话 01a1c9d4' },
+      false
+    );
+    expect(opencodeMentioningCodex).toEqual({
+      isAgent: true,
+      agentKind: 'opencode',
+      conversationId: null,
+    });
+
+    const plainNode = detectAgent(
+      { ...baseRaw, currentCommand: 'node', paneTitle: 'vite dev server' },
+      false
+    );
+    expect(plainNode).toEqual({
+      isAgent: false,
+      agentKind: 'shell',
+      conversationId: null,
+    });
+  });
+});
