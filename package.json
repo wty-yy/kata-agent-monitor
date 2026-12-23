@@ -1,6 +1,9 @@
 {
-  "name": "agent-monitor",
+  "name": "kata-agent-monitor",
   "version": "0.1.0",
+  "description": "Multi-host tmux AI Agent web console with Inbox Zero triage, native conversation enrichment, and interactive xterm.js terminals",
+  "license": "MIT",
+  "repository": "https://github.com/wty-yy/kata-agent-monitor",
   "private": true,
   "packageManager": "pnpm@10.0.0",
   "engines": {
