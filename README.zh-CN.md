@@ -10,12 +10,12 @@
 
 <table>
   <tr>
-    <th width="75%">桌面端</th>
-    <th width="25%">移动端</th>
+    <th width="76%">桌面端</th>
+    <th width="24%">移动端</th>
   </tr>
   <tr>
-    <td align="center"><img src="docs/assets/desktop-zh.png" alt="桌面端控制台预览（中文）" width="100%"></td>
-    <td align="center"><img src="docs/assets/mobile-zh.png" alt="移动端控制台预览（中文）" width="100%"></td>
+    <td align="center"><img src="docs/assets/desktop-zh.png" alt="桌面端控制台预览（中文）" height="420"></td>
+    <td align="center"><img src="docs/assets/mobile-zh.png" alt="移动端控制台预览（中文）" height="420"></td>
   </tr>
 </table>
 
