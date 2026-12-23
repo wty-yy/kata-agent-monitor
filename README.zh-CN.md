@@ -4,7 +4,7 @@
   <p><a href="README.md">🌎 English</a>&nbsp;&nbsp;·&nbsp;&nbsp;<strong>🇨🇳 中文</strong></p>
 </div>
 
-该仓库属于 `kata-*` AI 工具栈，提供基于 Node.js 与 React 的网页控制台和移动端 PWA，用于集中监控本机及远程 SSH 服务器上运行的 `tmux` AI CLI 会话（`agy`、`claude`、`codex`、`opencode`、`aider`），在优先待看队列中聚合待确认提示与最新完成回复，并支持单窗格实时流与整窗 PTY 直接交互。
+该仓库属于 **Kata AI Tool Stack**（统一主面板见 [kata-portal](https://github.com/wty-yy/kata-portal)），提供基于 Node.js 与 React 的网页控制台和移动端 PWA，用于集中监控本机及远程 SSH 服务器上运行的 `tmux` AI CLI 会话（`agy`、`claude`、`codex`、`opencode`、`aider`），在优先待看队列中聚合待确认提示与最新完成回复，并支持单窗格实时流与整窗 PTY 直接交互。
 
 ## 界面预览
 
@@ -91,4 +91,4 @@ journalctl --user -u agent-monitor -f
 
 ---
 
-属于 [Kata AI Stack](https://github.com/wty-yy/kata-portal) 工具栈。
+属于 **Kata AI Tool Stack** — 完整工具栈与统一主面板见 [kata-portal](https://github.com/wty-yy/kata-portal)。

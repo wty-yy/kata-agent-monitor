@@ -4,7 +4,7 @@
   <p><strong>🌎 English</strong>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="README.zh-CN.md">🇨🇳 中文</a></p>
 </div>
 
-Part of the `kata-*` AI tool stack, this repository provides a Node.js + React web console and mobile PWA for monitoring local and remote SSH `tmux` AI CLI sessions (`agy`, `claude`, `codex`, `opencode`, `aider`), surfacing prompts awaiting confirmation or newly finished replies in an Inbox Zero queue, and interacting directly via single-pane streams or full-window PTYs.
+Part of the **Kata AI Tool Stack** (unified portal: [kata-portal](https://github.com/wty-yy/kata-portal)), this repository provides a Node.js + React web console and mobile PWA for monitoring local and remote SSH `tmux` AI CLI sessions (`agy`, `claude`, `codex`, `opencode`, `aider`), surfacing prompts awaiting confirmation or newly finished replies in an Inbox Zero queue, and interacting directly via single-pane streams or full-window PTYs.
 
 ## Preview
 
@@ -91,4 +91,4 @@ Key endpoints include `GET /api/health`, `GET /api/auth/status`, `POST /api/auth
 
 ---
 
-Part of the [Kata AI Stack](https://github.com/wty-yy/kata-portal) suite.
+Part of the **Kata AI Tool Stack** — see the unified portal [kata-portal](https://github.com/wty-yy/kata-portal) for the full suite.
