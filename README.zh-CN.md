@@ -2,9 +2,15 @@
   <h1>Kata Agent Monitor</h1>
   <p><strong>多主机 tmux AI Agent 统一监控控制台，支持 Inbox Zero 优先待看队列、原生会话增强与 xterm.js 交互终端</strong></p>
   <p><a href="README.md">🌎 English</a>&nbsp;&nbsp;·&nbsp;&nbsp;<strong>🇨🇳 中文</strong></p>
+  <p>
+    <a href="https://github.com/wty-yy/kata-portal"><img src="https://img.shields.io/badge/Kata_AI_Tool_Stack-kata--portal-2563EB?style=flat-square&logo=stackblitz&logoColor=white" alt="Kata AI Tool Stack"></a>
+    <img src="https://img.shields.io/badge/OS-Linux-334155?style=flat-square&logo=linux&logoColor=white" alt="OS: Linux">
+    <img src="https://img.shields.io/badge/TypeScript-Node.js_%2B_React-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript · Node.js + React">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16A34A?style=flat-square" alt="License: MIT"></a>
+  </p>
 </div>
 
-该仓库属于 **Kata AI Tool Stack**（统一主面板见 [kata-portal](https://github.com/wty-yy/kata-portal)），提供基于 Node.js 与 React 的网页控制台和移动端 PWA，用于集中监控本机及远程 SSH 服务器上运行的 `tmux` AI CLI 会话（`agy`、`claude`、`codex`、`opencode`、`aider`），在优先待看队列中聚合待确认提示与最新完成回复，并支持单窗格实时流与整窗 PTY 直接交互。
+该仓库属于 **Kata AI Tool Stack**，提供基于 Node.js 与 React 的网页控制台和移动端 PWA，用于集中监控本机及远程 SSH 服务器上运行的 `tmux` AI CLI 会话（`agy`、`claude`、`codex`、`opencode`、`aider`），在优先待看队列中聚合待确认提示与最新完成回复，并支持单窗格实时流与整窗 PTY 直接交互。
 
 ## 界面预览
 

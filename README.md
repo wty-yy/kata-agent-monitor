@@ -2,9 +2,15 @@
   <h1>Kata Agent Monitor</h1>
   <p><strong>Multi-host tmux AI Agent web console with Inbox Zero triage, native conversation enrichment, and interactive xterm.js terminals</strong></p>
   <p><strong>🌎 English</strong>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="README.zh-CN.md">🇨🇳 中文</a></p>
+  <p>
+    <a href="https://github.com/wty-yy/kata-portal"><img src="https://img.shields.io/badge/Kata_AI_Tool_Stack-kata--portal-2563EB?style=flat-square&logo=stackblitz&logoColor=white" alt="Kata AI Tool Stack"></a>
+    <img src="https://img.shields.io/badge/OS-Linux-334155?style=flat-square&logo=linux&logoColor=white" alt="OS: Linux">
+    <img src="https://img.shields.io/badge/TypeScript-Node.js_%2B_React-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript · Node.js + React">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16A34A?style=flat-square" alt="License: MIT"></a>
+  </p>
 </div>
 
-Part of the **Kata AI Tool Stack** (unified portal: [kata-portal](https://github.com/wty-yy/kata-portal)), this repository provides a Node.js + React web console and mobile PWA for monitoring local and remote SSH `tmux` AI CLI sessions (`agy`, `claude`, `codex`, `opencode`, `aider`), surfacing prompts awaiting confirmation or newly finished replies in an Inbox Zero queue, and interacting directly via single-pane streams or full-window PTYs.
+Part of the **Kata AI Tool Stack**, this repository provides a Node.js + React web console and mobile PWA for monitoring local and remote SSH `tmux` AI CLI sessions (`agy`, `claude`, `codex`, `opencode`, `aider`), surfacing prompts awaiting confirmation or newly finished replies in an Inbox Zero queue, and interacting directly via single-pane streams or full-window PTYs.
 
 ## Preview
 
