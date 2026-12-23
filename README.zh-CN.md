@@ -89,19 +89,6 @@ journalctl --user -u agent-monitor -f
 
 核心接口包括 `GET /api/health`、`GET /api/auth/status`、`POST /api/auth/login`、`GET /api/state`、`POST /api/hosts`、`GET /api/hosts/ssh-config`、`POST /api/panes/:paneKey/send`、`POST /api/panes/:paneKey/key`、`POST /api/panes/:paneKey/paste-image`、`PATCH /api/settings`、`WS /ws/events`、`WS /ws/pane-term` 以及 `WS /ws/pty`。
 
-## 测试与校验
-
-```bash
-# 构建全部工作区包
-pnpm build
-
-# 对 shared、server、web 执行全量 TypeScript 类型检查
-pnpm typecheck
-
-# 运行 Vitest 单元与集成测试套件
-pnpm test
-```
-
 ---
 
 属于 [Kata AI Stack](https://github.com/wty-yy/kata-portal) 工具栈。

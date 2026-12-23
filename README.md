@@ -89,19 +89,6 @@ Configure the server via environment variables or a root `.env` file (see [.env.
 
 Key endpoints include `GET /api/health`, `GET /api/auth/status`, `POST /api/auth/login`, `GET /api/state`, `POST /api/hosts`, `GET /api/hosts/ssh-config`, `POST /api/panes/:paneKey/send`, `POST /api/panes/:paneKey/key`, `POST /api/panes/:paneKey/paste-image`, `PATCH /api/settings`, `WS /ws/events`, `WS /ws/pane-term`, and `WS /ws/pty`.
 
-## Testing
-
-```bash
-# Build all workspace packages
-pnpm build
-
-# Run TypeScript typechecks across shared, server, and web
-pnpm typecheck
-
-# Run the Vitest unit & integration test suite
-pnpm test
-```
-
 ---
 
 Part of the [Kata AI Stack](https://github.com/wty-yy/kata-portal) suite.
