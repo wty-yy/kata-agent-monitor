@@ -4,7 +4,7 @@
   <p><strong>🌎 English</strong>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="README.zh-CN.md">🇨🇳 中文</a></p>
 </div>
 
-Part of the `kata-*` AI tool stack, this repository provides a Node.js + React web console and mobile PWA for monitoring local and remote SSH `tmux` AI CLI sessions (`agy`, `agy2`, `claude`, `codex`, `opencode`, `aider`), surfacing prompts awaiting confirmation or newly finished replies in an Inbox Zero queue, and interacting directly via single-pane streams or full-window PTYs.
+Part of the `kata-*` AI tool stack, this repository provides a Node.js + React web console and mobile PWA for monitoring local and remote SSH `tmux` AI CLI sessions (`agy`, `claude`, `codex`, `opencode`, `aider`), surfacing prompts awaiting confirmation or newly finished replies in an Inbox Zero queue, and interacting directly via single-pane streams or full-window PTYs.
 
 ## Preview
 
@@ -22,7 +22,7 @@ Part of the `kata-*` AI tool stack, this repository provides a Node.js + React w
 ## Features
 
 - **Agentless multi-host tmux monitoring**: Connects directly to local `tmux` and reuses OpenSSH `ControlMaster` multiplexed connections for remote hosts, with one-click `~/.ssh/config` import, latency tracking, and automatic reconnect.
-- **Hybrid state detection & native enrichment**: Parses local session metadata for `agy` / `agy2` (including Goal checklists and Swarm progress), `claude`, `codex`, and optional headless `kata-feishu-agent` threads, with a heuristic `tmux` state machine fallback for generic CLI agents and shells.
+- **Hybrid state detection & native enrichment**: Parses local session metadata for `agy` (including Goal checklists and Swarm progress), `claude`, `codex`, and optional headless `kata-feishu-agent` threads, with a heuristic `tmux` state machine fallback for generic CLI agents and shells.
 - **Inbox Zero priority queue & overview**: Groups sessions by `Needs Confirmation`, `Newly Completed`, `Running & Supervising`, `Recently Completed`, and per-session trees, with keyboard shortcuts (`J` / `K` / `/`), pinning, custom aliases, sound/browser alerts, and Feishu/generic JSON webhooks.
 - **Single-pane xterm.js & full-window PTY**: Streams single-pane ANSI output with direct keyboard/IME input, clipboard/image paste, and adaptive Markdown reply reader without resizing desktop `tmux` splits, or attaches a full `node-pty` grouped session on demand.
 - **Bilingual responsive PWA & authentication**: Built-in English/Chinese (`EN` / `中文`) switching (header toggle, `?lang=en` / `?lang=zh-CN`, `localStorage`, browser detection), single-button light/dark theme toggle (with independent dark terminal option), mobile keybar/selection HUD, and `scrypt` + HMAC-SHA256 `HttpOnly` cookie authentication.

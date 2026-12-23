@@ -4,7 +4,7 @@
   <p><a href="README.md">🌎 English</a>&nbsp;&nbsp;·&nbsp;&nbsp;<strong>🇨🇳 中文</strong></p>
 </div>
 
-该仓库属于 `kata-*` AI 工具栈，提供基于 Node.js 与 React 的网页控制台和移动端 PWA，用于集中监控本机及远程 SSH 服务器上运行的 `tmux` AI CLI 会话（`agy`、`agy2`、`claude`、`codex`、`opencode`、`aider`），在优先待看队列中聚合待确认提示与最新完成回复，并支持单窗格实时流与整窗 PTY 直接交互。
+该仓库属于 `kata-*` AI 工具栈，提供基于 Node.js 与 React 的网页控制台和移动端 PWA，用于集中监控本机及远程 SSH 服务器上运行的 `tmux` AI CLI 会话（`agy`、`claude`、`codex`、`opencode`、`aider`），在优先待看队列中聚合待确认提示与最新完成回复，并支持单窗格实时流与整窗 PTY 直接交互。
 
 ## 界面预览
 
@@ -22,7 +22,7 @@
 ## 核心特性
 
 - **零 Agent 多主机 tmux 监控**：本机直连 `tmux`，远程主机复用 OpenSSH `ControlMaster` 多路连接，无需在远端安装守护进程，支持一键导入 `~/.ssh/config`、延迟检测与断线自动重连。
-- **混合状态机与原生会话增强**：深度解析 `agy` / `agy2`（含 Goal 步骤清单与 Swarm 进度）、`claude`、`codex` 及可选的无头 `kata-feishu-agent` 对话流，并以 `tmux` 启发式状态机兜底通用 CLI Agent 与普通 Shell。
+- **混合状态机与原生会话增强**：深度解析 `agy`（含 Goal 步骤清单与 Swarm 进度）、`claude`、`codex` 及可选的无头 `kata-feishu-agent` 对话流，并以 `tmux` 启发式状态机兜底通用 CLI Agent 与普通 Shell。
 - **Inbox Zero 优先队列与全局总览**：按「等待确认」「最新完成」「运行中与持续监督」「最近完成」及会话树自动归类，支持 `J` / `K` / `/` 快捷键、置顶与自定义别名、声音/浏览器通知以及飞书/通用 JSON Webhook 推送。
 - **单窗格 xterm.js 与整窗 PTY 切换**：默认以单窗格流渲染 ANSI 画面，支持直接键盘/中文 IME 输入、剪贴板与图片上传及自适应 Markdown 回复阅读栏而不改变桌面 `tmux` 分屏，按需可一键附着完整 `node-pty` 分组会话。
 - **中英双语响应式 PWA 与单用户鉴权**：内置中/英文界面切换（顶栏单按钮切换、`?lang=zh-CN` / `?lang=en`、`localStorage` 与浏览器语言识别）、单图标亮暗主题切换（含独立深色终端开关）、移动端快捷键栏/选字 HUD 及 `scrypt` + HMAC-SHA256 `HttpOnly` Cookie 认证。
