@@ -15,7 +15,6 @@ import {
   Check,
   CheckCheck,
   CheckCircle2,
-  ChevronDown,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
@@ -1365,7 +1364,7 @@ export function HostTreeSection({
                               })
                             }
                             className={clsx(
-                              'group sticky z-10 flex h-8 items-center justify-between gap-1 bg-[var(--bg-surface-2)] px-1.5 select-none hover:bg-[var(--bg-elevated)]',
+                              'group sticky z-10 flex h-8 items-center justify-between gap-1 bg-[var(--bg-surface-2)] px-1.5 select-none transition-colors duration-150 hover:bg-[var(--bg-elevated)]',
                               showHostHeaders ? 'top-[33px]' : 'top-0',
                               !isSessionCollapsed &&
                                 'border-b border-[var(--border-subtle)] shadow-[var(--shadow-card)]',
@@ -1418,6 +1417,7 @@ export function HostTreeSection({
                                 )}
                                 <button
                                   type="button"
+                                  aria-expanded={!isSessionCollapsed}
                                   onClick={() => {
                                     if (suppressSessionClickRef.current) return;
                                     toggleSession(sessionKey);
@@ -1429,11 +1429,14 @@ export function HostTreeSection({
                                       : session.sessionName
                                   }
                                 >
-                                  {isSessionCollapsed ? (
-                                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                                  ) : (
-                                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
-                                  )}
+                                  <ChevronRight
+                                    className={clsx(
+                                      'h-3.5 w-3.5 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
+                                      isSessionCollapsed
+                                        ? 'rotate-0 text-[var(--text-muted)]'
+                                        : 'rotate-90 text-[var(--text-secondary)]',
+                                    )}
+                                  />
                                   {virtualGroupKind === 'feishu' && (
                                     <MessageSquare className="h-3 w-3 shrink-0 text-[var(--color-accent)]" />
                                   )}
@@ -1550,90 +1553,134 @@ export function HostTreeSection({
                           </div>
 
                           {/* Windows */}
-                          {!isSessionCollapsed && (
-                            <div className="space-y-1 p-1.5">
-                              {session.windows.map((win) => {
-                                const winKey = `${sessionKey}::${win.windowId}`;
-                                const isWinCollapsed = Boolean(activeCollapsedWindows[winKey]);
-                                const windowDisplay = `${win.windowIndex}: ${localizeWindowName(win.windowName, locale)}`;
-                                return (
-                                  <div key={winKey}>
-                                    <div className="group/win flex min-h-[30px] items-center justify-between gap-1 rounded-md px-1 hover:bg-[var(--bg-hover)] sm:min-h-[28px]">
-                                      <button
-                                        type="button"
-                                        onClick={() => toggleWindow(winKey)}
-                                        className="flex min-w-0 flex-1 items-center justify-between gap-1.5 py-1 pr-0.5 pl-1 text-left"
-                                      >
-                                        <span className="flex min-w-0 items-center gap-1.5">
-                                          {isWinCollapsed ? (
-                                            <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                                          ) : (
-                                            <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                                          )}
-                                          <span className="font-mono-code text-[11px] font-medium text-[var(--text-muted)] tabular-nums">
-                                            {win.windowIndex}:
-                                          </span>
-                                          <span className="truncate text-[12px] font-medium text-[var(--text-secondary)]">
-                                            {localizeWindowName(win.windowName, locale)}
-                                          </span>
-                                        </span>
+                          <AnimatePresence initial={false}>
+                            {!isSessionCollapsed && (
+                              <motion.div
+                                key="session-body"
+                                initial={{ height: 0, opacity: 0 }}
+                                animate={{ height: 'auto', opacity: 1 }}
+                                exit={{ height: 0, opacity: 0 }}
+                                transition={{
+                                  height: { duration: 0.22, ease: [0.22, 1, 0.36, 1] },
+                                  opacity: { duration: 0.16, ease: 'easeOut' },
+                                }}
+                                className="overflow-hidden"
+                              >
+                                <motion.div
+                                  initial={{ y: -6 }}
+                                  animate={{ y: 0 }}
+                                  exit={{ y: -4 }}
+                                  transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                                  className="space-y-1 p-1.5"
+                                >
+                                  {session.windows.map((win) => {
+                                    const winKey = `${sessionKey}::${win.windowId}`;
+                                    const isWinCollapsed = Boolean(activeCollapsedWindows[winKey]);
+                                    const windowDisplay = `${win.windowIndex}: ${localizeWindowName(win.windowName, locale)}`;
+                                    return (
+                                      <div key={winKey}>
+                                        <div className="group/win flex min-h-[30px] items-center justify-between gap-1 rounded-md px-1 transition-colors duration-150 hover:bg-[var(--bg-hover)] sm:min-h-[28px]">
+                                          <button
+                                            type="button"
+                                            aria-expanded={!isWinCollapsed}
+                                            onClick={() => toggleWindow(winKey)}
+                                            className="flex min-w-0 flex-1 items-center justify-between gap-1.5 py-1 pr-0.5 pl-1 text-left"
+                                          >
+                                            <span className="flex min-w-0 items-center gap-1.5">
+                                              <ChevronRight
+                                                className={clsx(
+                                                  'h-3 w-3 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
+                                                  isWinCollapsed
+                                                    ? 'rotate-0 text-[var(--text-muted)]'
+                                                    : 'rotate-90 text-[var(--text-secondary)]',
+                                                )}
+                                              />
+                                              <span className="font-mono-code text-[11px] font-medium text-[var(--text-muted)] tabular-nums">
+                                                {win.windowIndex}:
+                                              </span>
+                                              <span className="truncate text-[12px] font-medium text-[var(--text-secondary)]">
+                                                {localizeWindowName(win.windowName, locale)}
+                                              </span>
+                                            </span>
 
-                                        <span className="flex shrink-0 items-center gap-1 text-[10px] text-[var(--text-muted)] tabular-nums">
-                                          {win.attentionCount > 0 && (
-                                            <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-attention)]" />
-                                          )}
-                                          {win.unreadCount > 0 && (
-                                            <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-completed)]" />
-                                          )}
-                                          {(win.monitoringCount ?? 0) > 0 && (
-                                            <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-monitoring)]" />
-                                          )}
-                                          <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px]">
-                                            {win.panes.length}
-                                          </span>
-                                        </span>
-                                      </button>
+                                            <span className="flex shrink-0 items-center gap-1 text-[10px] text-[var(--text-muted)] tabular-nums">
+                                              {win.attentionCount > 0 && (
+                                                <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-attention)]" />
+                                              )}
+                                              {win.unreadCount > 0 && (
+                                                <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-completed)]" />
+                                              )}
+                                              {(win.monitoringCount ?? 0) > 0 && (
+                                                <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-monitoring)]" />
+                                              )}
+                                              <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px]">
+                                                {win.panes.length}
+                                              </span>
+                                            </span>
+                                          </button>
 
-                                      {canMutateSession && onNewPane && (
-                                        <button
-                                          type="button"
-                                          data-new-pane-btn={`${session.sessionName}:${win.windowIndex}`}
-                                          data-window-id={win.windowId}
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            onNewPane(
-                                              hostTree.host.id,
-                                              session.sessionName,
-                                              win.windowId,
-                                              win.windowIndex,
-                                            );
-                                          }}
-                                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-[var(--text-muted)] opacity-85 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--color-accent)] active:scale-95 sm:h-6 sm:w-6 sm:opacity-45 sm:group-hover/win:opacity-100 sm:focus-visible:opacity-100"
-                                          title={t('tree.newPaneTitle', { window: windowDisplay })}
-                                          aria-label={t('tree.newPaneAria', { window: windowDisplay })}
-                                        >
-                                          <Plus className="h-3.5 w-3.5" />
-                                        </button>
-                                      )}
-                                    </div>
+                                          {canMutateSession && onNewPane && (
+                                            <button
+                                              type="button"
+                                              data-new-pane-btn={`${session.sessionName}:${win.windowIndex}`}
+                                              data-window-id={win.windowId}
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                onNewPane(
+                                                  hostTree.host.id,
+                                                  session.sessionName,
+                                                  win.windowId,
+                                                  win.windowIndex,
+                                                );
+                                              }}
+                                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-[var(--text-muted)] opacity-85 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--color-accent)] active:scale-95 sm:h-6 sm:w-6 sm:opacity-45 sm:group-hover/win:opacity-100 sm:focus-visible:opacity-100"
+                                              title={t('tree.newPaneTitle', { window: windowDisplay })}
+                                              aria-label={t('tree.newPaneAria', { window: windowDisplay })}
+                                            >
+                                              <Plus className="h-3.5 w-3.5" />
+                                            </button>
+                                          )}
+                                        </div>
 
-                                    {!isWinCollapsed && (
-                                      <div className="ml-3 mt-0.5 space-y-0.5 border-l border-[var(--border-subtle)] pl-2">
-                                        {win.panes.map((pane) => (
-                                          <TreePaneRow
-                                            key={pane.key}
-                                            pane={pane}
-                                            selected={selectedPaneKey === pane.key}
-                                            onSelect={() => onSelectPane(pane.key)}
-                                          />
-                                        ))}
+                                        <AnimatePresence initial={false}>
+                                          {!isWinCollapsed && (
+                                            <motion.div
+                                              key="window-panes"
+                                              initial={{ height: 0, opacity: 0 }}
+                                              animate={{ height: 'auto', opacity: 1 }}
+                                              exit={{ height: 0, opacity: 0 }}
+                                              transition={{
+                                                height: { duration: 0.18, ease: [0.22, 1, 0.36, 1] },
+                                                opacity: { duration: 0.14, ease: 'easeOut' },
+                                              }}
+                                              className="overflow-hidden"
+                                            >
+                                              <motion.div
+                                                initial={{ y: -4 }}
+                                                animate={{ y: 0 }}
+                                                exit={{ y: -3 }}
+                                                transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                                                className="ml-3 mt-0.5 space-y-0.5 border-l border-[var(--border-subtle)] pl-2"
+                                              >
+                                                {win.panes.map((pane) => (
+                                                  <TreePaneRow
+                                                    key={pane.key}
+                                                    pane={pane}
+                                                    selected={selectedPaneKey === pane.key}
+                                                    onSelect={() => onSelectPane(pane.key)}
+                                                  />
+                                                ))}
+                                              </motion.div>
+                                            </motion.div>
+                                          )}
+                                        </AnimatePresence>
                                       </div>
-                                    )}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
+                                    );
+                                  })}
+                                </motion.div>
+                              </motion.div>
+                            )}
+                          </AnimatePresence>
                         </div>
 
                         {dropIndicator === 'after' && (
@@ -1914,7 +1961,7 @@ export function Sidebar({
           }
         }
         if (sessionHasPane || (!searching && !onlyAgents)) {
-          keys.push(getSidebarSessionKey(ht.host.id, s.sessionName, s.sessionId));
+          keys.push(getSidebarSessionKey(ht.host.id, s.sessionName, s.sessionId, s.tmuxSocket));
         }
       }
     }
