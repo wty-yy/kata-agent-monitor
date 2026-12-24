@@ -1496,7 +1496,7 @@ export function HostTreeSection({
                                     setRenameDraft(session.sessionName);
                                     setRenamingSessionKey(sessionKey);
                                   }}
-                                  className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] opacity-85 hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] sm:opacity-0 sm:group-hover:opacity-100"
+                                  className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] opacity-85 transition-colors hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] hover:opacity-100"
                                   title={t('tree.renameSessionTitle', { name: session.sessionName })}
                                   aria-label={t('tree.renameSessionTitle', { name: session.sessionName })}
                                 >
@@ -1509,7 +1509,7 @@ export function HostTreeSection({
                                   data-session-no-drag="true"
                                   data-new-window-btn={session.sessionName}
                                   onClick={() => onNewWindow(hostTree.host.id, session.sessionName)}
-                                  className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] opacity-85 hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
+                                  className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] opacity-85 transition-colors hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] hover:opacity-100"
                                   title={t('tree.newWindowTitle', { name: session.sessionName })}
                                   aria-label={t('tree.newWindowAria', { name: session.sessionName })}
                                 >
