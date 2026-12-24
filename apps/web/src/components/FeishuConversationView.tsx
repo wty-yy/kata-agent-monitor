@@ -6,6 +6,7 @@ import remarkGfm from 'remark-gfm';
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowUp,
   Bot,
   Check,
   CheckCircle2,
@@ -19,7 +20,6 @@ import {
   MessageSquare,
   RefreshCw,
   RotateCcw,
-  Send,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -519,12 +519,13 @@ export function FeishuConversationView({
     };
   }, [isRunning, loadTranscript]);
 
-  // Auto-grow composer textarea from single line up to max-h-36 (144px)
+  // Auto-grow composer textarea from single line (32px) up to max-h-36 (144px)
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 144)}px`;
+    el.style.height = '0px';
+    const nextHeight = Math.max(32, Math.min(el.scrollHeight, 144));
+    el.style.height = `${nextHeight}px`;
   }, [draft, pane.key]);
 
   // Sync draft form fields when opening session editor
@@ -1184,7 +1185,7 @@ export function FeishuConversationView({
             </div>
           )}
 
-          <div className="flex items-end gap-1.5 rounded-xl border border-[var(--border-panel)] bg-[var(--bg-inset)] p-1.5 focus-within:border-[var(--color-accent)]">
+          <div className="flex items-end gap-2 rounded-[22px] border border-[var(--border-panel)] bg-[var(--bg-inset)] p-1.5 transition-colors focus-within:border-[var(--color-accent)]">
             {isMobile && (
               <>
                 <input
@@ -1216,7 +1217,7 @@ export function FeishuConversationView({
                   data-feishu-upload-image="true"
                   title={t('feishu.uploadImageTitle')}
                   aria-label={t('feishu.uploadImageAria')}
-                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-transparent text-[var(--text-secondary)] transition-colors hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] active:scale-[0.95] disabled:cursor-not-allowed disabled:opacity-40"
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-transparent text-[var(--text-secondary)] transition-colors hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] active:scale-[0.94] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <ImagePlus className="h-4 w-4" />
                 </button>
@@ -1258,8 +1259,8 @@ export function FeishuConversationView({
                     : t('feishu.placeholderDefault')
               }
               className={clsx(
-                'max-h-36 min-h-[36px] flex-1 resize-none overflow-y-auto bg-transparent py-2 text-[13px] leading-[20px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-50',
-                isMobile ? 'px-2' : 'pr-2 pl-2.5',
+                'block max-h-36 min-h-[32px] flex-1 resize-none overflow-y-auto bg-transparent py-[6px] text-[13px] leading-[20px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-50',
+                isMobile ? 'px-1.5' : 'pr-1.5 pl-3',
               )}
             />
 
@@ -1268,15 +1269,15 @@ export function FeishuConversationView({
                 type="button"
                 disabled={cancelling}
                 onClick={() => void handleCancelTurn()}
-                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--color-error)] px-3 text-[12px] font-medium text-white hover:opacity-90 disabled:opacity-50"
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--color-error)] text-white transition-all hover:opacity-90 active:scale-[0.94] disabled:opacity-50"
                 title={t('feishu.stopTurnTitle')}
+                aria-label={t('common.stop')}
               >
                 {cancelling ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <Square className="h-3 w-3 fill-current" />
                 )}
-                <span>{t('common.stop')}</span>
               </button>
             ) : (
               <button
@@ -1287,14 +1288,15 @@ export function FeishuConversationView({
                   Boolean(meta?.isFeishuActiveTurn)
                 }
                 onClick={() => void handleSend()}
-                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--color-accent)] px-3.5 text-[12px] font-medium text-[var(--color-accent-fg)] transition-all hover:bg-[var(--color-accent-hover)] active:scale-[0.97] disabled:opacity-45"
+                title={t('common.send')}
+                aria-label={t('common.send')}
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--color-accent)] text-[var(--color-accent-fg)] transition-all hover:bg-[var(--color-accent-hover)] active:scale-[0.94] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {sending ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
-                  <Send className="h-3.5 w-3.5" />
+                  <ArrowUp className="h-4 w-4" strokeWidth={2.25} />
                 )}
-                <span>{t('common.send')}</span>
               </button>
             )}
           </div>
