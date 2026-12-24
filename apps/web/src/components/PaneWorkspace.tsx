@@ -197,17 +197,20 @@ export function PaneWorkspace({
   const isKitty = pane.sourceKind === 'kitty';
   const isStandalone = pane.sourceKind === 'standalone';
   const isTmux = !isFeishu && !isKitty && !isStandalone;
+  const isExternalTmuxSocket = isTmux && Boolean(pane.tmuxSocket);
   const isConversationView = isFeishu || isStandalone;
   // Default to Single-Pane interactive xterm.js (shows ONLY this pane, never sibling splits or resize side effects!)
-  // Secondary 'window' mode attaches full tmux window PTY when desired (tmux panes only).
+  // Secondary 'window' mode attaches full tmux window PTY when desired (default-socket tmux panes only;
+  // external named sockets such as Training Pulse stay in zero-interference single-pane mode).
   const [mode, setMode] = useState<'pane' | 'window'>('pane');
-  const effectiveMode: 'pane' | 'window' = isKitty || isMobile ? 'pane' : mode;
+  const effectiveMode: 'pane' | 'window' =
+    isKitty || isExternalTmuxSocket || isMobile ? 'pane' : mode;
 
   useEffect(() => {
-    if ((isKitty || isMobile) && mode !== 'pane') {
+    if ((isKitty || isExternalTmuxSocket || isMobile) && mode !== 'pane') {
       setMode('pane');
     }
-  }, [isKitty, isMobile, mode]);
+  }, [isExternalTmuxSocket, isKitty, isMobile, mode]);
   const [fontSize, setFontSizeState] = useState<TerminalFontSize>(() =>
     readStoredTerminalFontSize(isMobile),
   );
@@ -270,7 +273,7 @@ export function PaneWorkspace({
     windowPaneCount: pane.windowPaneCount ?? 1,
     windowZoomed: Boolean(pane.windowZoomed),
     active: Boolean(pane.active),
-    isTmux,
+    isTmux: isTmux && !isExternalTmuxSocket,
   });
   currentPaneMetaRef.current = {
     key: pane.key,
@@ -278,7 +281,7 @@ export function PaneWorkspace({
     windowPaneCount: pane.windowPaneCount ?? 1,
     windowZoomed: Boolean(pane.windowZoomed),
     active: Boolean(pane.active),
-    isTmux,
+    isTmux: isTmux && !isExternalTmuxSocket,
   };
 
   const restoreAutoZoomedWindow = useCallback((useKeepalive = false) => {
@@ -780,6 +783,7 @@ export function PaneWorkspace({
   const isThisPaneZoomed = Boolean(pane.windowZoomed && pane.active);
   const willAutoZoom =
     isTmux &&
+    !isExternalTmuxSocket &&
     !isMobile &&
     effectiveMode === 'pane' &&
     (pane.windowPaneCount ?? 1) > 1 &&
@@ -1308,9 +1312,22 @@ export function PaneWorkspace({
                         </span>
                       </>
                     ) : (
-                      <span className="font-mono-code font-medium text-[var(--text-secondary)]">
-                        {pane.sessionName}:{pane.windowIndex}.{pane.paneIndex}
-                      </span>
+                      <>
+                        {pane.tmuxSocket && (
+                          <span
+                            data-tmux-socket-header-badge="true"
+                            className="rounded border border-[var(--border-running)]/40 bg-[var(--bg-running-tint)]/70 px-1.5 py-0.5 font-mono-code text-[10px] leading-none font-semibold text-[var(--color-cyan)]"
+                            title={`tmux -L ${pane.tmuxSocket}`}
+                          >
+                            {pane.tmuxSocket === pane.sessionName
+                              ? 'tmux -L'
+                              : `-L ${pane.tmuxSocket}`}
+                          </span>
+                        )}
+                        <span className="font-mono-code font-medium text-[var(--text-secondary)]">
+                          {pane.sessionName}:{pane.windowIndex}.{pane.paneIndex}
+                        </span>
+                      </>
                     )}
                   </span>
 
@@ -1337,8 +1354,8 @@ export function PaneWorkspace({
 
             {/* Right Action Cluster (compact single-row h-7 controls) */}
             <div className="flex shrink-0 items-center gap-1.5">
-              {/* Dual Mode Switch: Single-Pane xterm.js (Default) vs Full-Window PTY (tmux panes only; hidden for Kitty, Feishu, Standalone) */}
-              {isTmux && (
+              {/* Dual Mode Switch: Single-Pane xterm.js (Default) vs Full-Window PTY (default-socket tmux panes only) */}
+              {isTmux && !isExternalTmuxSocket && (
                 <div
                   className="flex h-7 items-center rounded-lg border border-[var(--border-panel)] bg-[var(--bg-inset)] p-0.5"
                   role="group"
@@ -1720,8 +1737,10 @@ export function PaneWorkspace({
                 fontAutoFit={fontAutoFit}
                 onChangeFontSize={setFontSize}
                 onResetFontAutoFit={resetFontAutoFit}
-                onSwitchToWindowPty={isTmux ? () => setMode('window') : undefined}
-                onToggleZoom={isTmux ? handleToggleZoom : undefined}
+                onSwitchToWindowPty={
+                  isTmux && !isExternalTmuxSocket ? () => setMode('window') : undefined
+                }
+                onToggleZoom={isTmux && !isExternalTmuxSocket ? handleToggleZoom : undefined}
                 zoomBusy={zoomBusy}
                 deferConnect={isPreparingZoom}
                 isMobile={isMobile}

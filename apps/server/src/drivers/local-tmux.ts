@@ -5,11 +5,16 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import {
   ALLOWED_TMUX_KEYS,
+  makeScopedTmuxPaneId,
+  makeScopedTmuxSessionId,
+  makeScopedTmuxWindowId,
   normalizePasteForTmux,
+  parseScopedTmuxPaneId,
   shouldUseAtomicPaste,
   type HostPathsResponse,
 } from '@agent-monitor/shared';
 import { stripAnsi } from '../enrichment/terminal-cleaner.js';
+import { discoverLiveExtraTmuxSockets } from './local-tmux-sockets.js';
 import {
   expandLocalTilde,
   parseCreatedPaneOutput,
@@ -92,10 +97,25 @@ function runTmuxWithStdin(args: string[], stdinText: string, timeoutMs = 8000): 
 
 const XCLIP_SAFE_MAX_BYTES = 3 * 1024 * 1024;
 
+export interface LocalTmuxDriverOptions {
+  /** Pin this driver exclusively to a single named tmux socket (`tmux -L <socketName>`). */
+  socketName?: string;
+  /**
+   * Auto-discover live extra local named tmux servers (e.g. `tmux -L trainmon_site_ai`)
+   * in addition to the default socket. Defaults to `true` when `socketName` is omitted,
+   * and `false` when `socketName` is pinned (keeps isolated test drivers strictly scoped).
+   */
+  discoverExtraSockets?: boolean;
+  /** Optional custom socket discovery hook for unit tests. */
+  extraSocketDiscovery?: () => string[];
+}
+
 export class LocalTmuxDriver implements HostDriver {
   public readonly hostId = 'local';
   public readonly isLocal = true;
   private readonly socketName?: string;
+  private readonly discoverExtraSockets: boolean;
+  private readonly extraSocketDiscovery: () => string[];
   private lastXclipPgid: number | null = null;
 
   private status: HostDriverStatus = {
@@ -105,20 +125,34 @@ export class LocalTmuxDriver implements HostDriver {
     errorMessage: null,
   };
 
-  constructor(options?: { socketName?: string }) {
+  constructor(options?: LocalTmuxDriverOptions) {
     this.socketName = options?.socketName;
+    this.discoverExtraSockets = options?.discoverExtraSockets ?? !options?.socketName;
+    this.extraSocketDiscovery = options?.extraSocketDiscovery ?? (() => discoverLiveExtraTmuxSockets());
   }
 
   public getStatus(): HostDriverStatus {
     return { ...this.status };
   }
 
-  private withSocket(args: string[]): string[] {
-    return this.socketName ? ['-L', this.socketName, ...args] : args;
+  private withSocket(args: string[], socketName?: string): string[] {
+    const effective = socketName ?? this.socketName;
+    return effective ? ['-L', effective, ...args] : args;
   }
 
-  private async execTmux(args: string[], timeoutMs = 5000): Promise<string> {
-    const { stdout } = await execFileAsync('tmux', this.withSocket(args), {
+  private resolvePaneTarget(paneId: string): { socketName?: string; rawPaneId: string } {
+    if (this.discoverExtraSockets) {
+      const scoped = parseScopedTmuxPaneId(paneId);
+      if (scoped) {
+        return { socketName: scoped.socketName, rawPaneId: scoped.rawPaneId };
+      }
+    }
+    validateTmuxPaneId(paneId);
+    return { socketName: this.socketName, rawPaneId: paneId };
+  }
+
+  private async execTmux(args: string[], timeoutMs = 5000, socketName?: string): Promise<string> {
+    const { stdout } = await execFileAsync('tmux', this.withSocket(args, socketName), {
       timeout: timeoutMs,
       maxBuffer: 8 * 1024 * 1024,
       encoding: 'utf8',
@@ -126,49 +160,90 @@ export class LocalTmuxDriver implements HostDriver {
     return stdout;
   }
 
+  private async listExtraSocketPanes(): Promise<RawTmuxPane[]> {
+    if (!this.discoverExtraSockets) return [];
+    let socketNames: string[];
+    try {
+      socketNames = this.extraSocketDiscovery();
+    } catch {
+      return [];
+    }
+    if (socketNames.length === 0) return [];
+
+    const batches = await Promise.all(
+      socketNames.map(async (sockName): Promise<RawTmuxPane[]> => {
+        if (!sockName || sockName === 'default' || sockName === this.socketName) return [];
+        try {
+          const stdout = await this.execTmux(
+            ['list-panes', '-a', '-F', TMUX_LIST_PANES_FORMAT],
+            4000,
+            sockName
+          );
+          return parseTmuxListPanes(stdout).map((pane) => ({
+            ...pane,
+            sessionId: makeScopedTmuxSessionId(sockName, pane.sessionId),
+            windowId: makeScopedTmuxWindowId(sockName, pane.windowId),
+            paneId: makeScopedTmuxPaneId(sockName, pane.paneId),
+            tmuxSocket: sockName,
+          }));
+        } catch {
+          // Socket may have closed between discovery and query; skip cleanly
+          return [];
+        }
+      })
+    );
+
+    const merged: RawTmuxPane[] = [];
+    for (const list of batches) {
+      for (const pane of list) {
+        merged.push(pane);
+      }
+    }
+    return merged;
+  }
+
   public async listPanes(): Promise<RawTmuxPane[]> {
     const startedAt = Date.now();
+    let primaryPanes: RawTmuxPane[];
     try {
       const stdout = await this.execTmux(['list-panes', '-a', '-F', TMUX_LIST_PANES_FORMAT], 5000);
-      const latencyMs = Math.max(0, Date.now() - startedAt);
-      this.status = {
-        connectionState: 'connected',
-        latencyMs,
-        lastSeenAt: Date.now(),
-        errorMessage: null,
-      };
-      return parseTmuxListPanes(stdout);
+      primaryPanes = parseTmuxListPanes(stdout);
     } catch (err) {
       const e = err as ExecError;
       const errText = `${e.stderr ?? ''} ${e.message ?? ''}`.trim();
       if (isTmuxNoServerError(errText)) {
+        primaryPanes = [];
+      } else {
+        const message =
+          e.code === 'ENOENT' ? 'tmux executable not found on local host' : errText || 'tmux list-panes failed';
         this.status = {
-          connectionState: 'connected',
-          latencyMs: Math.max(0, Date.now() - startedAt),
-          lastSeenAt: Date.now(),
-          errorMessage: null,
+          connectionState: 'error',
+          latencyMs: null,
+          lastSeenAt: this.status.lastSeenAt,
+          errorMessage: message.slice(0, 240),
         };
-        return [];
+        throw new Error(message);
       }
-
-      const message =
-        e.code === 'ENOENT' ? 'tmux executable not found on local host' : errText || 'tmux list-panes failed';
-      this.status = {
-        connectionState: 'error',
-        latencyMs: null,
-        lastSeenAt: this.status.lastSeenAt,
-        errorMessage: message.slice(0, 240),
-      };
-      throw new Error(message);
     }
+
+    const extraPanes = await this.listExtraSocketPanes();
+    const latencyMs = Math.max(0, Date.now() - startedAt);
+    this.status = {
+      connectionState: 'connected',
+      latencyMs,
+      lastSeenAt: Date.now(),
+      errorMessage: null,
+    };
+    return extraPanes.length > 0 ? [...primaryPanes, ...extraPanes] : primaryPanes;
   }
 
   public async capturePane(paneId: string, lines = 300): Promise<CaptureResult> {
-    validateTmuxPaneId(paneId);
+    const { socketName, rawPaneId } = this.resolvePaneTarget(paneId);
     const n = clampCaptureLines(lines);
     const ansi = await this.execTmux(
-      ['capture-pane', '-e', '-p', '-S', `-${n}`, '-t', paneId],
-      5000
+      ['capture-pane', '-e', '-p', '-S', `-${n}`, '-t', rawPaneId],
+      5000,
+      socketName
     );
     return {
       ansi,
@@ -177,7 +252,7 @@ export class LocalTmuxDriver implements HostDriver {
   }
 
   public async capturePaneFrame(paneId: string, historyLines = 400): Promise<PaneFrameResult> {
-    validateTmuxPaneId(paneId);
+    const { socketName, rawPaneId } = this.resolvePaneTarget(paneId);
     const n = historyLines <= 0 ? 0 : clampCaptureLines(historyLines);
     const [metaRaw, screenAnsi] = await Promise.all([
       this.execTmux(
@@ -185,12 +260,13 @@ export class LocalTmuxDriver implements HostDriver {
           'display-message',
           '-p',
           '-t',
-          paneId,
+          rawPaneId,
           '#{pane_width}\t#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{cursor_flag}\t#{alternate_on}\t#{history_size}\t#{mouse_any_flag}\t#{mouse_button_flag}\t#{mouse_standard_flag}\t#{mouse_sgr_flag}',
         ],
-        3000
+        3000,
+        socketName
       ),
-      this.execTmux(['capture-pane', '-e', '-p', '-t', paneId], 4000),
+      this.execTmux(['capture-pane', '-e', '-p', '-t', rawPaneId], 4000, socketName),
     ]);
 
     const parts = metaRaw.trim().split('\t');
@@ -208,8 +284,9 @@ export class LocalTmuxDriver implements HostDriver {
     if (!alternateOn && historySize > 0 && n > 0) {
       const fetchLines = Math.min(n, historySize);
       historyAnsi = await this.execTmux(
-        ['capture-pane', '-e', '-p', '-S', `-${fetchLines}`, '-E', '-1', '-t', paneId],
-        4000
+        ['capture-pane', '-e', '-p', '-S', `-${fetchLines}`, '-E', '-1', '-t', rawPaneId],
+        4000,
+        socketName
       ).catch(() => '');
     }
 
@@ -228,7 +305,7 @@ export class LocalTmuxDriver implements HostDriver {
   }
 
   public async sendRawInput(paneId: string, data: string): Promise<void> {
-    validateTmuxPaneId(paneId);
+    const { socketName, rawPaneId } = this.resolvePaneTarget(paneId);
     if (!data) return;
     const chunks = chunkUtf8Buffer(Buffer.from(data, 'utf8'), 2048);
     // Chunk raw hex bytes at safe UTF-8 boundaries so large inputs never split multi-byte chars
@@ -237,7 +314,7 @@ export class LocalTmuxDriver implements HostDriver {
       for (const byte of slice) {
         hexArgs.push(byte.toString(16).padStart(2, '0'));
       }
-      await this.execTmux(['send-keys', '-t', paneId, '-H', ...hexArgs], 5000);
+      await this.execTmux(['send-keys', '-t', rawPaneId, '-H', ...hexArgs], 5000, socketName);
     }
   }
 
@@ -254,7 +331,7 @@ export class LocalTmuxDriver implements HostDriver {
   }
 
   public async pasteText(paneId: string, text: string): Promise<void> {
-    validateTmuxPaneId(paneId);
+    const { socketName, rawPaneId } = this.resolvePaneTarget(paneId);
     const normalized = normalizePasteForTmux(text);
     if (!normalized) return;
 
@@ -262,26 +339,29 @@ export class LocalTmuxDriver implements HostDriver {
     try {
       // Single-spawn atomic load + bracketed paste (-d deletes buffer, -p respects pane 2004h mode)
       await runTmuxWithStdin(
-        this.withSocket([
-          'load-buffer',
-          '-b',
-          bufferName,
-          '-',
-          ';',
-          'paste-buffer',
-          '-d',
-          '-p',
-          '-b',
-          bufferName,
-          '-t',
-          paneId,
-        ]),
+        this.withSocket(
+          [
+            'load-buffer',
+            '-b',
+            bufferName,
+            '-',
+            ';',
+            'paste-buffer',
+            '-d',
+            '-p',
+            '-b',
+            bufferName,
+            '-t',
+            rawPaneId,
+          ],
+          socketName
+        ),
         normalized,
         10_000
       );
     } catch (err) {
       // Best-effort cleanup in case load-buffer succeeded before paste-buffer failed
-      await this.execTmux(['delete-buffer', '-b', bufferName], 3000).catch(() => {});
+      await this.execTmux(['delete-buffer', '-b', bufferName], 3000, socketName).catch(() => {});
       throw err;
     }
   }
@@ -291,7 +371,7 @@ export class LocalTmuxDriver implements HostDriver {
     text: string,
     historyLines = 400
   ): Promise<PaneFrameResult> {
-    validateTmuxPaneId(paneId);
+    this.resolvePaneTarget(paneId);
     const normalized = normalizePasteForTmux(text);
     if (normalized) {
       await this.pasteText(paneId, normalized);
@@ -351,7 +431,7 @@ export class LocalTmuxDriver implements HostDriver {
     imageBytes: Buffer,
     mimeType: string
   ): Promise<PasteImageResult> {
-    validateTmuxPaneId(paneId);
+    this.resolvePaneTarget(paneId);
     const extMap: Record<string, string> = {
       'image/png': 'png',
       'image/jpeg': 'jpg',
@@ -423,7 +503,7 @@ export class LocalTmuxDriver implements HostDriver {
   }
 
   public async sendText(paneId: string, text: string, submit = true): Promise<void> {
-    validateTmuxPaneId(paneId);
+    const { socketName, rawPaneId } = this.resolvePaneTarget(paneId);
     const normalized = text.replace(/\r\n/g, '\n');
 
     if (normalized.length > 0) {
@@ -431,22 +511,22 @@ export class LocalTmuxDriver implements HostDriver {
       if (hasLineBreak || shouldUseAtomicPaste(normalized, { allowBareLineBreak: true })) {
         await this.pasteText(paneId, normalized);
       } else {
-        await this.execTmux(['send-keys', '-t', paneId, '-l', '--', normalized], 8000);
+        await this.execTmux(['send-keys', '-t', rawPaneId, '-l', '--', normalized], 8000, socketName);
       }
     }
 
     if (submit) {
       await delay(50);
-      await this.execTmux(['send-keys', '-t', paneId, 'Enter'], 5000);
+      await this.execTmux(['send-keys', '-t', rawPaneId, 'Enter'], 5000, socketName);
     }
   }
 
   public async sendKey(paneId: string, tmuxKey: string): Promise<void> {
-    validateTmuxPaneId(paneId);
+    const { socketName, rawPaneId } = this.resolvePaneTarget(paneId);
     if (!ALLOWED_TMUX_KEYS.has(tmuxKey)) {
       throw new Error(`Disallowed tmux key: ${tmuxKey}`);
     }
-    await this.execTmux(['send-keys', '-t', paneId, tmuxKey], 5000);
+    await this.execTmux(['send-keys', '-t', rawPaneId, tmuxKey], 5000, socketName);
   }
 
   public async newWindow(sessionName: string, opts?: NewWindowOptions): Promise<void> {
@@ -605,10 +685,11 @@ export class LocalTmuxDriver implements HostDriver {
   }
 
   public async toggleZoomPane(paneId: string): Promise<void> {
-    validateTmuxPaneId(paneId);
+    const { socketName, rawPaneId } = this.resolvePaneTarget(paneId);
     const metaRaw = await this.execTmux(
-      ['display-message', '-p', '-t', paneId, '#{window_zoomed_flag}\t#{pane_active}\t#{window_panes}'],
-      4000
+      ['display-message', '-p', '-t', rawPaneId, '#{window_zoomed_flag}\t#{pane_active}\t#{window_panes}'],
+      4000,
+      socketName
     );
     const parts = metaRaw.trim().split('\t');
     const isZoomed = parts[0] === '1';
@@ -617,22 +698,23 @@ export class LocalTmuxDriver implements HostDriver {
   }
 
   public async setPaneZoom(paneId: string, zoomed: boolean): Promise<PaneZoomResult> {
-    validateTmuxPaneId(paneId);
+    const { socketName, rawPaneId } = this.resolvePaneTarget(paneId);
     const metaRaw = await this.execTmux(
       [
         'display-message',
         '-p',
         '-t',
-        paneId,
+        rawPaneId,
         '#{window_zoomed_flag}\t#{pane_active}\t#{window_panes}\t#{window_id}',
       ],
-      4000
+      4000,
+      socketName
     );
     const parts = metaRaw.trim().split('\t');
     const isZoomed = parts[0] === '1';
     const isActive = parts[1] === '1';
     const windowPanes = Number.parseInt(parts[2] ?? '1', 10) || 1;
-    const windowId = parts[3]?.trim() || paneId;
+    const windowId = parts[3]?.trim() || rawPaneId;
 
     if (windowPanes <= 1) {
       return { changed: false, zoomed: false };
@@ -644,8 +726,8 @@ export class LocalTmuxDriver implements HostDriver {
       }
       // Always select-pane first (safely unzooms any sibling zoom + activates paneId
       // without ever invoking resize-pane -Z on a hidden non-active pane, avoiding a tmux 3.4 segfault).
-      await this.execTmux(['select-pane', '-t', paneId], 5000);
-      await this.execTmux(['resize-pane', '-Z', '-t', paneId], 5000);
+      await this.execTmux(['select-pane', '-t', rawPaneId], 5000, socketName);
+      await this.execTmux(['resize-pane', '-Z', '-t', rawPaneId], 5000, socketName);
       // Give TUI apps (agy/claude/vim) a brief moment to process SIGWINCH & redraw cleanly
       await delay(110);
       return { changed: true, zoomed: true };
@@ -653,15 +735,15 @@ export class LocalTmuxDriver implements HostDriver {
 
     if (isZoomed) {
       // Target the window when unzooming so we never invoke resize-pane -Z on a hidden pane
-      await this.execTmux(['resize-pane', '-Z', '-t', windowId], 5000);
+      await this.execTmux(['resize-pane', '-Z', '-t', windowId], 5000, socketName);
       return { changed: true, zoomed: false };
     }
     return { changed: false, zoomed: false };
   }
 
   public async killPane(paneId: string): Promise<void> {
-    validateTmuxPaneId(paneId);
-    await this.execTmux(['kill-pane', '-t', paneId], 5000);
+    const { socketName, rawPaneId } = this.resolvePaneTarget(paneId);
+    await this.execTmux(['kill-pane', '-t', rawPaneId], 5000, socketName);
   }
 
   public async killSession(sessionName: string): Promise<void> {

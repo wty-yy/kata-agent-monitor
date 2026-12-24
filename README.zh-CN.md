@@ -27,7 +27,7 @@
 
 ## 核心特性
 
-- **零 Agent 多主机 `tmux` 监控与快捷建窗/分屏**：本机直连 `tmux`，远程主机复用 OpenSSH `ControlMaster` 多路连接，无需在远端安装守护进程，支持一键导入 `~/.ssh/config`、延迟检测、断线自动重连，以及在指定 Session / Window 下新建窗口或按「左下 → 右下先左后右」规则拆分新 Pane（内置 VS Code 风格工作目录前缀/片段自动补全）。
+- **零 Agent 多主机 `tmux` 监控与快捷建窗/分屏**：本机直连 `tmux` 并自动发现本机存活的额外命名 `tmux -L <socket>` 服务（如 Training Pulse 内嵌的 `trainmon_site_ai` AI 终端，默认零干扰单窗格流接入且不改变原弹窗尺寸）；远程主机复用 OpenSSH `ControlMaster` 多路连接，无需在远端安装守护进程，支持一键导入 `~/.ssh/config`、延迟检测、断线自动重连，以及在指定 Session / Window 下新建窗口或按「左下 → 右下先左后右」规则拆分新 Pane（内置 VS Code 风格工作目录前缀/片段自动补全）。
 - **Kitty 原生远程控制接管**：自动发现本机 Kitty Unix Socket（`kitty @`），提供完整彩色单窗格终端与直接键盘/剪贴板/图片粘贴交互，并严格去重附着到本机 `tmux` 或已纳管远程 SSH 主机的重复连接窗口。
 - **本机 & 远程独立非 tmux Agent 自动检测**：无需在远端装任何守护进程，基于 `/proc` 与会话日志自动发现不在 `tmux` 内的独立 Agent——既覆盖本机桌面终端（GNOME Terminal、VS Code、Alacritty、WezTerm、Konsole 等），也覆盖远程 SSH 主机上直接用 `bash`/`zsh`、VS Code Remote SSH 或 GNU Screen 启动的 Agent（即使远端未运行 `tmux` 也可识别），以只读结构化对话流展示提问、思考过程、工具步骤与 Markdown 回复，并正常触发完成与待确认提醒。
 - **混合状态机与原生会话增强**：结合实时 `presence/*.lock` 与会话库深度解析 `agy`/`agy2`（含 Goal 步骤清单与 Swarm 协作进度）、`claude`、`codex` 及可选无头 `kata-feishu-agent` 对话流，并以 `tmux`/Kitty 启发式状态机兜底通用 CLI Agent 与普通 Shell。

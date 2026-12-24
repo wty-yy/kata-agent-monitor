@@ -1142,7 +1142,7 @@ export function App() {
     const localTree = trees.find((t) => t.host.isLocal || t.host.id === 'local');
     if (!localTree) return [];
     return localTree.sessions
-      .filter((s) => !isVirtualSessionId(s.sessionId))
+      .filter((s) => !isVirtualSessionId(s.sessionId) && !s.tmuxSocket)
       .map((s) => s.sessionName);
   }, [trees]);
 

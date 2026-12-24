@@ -71,7 +71,9 @@ export function registerPtyWs(
     if ((pane.sourceKind ?? 'tmux') !== 'tmux' || !/^%\d+$/.test(parsedKey.paneId)) {
       safeSend(socket, {
         type: 'error',
-        message: 'Full window PTY is only supported for tmux panes',
+        message: pane.tmuxSocket
+          ? 'Full window PTY is disabled for external named-socket tmux panes; use single-pane terminal mode instead'
+          : 'Full window PTY is only supported for tmux panes',
       });
       socket.close(4400, 'Unsupported pane source');
       return;

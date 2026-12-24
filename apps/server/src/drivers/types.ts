@@ -20,6 +20,8 @@ export interface RawTmuxPane {
   paneTitle: string;
   currentPath: string;
   pid: number;
+  /** Present when this pane was discovered from an extra local named tmux socket (`tmux -L <socket>`). */
+  tmuxSocket?: string;
 }
 
 export interface CaptureResult {

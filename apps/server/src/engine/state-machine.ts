@@ -846,6 +846,7 @@ export function buildPaneInfo(
     currentProgress: runtime.currentProgress,
     goalProgress: runtime.goalProgress,
     enrichmentSource: runtime.enrichmentSource,
+    ...(raw.tmuxSocket ? { tmuxSocket: raw.tmuxSocket } : {}),
   };
 }
 
@@ -894,6 +895,7 @@ export function buildSessionTrees(
       sessionId: string;
       sessionName: string;
       attached: boolean;
+      tmuxSocket?: string;
       windows: Map<
         string,
         {
@@ -914,6 +916,7 @@ export function buildSessionTrees(
         sessionId: pane.sessionId,
         sessionName: pane.sessionName,
         attached: rawSessionAttached.get(pane.sessionId) ?? false,
+        ...(pane.tmuxSocket ? { tmuxSocket: pane.tmuxSocket } : {}),
         windows: new Map(),
       };
       sessionMap.set(pane.sessionId, sess);
@@ -997,6 +1000,7 @@ export function buildSessionTrees(
       sessionId: sess.sessionId,
       sessionName: sess.sessionName,
       attached: sess.attached,
+      ...(sess.tmuxSocket ? { tmuxSocket: sess.tmuxSocket } : {}),
       windows,
       unreadCount: sessUnread,
       attentionCount: sessAttention,

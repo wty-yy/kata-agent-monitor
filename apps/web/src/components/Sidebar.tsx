@@ -872,7 +872,15 @@ interface ActiveSessionDrag {
   dropPosition: SessionDropPosition | null;
 }
 
-function getSidebarSessionKey(hostId: string, sessionName: string, sessionId: string): string {
+function getSidebarSessionKey(
+  hostId: string,
+  sessionName: string,
+  sessionId: string,
+  tmuxSocket?: string,
+): string {
+  if (tmuxSocket) {
+    return `${hostId}::sock:${tmuxSocket}::${sessionName || sessionId}`;
+  }
   return `${hostId}::${sessionName || sessionId}`;
 }
 
@@ -1286,11 +1294,14 @@ export function HostTreeSection({
                       hostTree.host.id,
                       session.sessionName,
                       session.sessionId,
+                      session.tmuxSocket,
                     );
                     const cardRefKey = `${hostTree.host.id}::${session.sessionName}`;
                     const isSessionCollapsed = Boolean(collapsedSessions[sessionKey]);
                     const virtualGroupKind = getVirtualGroupKind(session.sessionId);
                     const isVirtualGroup = isVirtualSessionId(session.sessionId);
+                    const isExternalSocketSession = Boolean(session.tmuxSocket);
+                    const canMutateSession = !isVirtualGroup && !isExternalSocketSession;
                     const isRenamingThis = renamingSessionKey === sessionKey;
                     const canReorder = hostTree.sessions.length > 1 && !isRenamingThis;
                     const isBeingDragged =
@@ -1452,6 +1463,24 @@ export function HostTreeSection({
                                     >
                                       {t('common.standaloneTag')}
                                     </span>
+                                  ) : isExternalSocketSession ? (
+                                    <>
+                                      <span
+                                        data-tmux-socket-badge={session.tmuxSocket}
+                                        className="shrink-0 rounded border border-[var(--border-running)]/40 bg-[var(--bg-running-tint)]/70 px-1 py-[1px] font-mono-code text-[9.5px] font-semibold leading-none text-[var(--color-cyan)]"
+                                        title={`tmux -L ${session.tmuxSocket}`}
+                                      >
+                                        {session.tmuxSocket === session.sessionName
+                                          ? 'tmux -L'
+                                          : `-L ${session.tmuxSocket}`}
+                                      </span>
+                                      {session.attached && (
+                                        <span
+                                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--color-completed)]"
+                                          title={t('tree.attachedTitle')}
+                                        />
+                                      )}
+                                    </>
                                   ) : (
                                     session.attached && (
                                       <span
@@ -1488,7 +1517,7 @@ export function HostTreeSection({
                                   {sMonitoring}
                                 </span>
                               )}
-                              {!isVirtualGroup && onRenameSession && !isRenamingThis && (
+                              {canMutateSession && onRenameSession && !isRenamingThis && (
                                 <button
                                   type="button"
                                   data-session-no-drag="true"
@@ -1503,7 +1532,7 @@ export function HostTreeSection({
                                   <Edit3 className="h-3 w-3" />
                                 </button>
                               )}
-                              {!isVirtualGroup && (
+                              {canMutateSession && (
                                 <button
                                   type="button"
                                   data-session-no-drag="true"
@@ -1564,7 +1593,7 @@ export function HostTreeSection({
                                         </span>
                                       </button>
 
-                                      {!isVirtualGroup && onNewPane && (
+                                      {canMutateSession && onNewPane && (
                                         <button
                                           type="button"
                                           data-new-pane-btn={`${session.sessionName}:${win.windowIndex}`}

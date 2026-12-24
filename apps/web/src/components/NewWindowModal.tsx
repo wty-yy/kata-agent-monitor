@@ -98,7 +98,9 @@ export function NewWindowModal({
     (targetHostId: string): TmuxSessionTree[] => {
       const hostTree = trees.find((tr) => tr.host.id === targetHostId);
       if (!hostTree) return [];
-      return hostTree.sessions.filter((s) => !isVirtualSessionId(s.sessionId));
+      return hostTree.sessions.filter(
+        (s) => !isVirtualSessionId(s.sessionId) && !s.tmuxSocket,
+      );
     },
     [trees],
   );

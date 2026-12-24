@@ -177,6 +177,7 @@ function buildHostSessionTrees(
       sessionId: string;
       sessionName: string;
       attached: boolean;
+      tmuxSocket?: string;
       windows: Map<
         string,
         {
@@ -197,6 +198,7 @@ function buildHostSessionTrees(
         sessionId: pane.sessionId,
         sessionName: pane.sessionName,
         attached: sessionAttached[`${hostId}::${pane.sessionId}`] ?? false,
+        ...(pane.tmuxSocket ? { tmuxSocket: pane.tmuxSocket } : {}),
         windows: new Map(),
       };
       sessionMap.set(pane.sessionId, sess);
@@ -280,6 +282,7 @@ function buildHostSessionTrees(
       sessionId: sess.sessionId,
       sessionName: sess.sessionName,
       attached: sess.attached,
+      ...(sess.tmuxSocket ? { tmuxSocket: sess.tmuxSocket } : {}),
       windows,
       unreadCount: sessUnread,
       attentionCount: sessAttention,

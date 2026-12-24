@@ -37,6 +37,7 @@ import {
   isVirtualSessionName,
   makePaneKey,
   parsePaneKey,
+  parseScopedTmuxPaneId,
 } from '@agent-monitor/shared';
 import type { AppDatabase, StoredHost } from '../db.js';
 import {
@@ -1295,7 +1296,10 @@ export class MonitorEngine extends EventEmitter {
       };
     }
 
-    if (!/^%\d+$/.test(parsed.paneId)) {
+    const isPlainTmuxPane = /^%\d+$/.test(parsed.paneId);
+    const isLocalScopedTmuxPane =
+      parsed.hostId === 'local' && parseScopedTmuxPaneId(parsed.paneId) !== null;
+    if (!isPlainTmuxPane && !isLocalScopedTmuxPane) {
       return {
         ok: false,
         code: 4400,

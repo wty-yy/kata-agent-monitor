@@ -267,6 +267,8 @@ export interface PaneInfo {
   enrichmentSource: EnrichmentSource;
   /** Distinguishes standard tmux panes from headless `feishu-agent`, native `kitty`, and `standalone` sessions. Defaults to `'tmux'`. */
   sourceKind?: PaneSourceKind;
+  /** Named local tmux socket (`tmux -L <socket>`) when discovered outside the default server (e.g. `trainmon_site_ai`). */
+  tmuxSocket?: string;
   /** Rich metadata for `feishu-agent` sessions (`sourceKind === 'feishu'`). */
   feishuMeta?: FeishuSessionMeta | null;
   /** Rich metadata for native Kitty remote-control windows (`sourceKind === 'kitty'`). */
@@ -292,6 +294,8 @@ export interface TmuxSessionTree {
   sessionId: string;
   sessionName: string;
   attached: boolean;
+  /** Named local tmux socket (`tmux -L <socket>`) when this session belongs to an extra local tmux server. */
+  tmuxSocket?: string;
   windows: TmuxWindowTree[];
   unreadCount: number;
   attentionCount: number;
@@ -426,6 +430,63 @@ export function parseStandalonePaneId(paneId: string): { pid: number } | null {
   const pid = Number.parseInt(m[1], 10);
   if (!Number.isFinite(pid) || pid <= 0) return null;
   return { pid };
+}
+
+export const TMUX_SOCKET_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+export function isValidTmuxSocketName(socketName: string): boolean {
+  return (
+    TMUX_SOCKET_NAME_RE.test(socketName) &&
+    socketName !== '.' &&
+    socketName !== '..' &&
+    socketName !== 'default'
+  );
+}
+
+export function makeScopedTmuxPaneId(socketName: string, rawPaneId: string): string {
+  return `sock:${socketName}:${rawPaneId}`;
+}
+
+export function makeScopedTmuxWindowId(socketName: string, rawWindowId: string): string {
+  return `sock:${socketName}:${rawWindowId}`;
+}
+
+export function makeScopedTmuxSessionId(socketName: string, rawSessionId: string): string {
+  return `sock:${socketName}:${rawSessionId}`;
+}
+
+export function parseScopedTmuxPaneId(
+  paneId: string
+): { socketName: string; rawPaneId: string } | null {
+  const m = paneId.match(/^sock:([A-Za-z0-9._-]{1,64}):(%\d+)$/);
+  if (!m) return null;
+  const socketName = m[1];
+  if (!isValidTmuxSocketName(socketName)) return null;
+  return { socketName, rawPaneId: m[2] };
+}
+
+export function parseScopedTmuxWindowId(
+  windowId: string
+): { socketName: string; rawWindowId: string } | null {
+  const m = windowId.match(/^sock:([A-Za-z0-9._-]{1,64}):(@\d+)$/);
+  if (!m) return null;
+  const socketName = m[1];
+  if (!isValidTmuxSocketName(socketName)) return null;
+  return { socketName, rawWindowId: m[2] };
+}
+
+export function parseScopedTmuxSessionId(
+  sessionId: string
+): { socketName: string; rawSessionId: string } | null {
+  const m = sessionId.match(/^sock:([A-Za-z0-9._-]{1,64}):(\$\d+)$/);
+  if (!m) return null;
+  const socketName = m[1];
+  if (!isValidTmuxSocketName(socketName)) return null;
+  return { socketName, rawSessionId: m[2] };
+}
+
+export function isTmuxPaneIdOrScoped(paneId: string): boolean {
+  return /^%\d+$/.test(paneId) || parseScopedTmuxPaneId(paneId) !== null;
 }
 
 export function makePaneKey(hostId: string, paneId: string): string {
