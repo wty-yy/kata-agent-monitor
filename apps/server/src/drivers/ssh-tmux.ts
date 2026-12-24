@@ -7,9 +7,29 @@ import { promisify } from 'node:util';
 import {
   ALLOWED_TMUX_KEYS,
   normalizePasteForTmux,
+  parseStandalonePaneId,
   shouldUseAtomicPaste,
 } from '@agent-monitor/shared';
-import type { GoalProgress, GoalStepItem, GoalStepStatus, GoalWorkMode, LatestReplySummary } from '@agent-monitor/shared';
+import type {
+  GoalProgress,
+  GoalStepItem,
+  GoalStepStatus,
+  GoalWorkMode,
+  HostPathsResponse,
+  LatestReplySummary,
+  PaneInfo,
+  StandaloneTranscriptResponse,
+} from '@agent-monitor/shared';
+import {
+  buildRemoteStandaloneTranscriptResponse,
+  parseRemoteStandaloneScanOutput,
+  REMOTE_STANDALONE_SCAN_SCRIPT,
+  REMOTE_STANDALONE_TRANSCRIPT_SCRIPT,
+  type CachedRemoteStandaloneSession,
+  type RemoteStandaloneScanPayload,
+  type RemoteStandaloneTranscriptPayload,
+} from '../enrichment/remote-standalone.js';
+import type { StandaloneAgentSession } from '../enrichment/standalone-agent.js';
 import {
   buildCompactPreview,
   cleanSingleLineText,
@@ -17,6 +37,22 @@ import {
   stripAnsi,
 } from '../enrichment/terminal-cleaner.js';
 import type { NativeEnrichmentSignal } from '../engine/state-machine.js';
+import {
+  parseCreatedPaneOutput,
+  parsePaneGeometries,
+  planNextPaneSplit,
+  shellQuoteRemotePath,
+  TMUX_CREATED_PANE_FORMAT,
+  TMUX_WINDOW_META_FORMAT,
+  TMUX_WINDOW_PANES_LAYOUT_FORMAT,
+  validateNoControlChars,
+  validateTmuxWindowId,
+  type PaneSplitPlan,
+} from './pane-layout.js';
+import {
+  buildRemoteListPathsCommand,
+  parseRemoteListPathsOutput,
+} from './path-suggest.js';
 import {
   chunkUtf8Buffer,
   clampCaptureLines,
@@ -30,8 +66,11 @@ import {
 } from './tmux-parser.js';
 import type {
   CaptureResult,
+  CreatedTmuxPane,
   HostDriver,
   HostDriverStatus,
+  NewPaneOptions,
+  NewPaneTarget,
   NewWindowOptions,
   PaneFrameResult,
   PaneZoomResult,
@@ -73,6 +112,98 @@ export function buildRemotePasteCommand(paneId: string, bufferName: string): str
     `tmux load-buffer -b ${qb} - && ` +
     `(tmux paste-buffer -d -p -b ${qb} -t ${qp} || { tmux delete-buffer -b ${qb} 2>/dev/null || true; exit 1; })`
   );
+}
+
+/**
+ * Builds the safely quoted single-RTT remote command to create a new window
+ * (or new detached session if the target session does not yet exist).
+ */
+export function buildRemoteCreateWindowCommand(
+  sessionName: string,
+  opts?: NewWindowOptions
+): string {
+  validateTmuxSessionName(sessionName);
+  const cleanSession = sessionName.trim();
+  const cleanWinName = opts?.windowName?.trim() || undefined;
+  const cleanCwd = opts?.cwd?.trim() || undefined;
+  const cleanCmd = opts?.command?.trim() || undefined;
+  if (cleanWinName) validateNoControlChars(cleanWinName, 'windowName');
+  if (cleanCwd) validateNoControlChars(cleanCwd, 'cwd');
+  if (cleanCmd) validateNoControlChars(cleanCmd, 'command');
+
+  const extra: string[] = [];
+  if (cleanWinName) extra.push('-n', shellQuote(cleanWinName));
+  if (cleanCwd) extra.push('-c', shellQuoteRemotePath(cleanCwd));
+  if (cleanCmd) extra.push('--', shellQuote(cleanCmd));
+  const extraStr = extra.length > 0 ? ` ${extra.join(' ')}` : '';
+  const qFmt = shellQuote(TMUX_CREATED_PANE_FORMAT);
+  const qExact = shellQuote(`=${cleanSession}`);
+  const qSess = shellQuote(cleanSession);
+
+  return (
+    `if tmux has-session -t ${qExact} 2>/dev/null; then ` +
+    `tmux new-window -P -F ${qFmt} -t ${qExact}${extraStr}; ` +
+    `else tmux new-session -d -P -F ${qFmt} -s ${qSess}${extraStr}; fi`
+  );
+}
+
+/**
+ * Builds the safely quoted remote command that inspects the target window,
+ * unzooms it if `window_zoomed_flag` is set, and lists real pane coordinates.
+ */
+export function buildRemoteInspectAndUnzoomWindowCommand(windowTarget: string): string {
+  validateNoControlChars(windowTarget, 'windowTarget');
+  const qTarget = shellQuote(windowTarget);
+  const qMetaFmt = shellQuote(TMUX_WINDOW_META_FORMAT);
+  const qLayoutFmt = shellQuote(TMUX_WINDOW_PANES_LAYOUT_FORMAT);
+  return (
+    `meta=$(tmux display-message -p -t ${qTarget} ${qMetaFmt}) && ` +
+    `wid=$(printf '%s' "$meta" | cut -f1) && ` +
+    `z=$(printf '%s' "$meta" | cut -f4) && ` +
+    `if [ "$z" = "1" ]; then tmux resize-pane -Z -t "$wid"; fi && ` +
+    `tmux list-panes -t "$wid" -F ${qLayoutFmt}`
+  );
+}
+
+/**
+ * Builds the safely quoted remote command that runs optional pre-split resizes,
+ * executes `tmux split-window`, applies best-effort vertical rebalancing, and
+ * prints the created pane metadata line to stdout.
+ */
+export function buildRemoteSplitPaneCommand(plan: PaneSplitPlan, opts?: NewPaneOptions): string {
+  validateTmuxPaneId(plan.targetPaneId);
+  const cleanCwd = opts?.cwd?.trim() || undefined;
+  const cleanCmd = opts?.command?.trim() || undefined;
+  if (cleanCwd) validateNoControlChars(cleanCwd, 'cwd');
+  if (cleanCmd) validateNoControlChars(cleanCmd, 'command');
+
+  const preParts = plan.preSplitResize.map((step) => {
+    validateTmuxPaneId(step.paneId);
+    const h = Math.max(1, Math.floor(step.targetHeight));
+    return `tmux resize-pane -t ${shellQuote(step.paneId)} -y ${h} >/dev/null 2>&1 || true`;
+  });
+
+  const splitParts = ['tmux', 'split-window', plan.direction === 'h' ? '-h' : '-v'];
+  if (plan.fullWindow) splitParts.push('-f');
+  splitParts.push(
+    '-P',
+    '-F',
+    shellQuote(TMUX_CREATED_PANE_FORMAT),
+    '-t',
+    shellQuote(plan.targetPaneId)
+  );
+  if (cleanCwd) splitParts.push('-c', shellQuoteRemotePath(cleanCwd));
+  if (cleanCmd) splitParts.push('--', shellQuote(cleanCmd));
+
+  const rebalParts = plan.rebalance.map((step) => {
+    validateTmuxPaneId(step.paneId);
+    const h = Math.max(1, Math.floor(step.targetHeight));
+    return `tmux resize-pane -t ${shellQuote(step.paneId)} -y ${h} >/dev/null 2>&1 || true`;
+  });
+
+  const prePrefix = preParts.length > 0 ? `{ ${preParts.join('; ')}; }; ` : '';
+  const rebalPrefix = rebalParts.length > 0 ? `${rebalParts.join('; ')}; ` : '';
+  return `${prePrefix}out=$(${splitParts.join(' ')}) && { ${rebalPrefix}printf '%s\\n' "$out"; }`;
 }
 
 export class SshTmuxDriver implements HostDriver {
@@ -281,8 +412,12 @@ export class SshTmuxDriver implements HostDriver {
     } catch (err) {
       const e = err as ExecError;
       const errText = `${e.stderr ?? ''} ${e.message ?? ''}`.trim();
-      // Exit code 1 from remote tmux when no server is running (as opposed to SSH exit code 255)
-      if (e.code !== 255 && isTmuxNoServerError(errText)) {
+      // Exit code 1 from remote tmux when no server is running, or exit code 127 when tmux is not installed
+      // (as opposed to SSH transport exit code 255) — keep host connected so remote standalone agents still work.
+      if (
+        e.code !== 255 &&
+        (isTmuxNoServerError(errText) || /tmux:.*(?:not found|no such file)/i.test(errText))
+      ) {
         this.status = {
           connectionState: 'connected',
           latencyMs: Math.max(0, Date.now() - startedAt),
@@ -547,18 +682,55 @@ export class SshTmuxDriver implements HostDriver {
   }
 
   public async newWindow(sessionName: string, opts?: NewWindowOptions): Promise<void> {
-    validateTmuxSessionName(sessionName);
-    const parts = ['tmux', 'new-window', '-t', shellQuote(sessionName.trim())];
-    if (opts?.windowName?.trim()) {
-      parts.push('-n', shellQuote(opts.windowName.trim()));
+    await this.createWindow(sessionName, opts);
+  }
+
+  public async createWindow(
+    sessionName: string,
+    opts?: NewWindowOptions
+  ): Promise<CreatedTmuxPane> {
+    const cmd = buildRemoteCreateWindowCommand(sessionName, opts);
+    const stdout = await this.execRemote(cmd, 10_000);
+    return parseCreatedPaneOutput(stdout);
+  }
+
+  public async createPaneInWindow(
+    target: NewPaneTarget,
+    opts?: NewPaneOptions
+  ): Promise<CreatedTmuxPane> {
+    validateTmuxSessionName(target.sessionName);
+    const cleanSession = target.sessionName.trim();
+
+    let windowTarget: string;
+    if (target.windowId?.trim()) {
+      const wid = target.windowId.trim();
+      validateTmuxWindowId(wid);
+      windowTarget = wid;
+    } else if (
+      typeof target.windowIndex === 'number' &&
+      Number.isInteger(target.windowIndex) &&
+      target.windowIndex >= 0
+    ) {
+      windowTarget = `=${cleanSession}:${target.windowIndex}`;
+    } else {
+      throw new Error('Either windowId or windowIndex is required when creating a pane');
     }
-    if (opts?.cwd?.trim()) {
-      parts.push('-c', shellQuote(opts.cwd.trim()));
-    }
-    if (opts?.command?.trim()) {
-      parts.push(shellQuote(opts.command.trim()));
-    }
-    await this.execRemote(parts.join(' '), 8000);
+
+    const inspectCmd = buildRemoteInspectAndUnzoomWindowCommand(windowTarget);
+    const layoutRaw = await this.execRemote(inspectCmd, 8000);
+    const panes = parsePaneGeometries(layoutRaw);
+    const plan = planNextPaneSplit(panes);
+
+    const splitCmd = buildRemoteSplitPaneCommand(plan, opts);
+    const createdRaw = await this.execRemote(splitCmd, 10_000);
+    return parseCreatedPaneOutput(createdRaw);
+  }
+
+  public async listPaths(query: string, limit?: number): Promise<HostPathsResponse> {
+    validateNoControlChars(query, 'query');
+    const cmd = buildRemoteListPathsCommand(query, limit);
+    const stdout = await this.execRemote(cmd, 5000);
+    return parseRemoteListPathsOutput(stdout, query);
   }
 
   public async renameSession(oldName: string, newName: string): Promise<void> {
@@ -664,15 +836,11 @@ export class SshTmuxDriver implements HostDriver {
       'PRES_RE = re.compile(r"/presence/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\.lock$", re.I)',
       'def resolve_pid(root_pid):',
       '  vis, q = set(), [(root_pid, 0)]',
+      '  cmd_fallback = None',
       '  while q and len(vis) < 32:',
       '    p, d = q.pop(0)',
       '    if p in vis: continue',
       '    vis.add(p)',
-      '    try:',
-      '      cmd = open(f"/proc/{p}/cmdline", "rb").read().replace(b"\\x00", b" ").decode("utf-8", "ignore").strip()',
-      '      m = CONV_RE.search(cmd)',
-      '      if m: return m.group(1).lower()',
-      '    except Exception: pass',
       '    try:',
       '      for fd in os.listdir(f"/proc/{p}/fd"):',
       '        try:',
@@ -681,6 +849,12 @@ export class SshTmuxDriver implements HostDriver {
       '          if m: return m.group(1).lower()',
       '        except Exception: pass',
       '    except Exception: pass',
+      '    if cmd_fallback is None:',
+      '      try:',
+      '        cmd = open(f"/proc/{p}/cmdline", "rb").read().replace(b"\\x00", b" ").decode("utf-8", "ignore").strip()',
+      '        m = CONV_RE.search(cmd)',
+      '        if m: cmd_fallback = m.group(1).lower()',
+      '      except Exception: pass',
       '    if d < 4:',
       '      try:',
       '        for tid in os.listdir(f"/proc/{p}/task"):',
@@ -690,7 +864,7 @@ export class SshTmuxDriver implements HostDriver {
       '              if cp > 0 and cp not in vis: q.append((cp, d + 1))',
       '          except Exception: pass',
       '      except Exception: pass',
-      '  return None',
+      '  return cmd_fallback',
       'pid_map = {}',
       'for pv in pids:',
       '  rcid = resolve_pid(pv)',
@@ -774,7 +948,7 @@ export class SshTmuxDriver implements HostDriver {
       'try:',
       '  for cid in ids:',
       '    s = query_summary(cid)',
-      '    item = {"title": s[0] if s else None, "status": s[2] if s else "", "notFullyIdle": bool(s[3]) if s else False, "stepCount": int(s[4]) if s else 0, "lastModified": s[5] if s else None, "steps": [], "isGoal": False, "goalTitle": None, "schedule": None, "hasRunningBg": False, "latestReply": None, "latestPrompt": None, "hasReplyForLatestPrompt": False, "latestTool": None, "latestThought": None, "swarm": None}',
+      '    item = {"title": s[0] if s else None, "status": s[2] if s else "", "notFullyIdle": bool(s[3]) if s else False, "stepCount": int(s[4]) if s else 0, "lastModified": s[5] if s else None, "steps": [], "isGoal": False, "goalTitle": None, "schedule": None, "hasRunningBg": False, "hasCleanFinalReply": False, "swarmConcluded": False, "latestReply": None, "latestPrompt": None, "hasReplyForLatestPrompt": False, "latestTool": None, "latestThought": None, "swarm": None}',
       '    has_swarm_turn = False',
       '    bdir = find_bdir(cid)',
       '    for fn in ("transcript_full.jsonl", "transcript.jsonl"):',
@@ -860,6 +1034,11 @@ export class SshTmuxDriver implements HostDriver {
       '              if item["schedule"] and not item["schedule"].get("cron"): item["schedule"] = None',
       '          for e in ents[max(scan_start, len(ents)-5):]:',
       '            if e.get("type") == "GENERIC" and str(e.get("status","")).upper() == "RUNNING": item["hasRunningBg"] = True',
+      '          if item["hasReplyForLatestPrompt"] and ridx >= 0 and not item["hasRunningBg"]:',
+      '            rentry = ents[ridx]',
+      '            r_has_tc = isinstance(rentry.get("tool_calls"), list) and len(rentry["tool_calls"]) > 0',
+      '            post_busy = any((isinstance(te.get("tool_calls"), list) and len(te["tool_calls"]) > 0) or (te.get("type") == "GENERIC" and str(te.get("status","")).upper() == "RUNNING") for te in ents[ridx+1:])',
+      '            item["hasCleanFinalReply"] = (not r_has_tc) and (not post_busy)',
       '        except Exception: pass',
       '        break',
       '    mp = os.path.join(bdir, ".system_generated", "swarm", "members.json")',
@@ -909,6 +1088,7 @@ export class SshTmuxDriver implements HostDriver {
       '          except Exception: pass',
       '        engaged = item["notFullyIdle"] or (item["status"] == "CASCADE_RUN_STATUS_RUNNING" and has_swarm_turn)',
       '        now_t = time.time()',
+      '        sact = False',
       '        if len(live_nm) > 0:',
       '          if db_checked > 0:',
       '            sact = (working_nm > 0) or (not concluded and bmt is not None and (now_t - bmt) <= 120 and engaged)',
@@ -916,6 +1096,7 @@ export class SshTmuxDriver implements HostDriver {
       '            sact = (not concluded and bmt is not None and (now_t - bmt) <= 900 and engaged)',
       '          if sact:',
       '            item["swarm"] = {"title": title or "Swarm", "activeWorkers": working_all if working_all > 0 else len(live_nm), "totalWorkers": len(live) if len(live) > 0 else len(ms), "postCount": post_cnt}',
+      '        item["swarmConcluded"] = bool(concluded and not sact)',
       '      except Exception: pass',
       '    out[cid] = item',
       'finally:',
@@ -941,6 +1122,8 @@ export class SshTmuxDriver implements HostDriver {
           goalTitle?: string | null;
           schedule?: { dur?: unknown; cron?: unknown; prompt?: string; createdAt?: string } | null;
           hasRunningBg?: boolean;
+          hasCleanFinalReply?: boolean;
+          swarmConcluded?: boolean;
           latestReply?: { text?: string; createdAt?: string } | null;
           latestPrompt?: string | null;
           hasReplyForLatestPrompt?: boolean;
@@ -999,7 +1182,14 @@ export class SshTmuxDriver implements HostDriver {
         const modMs = rec.lastModified ? Date.parse(rec.lastModified.replace(' ', 'T').replace(/\.(\d{3})\d+/, '.$1')) : NaN;
         const lastModifiedMs = Number.isFinite(modMs) ? modMs : null;
         const isFresh = lastModifiedMs !== null && now - lastModifiedMs <= 60 * 60 * 1000;
-        const isMonitoring = !isRunning && (Boolean(scheduleInfo) || swarmActive || Boolean(rec.hasRunningBg) || Boolean(rec.notFullyIdle && isFresh) || Boolean(rec.isGoal && hasUnfinished && isFresh));
+        const allowNotFullyIdleFallback = !rec.swarmConcluded && !rec.hasCleanFinalReply;
+        const isMonitoring =
+          !isRunning &&
+          (Boolean(scheduleInfo) ||
+            swarmActive ||
+            Boolean(rec.hasRunningBg) ||
+            Boolean(rec.notFullyIdle && allowNotFullyIdleFallback && isFresh) ||
+            Boolean(rec.isGoal && hasUnfinished && isFresh));
 
         let goalProgress: GoalProgress | null = null;
         if (isMonitoring || (isRunning && (rec.isGoal || totalSteps > 0 || swarmActive)) || (totalSteps > 0 && (rec.isGoal || isFresh))) {
@@ -1338,6 +1528,168 @@ export class SshTmuxDriver implements HostDriver {
       this.remoteCodexCache = { fetchedAt: now, key: cacheKey, data: empty };
       return empty;
     }
+  }
+
+  private remoteStandaloneCache: {
+    fetchedAt: number;
+    key: string;
+    sessions: StandaloneAgentSession[];
+  } = {
+    fetchedAt: 0,
+    key: '',
+    sessions: [],
+  };
+
+  private readonly remoteStandaloneByPid = new Map<number, CachedRemoteStandaloneSession>();
+
+  private readonly remoteStandaloneTranscriptCache = new Map<
+    string,
+    { fetchedAt: number; data: StandaloneTranscriptResponse }
+  >();
+
+  /**
+   * Discovers standalone (non-tmux) AI CLI processes running directly in remote SSH bash/zsh,
+   * VS Code Remote SSH, GNU Screen, etc. over the existing SSH ControlMaster (cached 4s).
+   * Strictly deduplicated against remote tmux PIDs and claimed conversation IDs.
+   */
+  public async listRemoteStandaloneAgents(opts?: {
+    tmuxPids?: ReadonlySet<number>;
+    claimedConversationIds?: ReadonlySet<string>;
+  }): Promise<StandaloneAgentSession[]> {
+    const tmuxPidsList = Array.from(opts?.tmuxPids ?? [])
+      .filter((p) => Number.isInteger(p) && p > 0)
+      .sort((a, b) => a - b);
+    const claimedList = Array.from(opts?.claimedConversationIds ?? [])
+      .map((c) => c.trim().toLowerCase())
+      .filter(Boolean)
+      .sort();
+
+    const now = Date.now();
+    const cacheKey = `${tmuxPidsList.join(',')}|${claimedList.join(',')}`;
+    if (
+      this.remoteStandaloneCache.key === cacheKey &&
+      now - this.remoteStandaloneCache.fetchedAt < 4000
+    ) {
+      return this.remoteStandaloneCache.sessions;
+    }
+
+    const cfgArg = JSON.stringify({
+      tmuxPids: tmuxPidsList,
+      claimedConvIds: claimedList,
+    });
+    const cmd = `python3 -c ${shellQuote(REMOTE_STANDALONE_SCAN_SCRIPT)} ${shellQuote(cfgArg)}`;
+
+    try {
+      const stdout = await this.execRemote(cmd, 8000);
+      const payload = JSON.parse(stdout) as RemoteStandaloneScanPayload;
+      const { sessions, cachedByPid } = parseRemoteStandaloneScanOutput(payload, {
+        tmuxPids: opts?.tmuxPids,
+        claimedConversationIds: opts?.claimedConversationIds,
+        now,
+      });
+
+      this.remoteStandaloneByPid.clear();
+      for (const [pid, entry] of cachedByPid.entries()) {
+        this.remoteStandaloneByPid.set(pid, entry);
+      }
+
+      this.remoteStandaloneCache = { fetchedAt: now, key: cacheKey, sessions };
+      return sessions;
+    } catch {
+      // Fail safely (e.g. host without python3 or transient SSH blip) without disrupting tmux polling
+      return this.remoteStandaloneCache.sessions.length > 0 &&
+        now - this.remoteStandaloneCache.fetchedAt < 12_000
+        ? this.remoteStandaloneCache.sessions
+        : [];
+    }
+  }
+
+  /**
+   * Fetches the raw JSONL transcript tail for a remote standalone agent over SSH ControlMaster
+   * and parses it locally using the exact same Agy / Claude / Codex turn parsers.
+   */
+  public async readRemoteStandaloneTranscript(
+    paneKey: string,
+    paneId: string,
+    pane: PaneInfo | null,
+    maxTurns = 40
+  ): Promise<StandaloneTranscriptResponse> {
+    const parsedPid = parseStandalonePaneId(paneId)?.pid ?? null;
+    if (parsedPid === null) {
+      throw new Error(`Invalid standalone paneId: ${paneId}`);
+    }
+
+    const cached = this.remoteStandaloneByPid.get(parsedPid) ?? null;
+    if (!cached && !pane) {
+      throw new Error(`Standalone session not found: ${paneKey}`);
+    }
+
+    const now = Date.now();
+    const cacheKey = `${paneKey}:${maxTurns}`;
+    const prevCached = this.remoteStandaloneTranscriptCache.get(cacheKey);
+    const ttlMs = (cached?.session.isRunning || pane?.status === 'running') ? 1200 : 3000;
+    if (prevCached && now - prevCached.fetchedAt < ttlMs) {
+      return prevCached.data;
+    }
+
+    const agentKind = cached?.session.agentKind ?? pane?.agentKind ?? 'generic_agent';
+    const transcriptSource =
+      cached?.session.meta.transcriptSource ?? pane?.standaloneMeta?.transcriptSource ?? 'none';
+    const conversationId = cached?.session.conversationId ?? pane?.conversationId ?? null;
+    const cwd = cached?.session.cwd ?? pane?.currentPath ?? '';
+    const transcriptPath = cached?.transcriptPath ?? null;
+
+    if (
+      transcriptSource === 'none' &&
+      !transcriptPath &&
+      !conversationId &&
+      agentKind !== 'claude' &&
+      agentKind !== 'codex'
+    ) {
+      return buildRemoteStandaloneTranscriptResponse({
+        paneKey,
+        paneId,
+        cached,
+        pane,
+        payload: { found: false, source: 'none' },
+        maxTurns,
+        now,
+      });
+    }
+
+    const reqArg = JSON.stringify({
+      agentKind,
+      transcriptSource,
+      transcriptPath,
+      conversationId,
+      cwd,
+      maxBytes: 786_432,
+    });
+    const cmd = `python3 -c ${shellQuote(REMOTE_STANDALONE_TRANSCRIPT_SCRIPT)} ${shellQuote(reqArg)}`;
+
+    let payload: RemoteStandaloneTranscriptPayload = { found: false, source: transcriptSource };
+    try {
+      const stdout = await this.execRemote(cmd, 8000);
+      payload = JSON.parse(stdout) as RemoteStandaloneTranscriptPayload;
+    } catch {
+      payload = { found: false, source: transcriptSource };
+    }
+
+    const response = buildRemoteStandaloneTranscriptResponse({
+      paneKey,
+      paneId,
+      cached,
+      pane,
+      payload,
+      maxTurns,
+      now,
+    });
+
+    if (this.remoteStandaloneTranscriptCache.size > 48) {
+      this.remoteStandaloneTranscriptCache.clear();
+    }
+    this.remoteStandaloneTranscriptCache.set(cacheKey, { fetchedAt: now, data: response });
+    return response;
   }
 
   public async killSession(sessionName: string): Promise<void> {

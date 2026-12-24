@@ -68,6 +68,15 @@ export function registerPtyWs(
       return;
     }
 
+    if ((pane.sourceKind ?? 'tmux') !== 'tmux' || !/^%\d+$/.test(parsedKey.paneId)) {
+      safeSend(socket, {
+        type: 'error',
+        message: 'Full window PTY is only supported for tmux panes',
+      });
+      socket.close(4400, 'Unsupported pane source');
+      return;
+    }
+
     const cols = clampDim(request.query?.cols, 120, 20, 400);
     const rows = clampDim(request.query?.rows, 36, 10, 150);
     const sessionRand = crypto.randomBytes(6).toString('hex');

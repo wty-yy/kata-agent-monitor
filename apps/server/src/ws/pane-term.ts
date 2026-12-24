@@ -5,7 +5,6 @@ import {
   MAX_ATOMIC_PASTE_CHARS,
   computePaneTermDelta,
   createPaneTermStateFromFrame,
-  parsePaneKey,
   shouldUseAtomicPaste,
   type ClientPaneTermMessage,
   type PaneTermState,
@@ -75,19 +74,15 @@ export function registerPaneTermWs(
       return;
     }
 
-    const parsedKey = parsePaneKey(paneKey);
-    if (!parsedKey || !/^%\d+$/.test(parsedKey.paneId)) {
-      safeSend(socket, { type: 'error', message: `Invalid paneKey: ${paneKey}` });
-      socket.close(4400, 'Invalid paneKey');
+    const resolved = monitor.getPaneTermStreamDriver(paneKey);
+    if (!resolved.ok) {
+      safeSend(socket, { type: 'error', message: resolved.message });
+      socket.close(resolved.code, resolved.reason);
       return;
     }
 
-    const driver = monitor.getDriver(parsedKey.hostId);
-    if (!driver || !driver.capturePaneFrame || !driver.sendRawInput) {
-      safeSend(socket, { type: 'error', message: `Single-pane stream unavailable for ${parsedKey.hostId}` });
-      socket.close(4404, 'Host driver unavailable');
-      return;
-    }
+    const driver = resolved.driver;
+    const targetPaneId = driver.paneId;
 
     const protocol: 1 | 2 = request.query?.protocol === '2' ? 2 : 1;
     const parsedHistory = Number.parseInt(String(request.query?.historyLines ?? '400'), 10);
@@ -109,7 +104,7 @@ export function registerPaneTermWs(
     let inputSeq = 0;
 
     const emitFrameIfChanged = (
-      frameData: Awaited<ReturnType<NonNullable<typeof driver.capturePaneFrame>>>,
+      frameData: Awaited<ReturnType<typeof driver.capturePaneFrame>>,
       force = false
     ): void => {
       if (closed) return;
@@ -203,33 +198,33 @@ export function registerPaneTermWs(
           paused = false;
           inputSeq += 1;
 
-          let frameData: Awaited<ReturnType<NonNullable<typeof driver.capturePaneFrame>>> | null = null;
+          let frameData: Awaited<ReturnType<typeof driver.capturePaneFrame>> | null = null;
           if (op.kind === 'paste') {
             if (driver.pasteTextAndCapture) {
               frameData = await driver.pasteTextAndCapture(
-                parsedKey.paneId,
+                targetPaneId,
                 op.data,
                 historyLines
               );
             } else if (driver.pasteText) {
-              await driver.pasteText(parsedKey.paneId, op.data);
+              await driver.pasteText(targetPaneId, op.data);
             } else if (driver.sendRawInputAndCapture) {
               frameData = await driver.sendRawInputAndCapture(
-                parsedKey.paneId,
+                targetPaneId,
                 op.data,
                 historyLines
               );
             } else {
-              await driver.sendRawInput!(parsedKey.paneId, op.data);
+              await driver.sendRawInput(targetPaneId, op.data);
             }
           } else if (driver.sendRawInputAndCapture) {
             frameData = await driver.sendRawInputAndCapture(
-              parsedKey.paneId,
+              targetPaneId,
               op.data,
               historyLines
             );
           } else {
-            await driver.sendRawInput!(parsedKey.paneId, op.data);
+            await driver.sendRawInput(targetPaneId, op.data);
           }
 
           if (monitor.getPane(paneKey)?.unread) {
@@ -270,7 +265,7 @@ export function registerPaneTermWs(
       const startSeq = inputSeq;
       inFlight = true;
       try {
-        const frameData = await driver.capturePaneFrame!(parsedKey.paneId, historyLines);
+        const frameData = await driver.capturePaneFrame(targetPaneId, historyLines);
         // Drop stale background poll if newer input/paste was dispatched while this capture was in flight
         if (startSeq !== inputSeq && lastFrameHash !== null) {
           return;
@@ -279,7 +274,7 @@ export function registerPaneTermWs(
       } catch (err) {
         consecutiveErrors++;
         const errMsg = err instanceof Error ? err.message : 'Pane capture failed';
-        if (/can't find pane|no such pane/i.test(errMsg) && !closed) {
+        if (/can't find pane|no such pane|no matching window|window not found/i.test(errMsg) && !closed) {
           safeSend(socket, {
             type: 'closed',
             reason: 'Pane no longer exists',

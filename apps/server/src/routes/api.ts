@@ -80,13 +80,40 @@ const markAllReadSchema = z
   .optional()
   .default({});
 
-const newWindowSchema = z.object({
-  hostId: z.string().trim().min(1),
-  sessionName: z.string().trim().min(1).max(128),
-  windowName: z.string().trim().max(128).optional(),
-  cwd: z.string().trim().max(1024).optional(),
-  command: z.string().trim().max(2048).optional(),
-});
+const newWindowSchema = z
+  .object({
+    hostId: z.string().trim().min(1),
+    sessionName: z.string().trim().min(1).max(128),
+    mode: z.enum(['window', 'pane']).optional(),
+    windowId: z.string().trim().regex(/^@\d+$/, 'Invalid tmux window id').optional(),
+    windowIndex: z.number().int().min(0).max(10_000).optional(),
+    windowName: z.string().trim().max(128).optional(),
+    cwd: z.string().trim().max(1024).optional(),
+    command: z.string().trim().max(2048).optional(),
+  })
+  .superRefine((data, ctx) => {
+    if (data.mode === 'pane' && !data.windowId && data.windowIndex === undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['windowId'],
+        message: 'windowId or windowIndex is required when mode is pane',
+      });
+    }
+    for (const [field, val] of [
+      ['sessionName', data.sessionName],
+      ['windowName', data.windowName],
+      ['cwd', data.cwd],
+      ['command', data.command],
+    ] as const) {
+      if (val && /[\0\r\n]/.test(val)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [field],
+          message: `${field} contains invalid control characters`,
+        });
+      }
+    }
+  });
 
 const renameSessionSchema = z.object({
   hostId: z.string().trim().min(1),
@@ -271,6 +298,38 @@ export function registerApiRoutes(
     return host;
   });
 
+  app.get<{
+    Params: { hostId: string };
+    Querystring: { q?: string; limit?: string };
+  }>('/api/hosts/:hostId/paths', async (request, reply) => {
+    const { hostId } = request.params;
+    const rawQuery = typeof request.query?.q === 'string' ? request.query.q : '';
+    if (rawQuery.length > 512 || /[\0\r\n]/.test(rawQuery)) {
+      return reply.code(400).send({ error: 'Invalid path query' });
+    }
+
+    const limitRaw = request.query?.limit;
+    let limit: number | undefined;
+    if (limitRaw !== undefined && limitRaw !== '') {
+      const parsedLimit = Number.parseInt(limitRaw, 10);
+      if (!Number.isFinite(parsedLimit)) {
+        return reply.code(400).send({ error: 'Invalid limit parameter' });
+      }
+      limit = Math.max(1, Math.min(25, parsedLimit));
+    }
+
+    try {
+      const result = await monitor.listHostPaths(hostId, rawQuery, limit);
+      if (!result) {
+        return reply.code(404).send({ error: 'Host not found' });
+      }
+      reply.header('Cache-Control', 'no-store');
+      return result;
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   // ---- Panes ----
   app.post('/api/panes/mark-all-read', async (request, reply) => {
     const parsed = markAllReadSchema.safeParse(request.body ?? {});
@@ -448,8 +507,27 @@ export function registerApiRoutes(
       return;
     }
     try {
-      await monitor.newWindow(parsed.data);
-      return { ok: true };
+      return await monitor.newWindow({
+        ...parsed.data,
+        mode: parsed.data.mode ?? 'window',
+      });
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/tmux/new-pane', async (request, reply) => {
+    const rawBody =
+      request.body && typeof request.body === 'object' && !Array.isArray(request.body)
+        ? request.body
+        : {};
+    const parsed = newWindowSchema.safeParse({ mode: 'pane', ...rawBody });
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    try {
+      return await monitor.newWindow(parsed.data);
     } catch (err) {
       return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -598,6 +676,43 @@ export function registerApiRoutes(
         return await monitor.openFeishuInTmux(request.params.paneKey, parsed.data);
       } catch (err) {
         return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  );
+
+  // ---- Standalone Non-Tmux Agent Sessions ----
+  app.get<{ Params: { paneKey: string }; Querystring: { maxTurns?: string } }>(
+    '/api/standalone/sessions/:paneKey/transcript',
+    async (request, reply) => {
+      const rawMax = Number.parseInt(request.query?.maxTurns ?? '40', 10);
+      const maxTurns = Number.isFinite(rawMax) ? Math.max(5, Math.min(120, rawMax)) : 40;
+      try {
+        const transcript = await monitor.getStandaloneTranscript(request.params.paneKey, maxTurns);
+        // Hash content excluding volatile `updatedAt` so polling unchanged logs returns 304 Not Modified
+        const contentHashInput = JSON.stringify({
+          paneKey: transcript.paneKey,
+          conversationId: transcript.conversationId,
+          sessionTitle: transcript.sessionTitle,
+          model: transcript.model,
+          cwd: transcript.cwd,
+          agentType: transcript.agentType,
+          totalTurns: transcript.totalTurns,
+          truncated: transcript.truncated,
+          turns: transcript.turns,
+          terminalApp: transcript.terminalApp,
+          terminalLabel: transcript.terminalLabel,
+          pid: transcript.pid,
+          tty: transcript.tty,
+          transcriptSource: transcript.transcriptSource,
+          standaloneMeta: transcript.standaloneMeta,
+        });
+        const etag = weakEtagFromText(contentHashInput);
+        if (checkAndSetEtag(request, reply, etag, 'no-cache')) {
+          return reply.send();
+        }
+        return reply.type('application/json; charset=utf-8').send(JSON.stringify(transcript));
+      } catch (err) {
+        return reply.code(404).send({ error: err instanceof Error ? err.message : String(err) });
       }
     }
   );

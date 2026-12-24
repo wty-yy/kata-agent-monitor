@@ -4,11 +4,13 @@ import type {
   ConversationTranscriptResponse,
   CreateHostRequest,
   HostInfo,
+  HostPathsResponse,
   KillPaneRequest,
   LoginRequest,
   MarkAllReadRequest,
   MonitorSnapshot,
   NewWindowRequest,
+  NewWindowResponse,
   OpenFeishuInTmuxRequest,
   OpenFeishuInTmuxResponse,
   PaneCaptureResponse,
@@ -21,6 +23,7 @@ import type {
   SetPinRequest,
   SetReadRequest,
   SshConfigResponse,
+  StandaloneTranscriptResponse,
   TestWebhookResponse,
   UpdateFeishuSessionRequest,
   UpdateHostRequest,
@@ -142,6 +145,21 @@ export const api = {
     });
   },
 
+  getHostPaths(
+    hostId: string,
+    query = '',
+    options?: { limit?: number; signal?: AbortSignal },
+  ): Promise<HostPathsResponse> {
+    const q = new URLSearchParams();
+    if (query) q.set('q', query);
+    if (options?.limit !== undefined) q.set('limit', String(options.limit));
+    const qs = q.toString();
+    return request<HostPathsResponse>(
+      `/api/hosts/${encodeURIComponent(hostId)}/paths${qs ? `?${qs}` : ''}`,
+      { signal: options?.signal },
+    );
+  },
+
   // Panes
   capturePane(paneKey: string, lines = 300): Promise<PaneCaptureResponse> {
     const q = new URLSearchParams({ lines: String(lines) });
@@ -229,10 +247,17 @@ export const api = {
   },
 
   // Tmux
-  newWindow(body: NewWindowRequest): Promise<{ ok?: boolean }> {
-    return request('/api/tmux/new-window', {
+  newWindow(body: NewWindowRequest): Promise<NewWindowResponse> {
+    return request<NewWindowResponse>('/api/tmux/new-window', {
       method: 'POST',
       body: JSON.stringify(body),
+    });
+  },
+
+  newPane(body: NewWindowRequest): Promise<NewWindowResponse> {
+    return request<NewWindowResponse>('/api/tmux/new-pane', {
+      method: 'POST',
+      body: JSON.stringify({ ...body, mode: 'pane' }),
     });
   },
 
@@ -301,6 +326,14 @@ export const api = {
         method: 'POST',
         body: JSON.stringify(body),
       },
+    );
+  },
+
+  // Standalone non-tmux Agent Transcripts
+  getStandaloneTranscript(paneKey: string, maxTurns = 40): Promise<StandaloneTranscriptResponse> {
+    const q = new URLSearchParams({ maxTurns: String(maxTurns) });
+    return request<StandaloneTranscriptResponse>(
+      `/api/standalone/sessions/${encodeURIComponent(paneKey)}/transcript?${q.toString()}`,
     );
   },
 

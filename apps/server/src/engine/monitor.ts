@@ -7,9 +7,12 @@ import type {
   ConversationTranscriptResponse,
   CreateHostRequest,
   HostInfo,
+  HostPathsResponse,
   HostTree,
   MonitorSnapshot,
+  NewTmuxTargetMode,
   NewWindowRequest,
+  NewWindowResponse,
   OpenFeishuInTmuxRequest,
   OpenFeishuInTmuxResponse,
   PaneCaptureResponse,
@@ -18,17 +21,40 @@ import type {
   RenameSessionRequest,
   SendFeishuMessageResponse,
   SshConfigHost,
+  StandaloneTranscriptResponse,
   TestWebhookResponse,
   UpdateFeishuSessionRequest,
   UpdateHostRequest,
 } from '@agent-monitor/shared';
-import { makePaneKey, parsePaneKey } from '@agent-monitor/shared';
+import {
+  KITTY_SESSION_ID,
+  KITTY_SESSION_NAME,
+  STANDALONE_SESSION_ID,
+  STANDALONE_SESSION_NAME,
+  isKittyPaneId,
+  isStandalonePaneId,
+  isVirtualSessionId,
+  isVirtualSessionName,
+  makePaneKey,
+  parsePaneKey,
+} from '@agent-monitor/shared';
 import type { AppDatabase, StoredHost } from '../db.js';
+import {
+  LocalKittyDriver,
+  type KittyListWindowsOptions,
+  type KittyRawWindow,
+} from '../drivers/local-kitty.js';
 import { LocalTmuxDriver } from '../drivers/local-tmux.js';
 import { parseSshConfig } from '../drivers/ssh-config.js';
 import { SshTmuxDriver } from '../drivers/ssh-tmux.js';
 import { shellQuote } from '../drivers/tmux-parser.js';
-import type { HostDriver, RawTmuxPane } from '../drivers/types.js';
+import type {
+  CaptureResult,
+  HostDriver,
+  PaneFrameResult,
+  PasteImageResult,
+  RawTmuxPane,
+} from '../drivers/types.js';
 import { detectAgent } from '../enrichment/agent-detector.js';
 import { AgyEnricher } from '../enrichment/agy-enricher.js';
 import { ClaudeCodexEnricher } from '../enrichment/claude-codex-enricher.js';
@@ -43,6 +69,11 @@ import {
   isFeishuPaneId,
   resolveFeishuDisplayTitle,
 } from '../enrichment/feishu-agent.js';
+import {
+  StandaloneAgentMonitor,
+  type StandaloneAgentSession,
+  type StandaloneExcludeContext,
+} from '../enrichment/standalone-agent.js';
 import { WebhookDispatcher } from '../webhook.js';
 import {
   assembleSnapshot,
@@ -53,10 +84,73 @@ import {
   type PaneRuntimeState,
 } from './state-machine.js';
 
+export interface KittyDriverLike {
+  listWindows(opts?: KittyListWindowsOptions): Promise<KittyRawWindow[]>;
+  getManagedPids(): Set<number>;
+  getActiveSocketKittyPids(): Set<number>;
+  captureWindow(paneId: string, lines?: number): Promise<CaptureResult>;
+  captureWindowFrame(paneId: string, historyLines?: number): Promise<PaneFrameResult>;
+  sendText(paneId: string, text: string, submit?: boolean): Promise<void>;
+  sendRawInput(paneId: string, data: string): Promise<void>;
+  sendRawInputAndCapture?(
+    paneId: string,
+    data: string,
+    historyLines?: number
+  ): Promise<PaneFrameResult>;
+  pasteText(paneId: string, text: string): Promise<void>;
+  pasteTextAndCapture?(
+    paneId: string,
+    text: string,
+    historyLines?: number
+  ): Promise<PaneFrameResult>;
+  sendKey(paneId: string, tmuxKey: string): Promise<void>;
+  pasteImage?(paneId: string, imageBytes: Buffer, mimeType: string): Promise<PasteImageResult>;
+  closeWindow(paneId: string): Promise<void>;
+  dispose?(): Promise<void>;
+}
+
+export interface StandaloneMonitorLike {
+  listAgents(
+    exclude: StandaloneExcludeContext,
+    agyEnricher?: AgyEnricher
+  ): StandaloneAgentSession[] | Promise<StandaloneAgentSession[]>;
+  readTranscript(
+    paneKey: string,
+    paneId: string,
+    agyEnricher?: AgyEnricher,
+    maxTurns?: number
+  ): StandaloneTranscriptResponse;
+  close?(): void;
+}
+
+export interface PaneTermStreamDriver {
+  readonly isLocal: boolean;
+  readonly paneId: string;
+  capturePaneFrame(paneId: string, historyLines?: number): Promise<PaneFrameResult>;
+  sendRawInput(paneId: string, data: string): Promise<void>;
+  sendRawInputAndCapture?(
+    paneId: string,
+    data: string,
+    historyLines?: number
+  ): Promise<PaneFrameResult>;
+  pasteText?(paneId: string, text: string): Promise<void>;
+  pasteTextAndCapture?(
+    paneId: string,
+    text: string,
+    historyLines?: number
+  ): Promise<PaneFrameResult>;
+}
+
+export type ResolvePaneTermStreamResult =
+  | { ok: true; driver: PaneTermStreamDriver }
+  | { ok: false; code: number; reason: string; message: string };
+
 export interface MonitorEngineOptions {
   db: AppDatabase;
-  dataDir: string;
+  dataDir?: string;
   localDriver?: HostDriver;
+  kittyDriver?: KittyDriverLike | null;
+  standaloneMonitor?: StandaloneMonitorLike | null;
   agyEnricher?: AgyEnricher;
   claudeCodexEnricher?: ClaudeCodexEnricher;
   feishuMonitor?: FeishuAgentMonitor | null;
@@ -99,6 +193,8 @@ export class MonitorEngine extends EventEmitter {
   private readonly db: AppDatabase;
   private readonly sshControlDir: string;
   private readonly localDriver: HostDriver;
+  private readonly kittyDriver: KittyDriverLike | null;
+  private readonly standaloneMonitor: StandaloneMonitorLike | null;
   private readonly sshDrivers = new Map<string, SshTmuxDriver>();
   private readonly agyEnricher: AgyEnricher;
   private readonly claudeCodexEnricher: ClaudeCodexEnricher;
@@ -109,7 +205,7 @@ export class MonitorEngine extends EventEmitter {
   private readonly hostCaches = new Map<string, HostPollCache>();
   private readonly paneRuntime = new Map<string, PaneRuntimeState>();
   private readonly paneByKey = new Map<string, PaneInfo>();
-  private readonly inFlightHosts = new Set<string>();
+  private readonly inFlightHosts = new Map<string, Promise<void>>();
   private readonly subscribedPanes = new Set<string>();
   private readonly zoomChains = new Map<string, Promise<unknown>>();
   private readonly hostBackoff = new Map<string, { failures: number; nextRetryAt: number }>();
@@ -124,7 +220,20 @@ export class MonitorEngine extends EventEmitter {
     this.db = options.db;
     const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'u';
     this.sshControlDir = path.join(os.tmpdir(), `am-ssh-${uid}`);
+    const hasCustomLocalDriver = options.localDriver !== undefined;
     this.localDriver = options.localDriver ?? new LocalTmuxDriver();
+    this.kittyDriver =
+      options.kittyDriver !== undefined
+        ? options.kittyDriver
+        : hasCustomLocalDriver
+          ? null
+          : new LocalKittyDriver();
+    this.standaloneMonitor =
+      options.standaloneMonitor !== undefined
+        ? options.standaloneMonitor
+        : hasCustomLocalDriver
+          ? null
+          : new StandaloneAgentMonitor();
     this.agyEnricher = options.agyEnricher ?? new AgyEnricher();
     this.claudeCodexEnricher = options.claudeCodexEnricher ?? new ClaudeCodexEnricher();
     this.feishuMonitor =
@@ -233,6 +342,8 @@ export class MonitorEngine extends EventEmitter {
     }
     this.agyEnricher.close();
     this.feishuMonitor?.close();
+    this.standaloneMonitor?.close?.();
+    await this.kittyDriver?.dispose?.();
     await this.localDriver.dispose();
     await Promise.all(Array.from(this.sshDrivers.values()).map((d) => d.dispose()));
   }
@@ -279,7 +390,30 @@ export class MonitorEngine extends EventEmitter {
     const driver = this.getDriver(hostId);
     if (!cache || !driver) return;
 
-    this.inFlightHosts.add(hostId);
+    const task = this.executePollHost(hostId, cache, driver);
+    this.inFlightHosts.set(hostId, task);
+    try {
+      await task;
+    } finally {
+      if (this.inFlightHosts.get(hostId) === task) {
+        this.inFlightHosts.delete(hostId);
+      }
+    }
+  }
+
+  private async refreshHostNow(hostId: string): Promise<void> {
+    const existing = this.inFlightHosts.get(hostId);
+    if (existing) {
+      await existing.catch(() => {});
+    }
+    await this.pollHost(hostId);
+  }
+
+  private async executePollHost(
+    hostId: string,
+    cache: HostPollCache,
+    driver: HostDriver
+  ): Promise<void> {
     const prevConnectionState = cache.hostInfo.connectionState;
 
     try {
@@ -349,6 +483,11 @@ export class MonitorEngine extends EventEmitter {
       const rawSessionAttached = new Map<string, boolean>();
       const rawWindowActive = new Map<string, boolean>();
       const pendingEvents: Array<{ event: PaneEventType; pane: PaneInfo; timestamp: number }> = [];
+      const tmuxPids = new Set<number>();
+      const claimedConversationIds = new Set<string>();
+      for (const raw of rawPanes) {
+        if (raw.pid > 0) tmuxPids.add(raw.pid);
+      }
 
       const [remoteAgyResult, remoteCodexMap] =
         !driver.isLocal && driver instanceof SshTmuxDriver
@@ -365,7 +504,6 @@ export class MonitorEngine extends EventEmitter {
                   .filter(
                     (d) =>
                       (d.detection.agentKind === 'agy' || d.detection.agentKind === 'agy2') &&
-                      !d.detection.conversationId &&
                       d.raw.pid > 0
                   )
                   .map((d) => d.raw.pid)
@@ -388,10 +526,13 @@ export class MonitorEngine extends EventEmitter {
         rawWindowActive.set(raw.windowId, raw.windowActive);
 
         const effectiveConversationId =
-          detection.conversationId ??
           (!driver.isLocal && remoteAgyResult
             ? remoteAgyResult.pidToConvId.get(raw.pid) ?? null
-            : null);
+            : null) ?? detection.conversationId;
+
+        if (effectiveConversationId) {
+          claimedConversationIds.add(effectiveConversationId.toLowerCase());
+        }
 
         const native = driver.isLocal
           ? this.getNativeEnrichment(detection.agentKind, effectiveConversationId, raw)
@@ -444,10 +585,174 @@ export class MonitorEngine extends EventEmitter {
         }
       }
 
+      // Append native Kitty remote-control windows under local host (`$kitty` virtual group),
+      // running every window through the same agent detection, enricher, capture, and state machine pipeline.
+      const managedKittyPids = new Set<number>();
+      const activeSocketKittyPids = new Set<number>();
+
+      if (driver.isLocal && this.kittyDriver) {
+        try {
+          const monitoredSshTargets = new Set<string>();
+          for (const h of this.db.listRemoteHosts()) {
+            if (!h.enabled) continue;
+            if (h.sshHost?.trim()) monitoredSshTargets.add(h.sshHost.trim().toLowerCase());
+            if (h.name?.trim()) monitoredSshTargets.add(h.name.trim().toLowerCase());
+            if (h.id?.trim()) monitoredSshTargets.add(h.id.trim().toLowerCase());
+          }
+          const kittyWindows = await this.kittyDriver.listWindows({
+            tmuxPids,
+            monitoredSshTargets,
+          });
+          for (const pid of this.kittyDriver.getManagedPids()) {
+            if (pid > 0) managedKittyPids.add(pid);
+          }
+          for (const kpid of this.kittyDriver.getActiveSocketKittyPids()) {
+            if (kpid > 0) activeSocketKittyPids.add(kpid);
+          }
+
+          const kittyEntries = kittyWindows.map((kw) => {
+            if (kw.kittyPid > 0) activeSocketKittyPids.add(kw.kittyPid);
+            if (kw.pid > 0) managedKittyPids.add(kw.pid);
+            if (kw.shellPid > 0) managedKittyPids.add(kw.shellPid);
+            for (const fpid of kw.foregroundPids) {
+              if (fpid > 0) managedKittyPids.add(fpid);
+            }
+
+            const raw: RawTmuxPane = {
+              sessionId: KITTY_SESSION_ID,
+              sessionName: KITTY_SESSION_NAME,
+              sessionAttached: true,
+              windowId: `@kitty:${kw.kittyPid}:${kw.tabId}`,
+              windowIndex: kw.tabIndex,
+              windowName: kw.tabTitle || `Tab ${kw.tabIndex}`,
+              windowActive: kw.tabActive,
+              paneId: kw.paneId,
+              paneIndex: kw.paneIndex,
+              width: kw.width,
+              height: kw.height,
+              windowPaneCount: kw.windowPaneCount,
+              windowZoomed: false,
+              active: kw.isActive,
+              dead: false,
+              currentCommand: kw.currentCommand,
+              paneTitle: kw.paneTitle,
+              currentPath: kw.currentPath,
+              pid: kw.pid,
+            };
+
+            const paneKey = makePaneKey(hostId, kw.paneId);
+            const detection = detectAgent(raw, true);
+            if (detection.conversationId) {
+              claimedConversationIds.add(detection.conversationId.toLowerCase());
+            }
+            return { kw, raw, paneKey, detection };
+          });
+
+          const kittyCaptureTargets = kittyEntries.filter(({ paneKey, detection }) => {
+            const persisted = persistedMap.get(paneKey);
+            const runtime = this.paneRuntime.get(paneKey);
+            return (
+              detection.isAgent ||
+              persisted?.pinned === true ||
+              runtime?.pinned === true ||
+              this.subscribedPanes.has(paneKey)
+            );
+          });
+
+          const kittyCaptureMap = new Map<string, string>();
+          await mapWithConcurrency(kittyCaptureTargets, 4, async (item) => {
+            try {
+              const cap = await this.kittyDriver!.captureWindow(item.kw.paneId, 160);
+              kittyCaptureMap.set(item.paneKey, cap.plain);
+            } catch {
+              // Kitty window may have closed mid-poll
+            }
+          });
+
+          if (kittyEntries.length > 0) {
+            rawSessionAttached.set(KITTY_SESSION_ID, true);
+          }
+
+          for (const { kw, raw, paneKey, detection } of kittyEntries) {
+            seenKeys.add(paneKey);
+            rawWindowActive.set(raw.windowId, raw.windowActive);
+
+            const native = this.getNativeEnrichment(
+              detection.agentKind,
+              detection.conversationId,
+              raw
+            );
+            const prevRuntime = this.paneRuntime.get(paneKey) ?? null;
+            const persisted = persistedMap.get(paneKey) ?? null;
+
+            const evaluated = evaluatePaneTransition({
+              hostId,
+              hostName: cache.hostInfo.name,
+              raw,
+              isAgent: detection.isAgent,
+              agentKind: detection.agentKind,
+              conversationId: detection.conversationId,
+              plainCapture: kittyCaptureMap.get(paneKey) ?? null,
+              native,
+              prev: prevRuntime,
+              persisted,
+              isInitialPoll,
+              silenceThresholdMs: this.settings.silenceThresholdMs,
+              now,
+            });
+
+            const enrichedPane: PaneInfo = {
+              ...evaluated.pane,
+              target: `kitty:${kw.tabIndex}.${kw.paneIndex}`,
+              sourceKind: 'kitty',
+              kittyMeta: kw.kittyMeta,
+            };
+
+            this.paneRuntime.set(paneKey, evaluated.runtime);
+            this.paneByKey.set(paneKey, enrichedPane);
+            nextPanes.push(enrichedPane);
+
+            if (evaluated.shouldPersist) {
+              this.db.upsertPaneState(paneKey, {
+                unread: evaluated.runtime.unread,
+                pinned: evaluated.runtime.pinned,
+                customAlias: evaluated.runtime.customAlias,
+                lastCompletedAt: evaluated.runtime.lastCompletedAt,
+                lastReadAt: evaluated.runtime.lastReadAt,
+                latestReply: evaluated.runtime.latestReply,
+              });
+            }
+
+            if (evaluated.emittedEvent) {
+              pendingEvents.push({
+                event: evaluated.emittedEvent,
+                pane: enrichedPane,
+                timestamp: now,
+              });
+            }
+          }
+        } catch (err) {
+          this.logger?.warn(
+            `Kitty driver poll failed: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+
       // Append virtual headless `feishu-agent` sessions under local host (`feishu-agent` group),
       // sorted strictly by most recent completion time descending (with live running/approval turns on top).
+      const feishuPids = new Set<number>();
+      const feishuConversationIds = new Set<string>();
+
       if (driver.isLocal && this.feishuMonitor?.isAvailable()) {
         const allFeishuSessions = this.feishuMonitor.listSessions({ includeAll: true });
+        for (const fsess of allFeishuSessions) {
+          if (fsess.runningPid > 0) feishuPids.add(fsess.runningPid);
+          if (fsess.conversationId) {
+            const lower = fsess.conversationId.toLowerCase();
+            feishuConversationIds.add(lower);
+            claimedConversationIds.add(lower);
+          }
+        }
 
         const enrichedFeishu = allFeishuSessions.map((fsess) => {
           const paneKey = makePaneKey(hostId, fsess.paneId);
@@ -606,6 +911,168 @@ export class MonitorEngine extends EventEmitter {
         });
       }
 
+      // Append standalone non-tmux / non-managed-Kitty terminal agents under BOTH local host
+      // (via local `/proc` StandaloneAgentMonitor) AND remote SSH hosts (via ControlMaster
+      // remote `/proc` discovery for bare SSH bash/zsh, VS Code Remote SSH, GNU Screen, etc.),
+      // deduplicated strictly against tmux, managed Kitty, and feishu-agent processes & conversations.
+      const shouldScanLocalStandalone = driver.isLocal && Boolean(this.standaloneMonitor);
+      const shouldScanRemoteStandalone = !driver.isLocal && driver instanceof SshTmuxDriver;
+
+      if (shouldScanLocalStandalone || shouldScanRemoteStandalone) {
+        try {
+          const standaloneSessions = shouldScanLocalStandalone
+            ? await Promise.resolve(
+                this.standaloneMonitor!.listAgents(
+                  {
+                    tmuxPids,
+                    managedKittyPids,
+                    managedKittySocketPids: activeSocketKittyPids,
+                    feishuPids,
+                    feishuConversationIds,
+                    claimedConversationIds,
+                  },
+                  this.agyEnricher
+                )
+              )
+            : await (driver as SshTmuxDriver).listRemoteStandaloneAgents({
+                tmuxPids,
+                claimedConversationIds,
+              });
+
+          const groupedByApp = new Map<string, StandaloneAgentSession[]>();
+          for (const sess of standaloneSessions) {
+            const appKey = sess.meta.terminalApp || 'terminal';
+            let list = groupedByApp.get(appKey);
+            if (!list) {
+              list = [];
+              groupedByApp.set(appKey, list);
+            }
+            list.push(sess);
+          }
+
+          const sortedApps = Array.from(groupedByApp.keys()).sort((a, b) => a.localeCompare(b));
+          if (sortedApps.length > 0) {
+            rawSessionAttached.set(STANDALONE_SESSION_ID, true);
+          }
+
+          sortedApps.forEach((appKey, appIdx) => {
+            const appSessions = groupedByApp.get(appKey)!;
+            appSessions.sort((a, b) => {
+              const aStart = a.meta.startedAt ?? Number.MAX_SAFE_INTEGER;
+              const bStart = b.meta.startedAt ?? Number.MAX_SAFE_INTEGER;
+              if (aStart !== bStart) return aStart - bStart;
+              return a.pid - b.pid;
+            });
+
+            const windowId = `@standalone:${appKey}`;
+            const windowIndex = appIdx + 1;
+            rawWindowActive.set(windowId, false);
+
+            appSessions.forEach((sess, paneIdx) => {
+              const paneKey = makePaneKey(hostId, sess.paneId);
+              seenKeys.add(paneKey);
+
+              const raw: RawTmuxPane = {
+                sessionId: STANDALONE_SESSION_ID,
+                sessionName: STANDALONE_SESSION_NAME,
+                sessionAttached: true,
+                windowId,
+                windowIndex,
+                windowName: appKey,
+                windowActive: false,
+                paneId: sess.paneId,
+                paneIndex: paneIdx + 1,
+                width: 120,
+                height: 40,
+                windowPaneCount: appSessions.length,
+                windowZoomed: false,
+                active: false,
+                dead: false,
+                currentCommand: sess.currentCommand,
+                paneTitle: sess.sessionTitle || `${sess.meta.terminalLabel} · ${sess.agentKind}`,
+                currentPath: sess.cwd,
+                pid: sess.pid,
+              };
+
+              const native: NativeEnrichmentSignal = {
+                conversationTitle: sess.sessionTitle,
+                status: sess.isRunning ? 'CASCADE_RUN_STATUS_RUNNING' : 'CASCADE_RUN_STATUS_IDLE',
+                stepCount: sess.stepCount,
+                isRunning: sess.isRunning,
+                isMonitoring: sess.isMonitoring,
+                waitingForUser: sess.waitingForUser,
+                promptHint: sess.promptHint,
+                latestReply: sess.latestReply,
+                latestPrompt: sess.latestPrompt,
+                hasReplyForLatestPrompt: sess.isRunning ? false : sess.hasReplyForLatestPrompt,
+                currentProgress: sess.currentProgress,
+                goalProgress: sess.goalProgress,
+                lastModifiedMs:
+                  Math.max(
+                    sess.latestReply?.capturedAt ?? 0,
+                    sess.lastModifiedMs ?? 0,
+                    sess.meta.startedAt ?? 0
+                  ) || sess.lastModifiedMs,
+                source: 'native',
+              };
+
+              const prevRuntime = this.paneRuntime.get(paneKey) ?? null;
+              const persisted = persistedMap.get(paneKey) ?? null;
+
+              const evaluated = evaluatePaneTransition({
+                hostId,
+                hostName: cache.hostInfo.name,
+                raw,
+                isAgent: true,
+                agentKind: sess.agentKind,
+                conversationId: sess.conversationId,
+                plainCapture: null,
+                native,
+                prev: prevRuntime,
+                persisted,
+                isInitialPoll,
+                silenceThresholdMs: this.settings.silenceThresholdMs,
+                now,
+              });
+
+              const enrichedPane: PaneInfo = {
+                ...evaluated.pane,
+                target: `standalone:${appKey}#${paneIdx + 1}`,
+                sourceKind: 'standalone',
+                standaloneMeta: sess.meta,
+              };
+
+              this.paneRuntime.set(paneKey, evaluated.runtime);
+              this.paneByKey.set(paneKey, enrichedPane);
+              nextPanes.push(enrichedPane);
+
+              if (evaluated.shouldPersist) {
+                this.db.upsertPaneState(paneKey, {
+                  unread: evaluated.runtime.unread,
+                  pinned: evaluated.runtime.pinned,
+                  customAlias: evaluated.runtime.customAlias,
+                  lastCompletedAt: evaluated.runtime.lastCompletedAt,
+                  lastReadAt: evaluated.runtime.lastReadAt,
+                  latestReply: evaluated.runtime.latestReply,
+                });
+              }
+
+              if (evaluated.emittedEvent) {
+                pendingEvents.push({
+                  event: evaluated.emittedEvent,
+                  pane: enrichedPane,
+                  timestamp: now,
+                });
+              }
+            });
+          });
+        } catch (err) {
+          this.logger?.warn(
+            `Standalone agent monitor poll failed: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+
       // Detect removed panes on this host
       for (const oldPane of cache.panes) {
         if (!seenKeys.has(oldPane.key)) {
@@ -666,8 +1133,6 @@ export class MonitorEngine extends EventEmitter {
       if (cache.hostInfo.connectionState !== prevConnectionState) {
         this.emit('host_status', cache.hostInfo);
       }
-    } finally {
-      this.inFlightHosts.delete(hostId);
     }
   }
 
@@ -775,6 +1240,98 @@ export class MonitorEngine extends EventEmitter {
     return this.sshDrivers.get(hostId) ?? null;
   }
 
+  public getKittyDriver(): KittyDriverLike | null {
+    return this.kittyDriver;
+  }
+
+  public getPaneTermStreamDriver(paneKey: string): ResolvePaneTermStreamResult {
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed) {
+      return {
+        ok: false,
+        code: 4400,
+        reason: 'Invalid paneKey',
+        message: `Invalid paneKey: ${paneKey}`,
+      };
+    }
+
+    if (parsed.hostId === 'local' && isKittyPaneId(parsed.paneId)) {
+      const kitty = this.kittyDriver;
+      if (!kitty) {
+        return {
+          ok: false,
+          code: 4404,
+          reason: 'Kitty driver unavailable',
+          message: 'Kitty remote-control driver is unavailable',
+        };
+      }
+      return {
+        ok: true,
+        driver: {
+          isLocal: true,
+          paneId: parsed.paneId,
+          capturePaneFrame: (paneId, historyLines) => kitty.captureWindowFrame(paneId, historyLines),
+          sendRawInput: (paneId, data) => kitty.sendRawInput(paneId, data),
+          sendRawInputAndCapture: kitty.sendRawInputAndCapture
+            ? (paneId, data, historyLines) => kitty.sendRawInputAndCapture!(paneId, data, historyLines)
+            : undefined,
+          pasteText: (paneId, text) => kitty.pasteText(paneId, text),
+          pasteTextAndCapture: kitty.pasteTextAndCapture
+            ? (paneId, text, historyLines) => kitty.pasteTextAndCapture!(paneId, text, historyLines)
+            : undefined,
+        },
+      };
+    }
+
+    if (
+      isStandalonePaneId(parsed.paneId) ||
+      (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId))
+    ) {
+      return {
+        ok: false,
+        code: 4400,
+        reason: 'Unsupported pane source',
+        message: `Single-pane terminal stream is unsupported for ${paneKey}`,
+      };
+    }
+
+    if (!/^%\d+$/.test(parsed.paneId)) {
+      return {
+        ok: false,
+        code: 4400,
+        reason: 'Invalid paneKey',
+        message: `Invalid paneKey: ${paneKey}`,
+      };
+    }
+
+    const driver = this.getDriver(parsed.hostId);
+    if (!driver || !driver.capturePaneFrame || !driver.sendRawInput) {
+      return {
+        ok: false,
+        code: 4404,
+        reason: 'Host driver unavailable',
+        message: `Single-pane stream unavailable for ${parsed.hostId}`,
+      };
+    }
+
+    return {
+      ok: true,
+      driver: {
+        isLocal: driver.isLocal,
+        paneId: parsed.paneId,
+        capturePaneFrame: (paneId, historyLines) => driver.capturePaneFrame!(paneId, historyLines),
+        sendRawInput: (paneId, data) => driver.sendRawInput!(paneId, data),
+        sendRawInputAndCapture: driver.sendRawInputAndCapture
+          ? (paneId, data, historyLines) => driver.sendRawInputAndCapture!(paneId, data, historyLines)
+          : undefined,
+        pasteText: driver.pasteText ? (paneId, text) => driver.pasteText!(paneId, text) : undefined,
+        pasteTextAndCapture: driver.pasteTextAndCapture
+          ? (paneId, text, historyLines) => driver.pasteTextAndCapture!(paneId, text, historyLines)
+          : undefined,
+      },
+    };
+  }
+
   public getSshDriver(hostId: string): SshTmuxDriver | null {
     return this.sshDrivers.get(hostId) ?? null;
   }
@@ -786,9 +1343,37 @@ export class MonitorEngine extends EventEmitter {
 
   // ---- Pane Operations ----
 
+  private isLocalKittyPane(hostId: string, paneId: string): boolean {
+    return hostId === 'local' && isKittyPaneId(paneId);
+  }
+
+  private isStandalonePane(paneId: string): boolean {
+    return isStandalonePaneId(paneId);
+  }
+
   public async capturePane(paneKey: string, lines = 300): Promise<PaneCaptureResponse> {
     const parsed = parsePaneKey(paneKey);
     if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
+    if (this.isStandalonePane(parsed.paneId)) {
+      throw new Error('独立终端不支持终端截屏，请使用结构化对话记录接口');
+    }
+    if (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId)) {
+      throw new Error('飞书会话不支持终端截屏，请使用对话记录接口');
+    }
+    if (this.isLocalKittyPane(parsed.hostId, parsed.paneId)) {
+      if (!this.kittyDriver) throw new Error('Kitty remote-control driver unavailable');
+      const result = await this.kittyDriver.captureWindow(parsed.paneId, lines);
+      const pane = this.paneByKey.get(paneKey);
+      return {
+        paneKey,
+        ansi: result.ansi,
+        plain: result.plain,
+        width: pane?.width ?? 80,
+        height: pane?.height ?? 24,
+        capturedAt: Date.now(),
+      };
+    }
+
     const driver = this.getDriver(parsed.hostId);
     if (!driver) throw new Error(`Unknown host: ${parsed.hostId}`);
 
@@ -804,11 +1389,33 @@ export class MonitorEngine extends EventEmitter {
     };
   }
 
+  public async capturePaneFrame(paneKey: string, historyLines = 400): Promise<PaneFrameResult> {
+    const resolved = this.getPaneTermStreamDriver(paneKey);
+    if (!resolved.ok) {
+      throw new Error(resolved.message);
+    }
+    return resolved.driver.capturePaneFrame(resolved.driver.paneId, historyLines);
+  }
+
   public async sendText(paneKey: string, text: string, submit = true): Promise<void> {
     const parsed = parsePaneKey(paneKey);
     if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
+    if (this.isStandalonePane(parsed.paneId)) {
+      throw new Error('独立终端仅支持只读监控，暂不支持直接发送输入');
+    }
     if (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId)) {
       await this.sendFeishuMessage(paneKey, text);
+      return;
+    }
+    if (this.isLocalKittyPane(parsed.hostId, parsed.paneId)) {
+      if (!this.kittyDriver) throw new Error('Kitty remote-control driver unavailable');
+      await this.kittyDriver.sendText(parsed.paneId, text, submit);
+      if (this.paneByKey.has(paneKey)) {
+        this.setPaneRead(paneKey, false);
+      }
+      setTimeout(() => {
+        void this.pollHost('local');
+      }, 250);
       return;
     }
     const driver = this.getDriver(parsed.hostId);
@@ -822,6 +1429,58 @@ export class MonitorEngine extends EventEmitter {
     setTimeout(() => {
       void this.pollHost(parsed.hostId);
     }, 250);
+  }
+
+  public async sendRawInput(paneKey: string, data: string): Promise<void> {
+    const resolved = this.getPaneTermStreamDriver(paneKey);
+    if (!resolved.ok) {
+      throw new Error(resolved.message);
+    }
+    await resolved.driver.sendRawInput(resolved.driver.paneId, data);
+    if (this.paneByKey.has(paneKey)) {
+      this.setPaneRead(paneKey, false);
+    }
+  }
+
+  public async pasteText(paneKey: string, text: string): Promise<void> {
+    const resolved = this.getPaneTermStreamDriver(paneKey);
+    if (!resolved.ok) {
+      throw new Error(resolved.message);
+    }
+    if (resolved.driver.pasteText) {
+      await resolved.driver.pasteText(resolved.driver.paneId, text);
+    } else {
+      await resolved.driver.sendRawInput(resolved.driver.paneId, text);
+    }
+    if (this.paneByKey.has(paneKey)) {
+      this.setPaneRead(paneKey, false);
+    }
+  }
+
+  public async getStandaloneTranscript(
+    paneKey: string,
+    maxTurns = 40
+  ): Promise<StandaloneTranscriptResponse> {
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed || !isStandalonePaneId(parsed.paneId)) {
+      throw new Error(`Invalid standalone session paneKey: ${paneKey}`);
+    }
+    if (parsed.hostId === 'local') {
+      if (!this.standaloneMonitor) {
+        throw new Error('Standalone agent monitor unavailable');
+      }
+      return this.standaloneMonitor.readTranscript(paneKey, parsed.paneId, this.agyEnricher, maxTurns);
+    }
+    const sshDriver = this.sshDrivers.get(parsed.hostId);
+    if (!sshDriver) {
+      throw new Error(`Unknown remote host for standalone session: ${parsed.hostId}`);
+    }
+    return sshDriver.readRemoteStandaloneTranscript(
+      paneKey,
+      parsed.paneId,
+      this.paneByKey.get(paneKey) ?? null,
+      maxTurns
+    );
   }
 
   public getFeishuTranscript(paneKey: string, maxTurns = 40): ConversationTranscriptResponse {
@@ -871,7 +1530,7 @@ export class MonitorEngine extends EventEmitter {
     // If this conversation is already open in a live local tmux pane, route directly to that tmux pane
     if (session.conversationId) {
       const liveTmuxPane = (this.hostCaches.get('local')?.panes ?? []).find(
-        (p) => p.sourceKind !== 'feishu' && p.conversationId === session.conversationId
+        (p) => (p.sourceKind ?? 'tmux') === 'tmux' && p.conversationId === session.conversationId
       );
       if (liveTmuxPane) {
         const tmuxParsed = parsePaneKey(liveTmuxPane.key);
@@ -912,6 +1571,10 @@ export class MonitorEngine extends EventEmitter {
     if (!parsed || parsed.hostId !== 'local' || !isFeishuPaneId(parsed.paneId)) {
       throw new Error(`Invalid Feishu session paneKey: ${paneKey}`);
     }
+    const targetSession = opts.sessionName?.trim() || 'feishu';
+    if (isVirtualSessionId(targetSession) || isVirtualSessionName(targetSession)) {
+      throw new Error(`${targetSession} 虚拟分组不能作为 tmux 目标会话`);
+    }
     if (!this.feishuMonitor) {
       throw new Error('Feishu Agent monitor unavailable');
     }
@@ -923,7 +1586,7 @@ export class MonitorEngine extends EventEmitter {
 
     if (session.conversationId) {
       const existing = (this.hostCaches.get('local')?.panes ?? []).find(
-        (p) => p.sourceKind !== 'feishu' && p.conversationId === session.conversationId
+        (p) => (p.sourceKind ?? 'tmux') === 'tmux' && p.conversationId === session.conversationId
       );
       if (existing) {
         return {
@@ -949,7 +1612,6 @@ export class MonitorEngine extends EventEmitter {
       cmdParts.push('--model', shellQuote(session.meta.modelOverride));
     }
 
-    const targetSession = opts.sessionName?.trim() || 'feishu';
     const cwd = fs.existsSync(session.workspacePath) ? session.workspacePath : os.homedir();
     const rawPane = this.paneByKey.get(paneKey);
     const defaultWinName = (
@@ -981,12 +1643,19 @@ export class MonitorEngine extends EventEmitter {
   }
 
   public async renameSession(req: RenameSessionRequest): Promise<void> {
+    const targetName = req.sessionName.trim();
+    if (targetName === FEISHU_SESSION_NAME || targetName === FEISHU_SESSION_ID) {
+      throw new Error('feishu-agent 虚拟分组不支持改名，请在具体对话内修改 Session 配置');
+    }
+    if (targetName === KITTY_SESSION_NAME || targetName === KITTY_SESSION_ID) {
+      throw new Error('kitty 虚拟分组不支持 tmux 会话改名');
+    }
+    if (targetName === STANDALONE_SESSION_NAME || targetName === STANDALONE_SESSION_ID) {
+      throw new Error('standalone 虚拟分组不支持 tmux 会话改名');
+    }
     const driver = this.getDriver(req.hostId);
     if (!driver || !driver.renameSession) {
       throw new Error(`Session rename unsupported for host: ${req.hostId}`);
-    }
-    if (req.sessionName === FEISHU_SESSION_NAME) {
-      throw new Error('feishu-agent 虚拟分组不支持改名，请在具体对话内修改 Session 配置');
     }
     await driver.renameSession(req.sessionName, req.newSessionName);
     await this.pollHost(req.hostId);
@@ -995,6 +1664,20 @@ export class MonitorEngine extends EventEmitter {
   public async sendKey(paneKey: string, key: string): Promise<void> {
     const parsed = parsePaneKey(paneKey);
     if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
+    if (this.isStandalonePane(parsed.paneId)) {
+      throw new Error('独立终端仅支持只读监控，暂不支持发送按键');
+    }
+    if (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId)) {
+      throw new Error('飞书会话不支持发送终端按键');
+    }
+    if (this.isLocalKittyPane(parsed.hostId, parsed.paneId)) {
+      if (!this.kittyDriver) throw new Error('Kitty remote-control driver unavailable');
+      await this.kittyDriver.sendKey(parsed.paneId, key);
+      setTimeout(() => {
+        void this.pollHost('local');
+      }, 250);
+      return;
+    }
     const driver = this.getDriver(parsed.hostId);
     if (!driver) throw new Error(`Unknown host: ${parsed.hostId}`);
 
@@ -1011,6 +1694,25 @@ export class MonitorEngine extends EventEmitter {
   ): Promise<{ mode: 'clipboard' | 'path'; path: string }> {
     const parsed = parsePaneKey(paneKey);
     if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
+    if (this.isStandalonePane(parsed.paneId)) {
+      throw new Error('独立终端仅支持只读监控，暂不支持粘贴图片');
+    }
+    if (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId)) {
+      throw new Error('飞书会话请使用专用图片上传接口');
+    }
+    if (this.isLocalKittyPane(parsed.hostId, parsed.paneId)) {
+      if (!this.kittyDriver || !this.kittyDriver.pasteImage) {
+        throw new Error('Image paste unsupported for Kitty windows');
+      }
+      const res = await this.kittyDriver.pasteImage(parsed.paneId, imageBytes, mimeType);
+      if (this.paneByKey.has(paneKey)) {
+        this.setPaneRead(paneKey, false);
+      }
+      setTimeout(() => {
+        void this.pollHost('local');
+      }, 250);
+      return res;
+    }
     const driver = this.getDriver(parsed.hostId);
     if (!driver || !driver.pasteImage) {
       throw new Error(`Image paste unsupported for host: ${parsed.hostId}`);
@@ -1032,6 +1734,13 @@ export class MonitorEngine extends EventEmitter {
   ): Promise<{ changed: boolean; zoomed: boolean }> {
     const parsed = parsePaneKey(paneKey);
     if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
+    if (
+      this.isLocalKittyPane(parsed.hostId, parsed.paneId) ||
+      this.isStandalonePane(parsed.paneId) ||
+      (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId))
+    ) {
+      throw new Error('仅 tmux 窗格支持缩放操作');
+    }
     const driver = this.getDriver(parsed.hostId);
     if (!driver) throw new Error(`Zoom unsupported for host: ${parsed.hostId}`);
 
@@ -1077,6 +1786,7 @@ export class MonitorEngine extends EventEmitter {
     if (!pane || !runtime) return null;
 
     runtime.unread = unread;
+    runtime.savedUnreadBeforeActive = false;
     runtime.lastReadAt = lastReadAt;
     if (!unread && runtime.status === 'completed') {
       runtime.status = 'idle';
@@ -1137,6 +1847,7 @@ export class MonitorEngine extends EventEmitter {
       const runtime = this.paneRuntime.get(paneKey);
       if (runtime) {
         runtime.unread = false;
+        runtime.savedUnreadBeforeActive = false;
         runtime.lastReadAt = now;
         if (runtime.status === 'completed') {
           runtime.status = 'idle';
@@ -1165,22 +1876,121 @@ export class MonitorEngine extends EventEmitter {
     return Math.max(dbCount, changed);
   }
 
-  public async newWindow(req: NewWindowRequest): Promise<void> {
+  public async newWindow(req: NewWindowRequest): Promise<NewWindowResponse> {
     const driver = this.getDriver(req.hostId);
     if (!driver) throw new Error(`Unknown host: ${req.hostId}`);
-    await driver.newWindow(req.sessionName, {
-      windowName: req.windowName,
-      cwd: req.cwd,
-      command: req.command,
-    });
-    setTimeout(() => {
-      void this.pollHost(req.hostId);
-    }, 300);
+
+    const mode: NewTmuxTargetMode = req.mode ?? 'window';
+    const targetSession = req.sessionName.trim();
+    if (
+      targetSession === FEISHU_SESSION_NAME ||
+      targetSession === FEISHU_SESSION_ID ||
+      req.windowId === FEISHU_WINDOW_ID
+    ) {
+      throw new Error('feishu-agent 虚拟分组不支持直接创建 tmux 窗口或窗格');
+    }
+    if (
+      targetSession === KITTY_SESSION_NAME ||
+      targetSession === KITTY_SESSION_ID ||
+      req.windowId?.startsWith('@kitty:')
+    ) {
+      throw new Error('kitty 虚拟分组不支持直接创建 tmux 窗口或窗格');
+    }
+    if (
+      targetSession === STANDALONE_SESSION_NAME ||
+      targetSession === STANDALONE_SESSION_ID ||
+      req.windowId?.startsWith('@standalone:')
+    ) {
+      throw new Error('standalone 虚拟分组不支持直接创建 tmux 窗口或窗格');
+    }
+
+    let created: { paneId: string; sessionName: string; windowId: string; windowIndex: number };
+    if (mode === 'pane') {
+      if (!driver.createPaneInWindow) {
+        throw new Error(`Creating panes inside windows is unsupported for host: ${req.hostId}`);
+      }
+      created = await driver.createPaneInWindow(
+        {
+          sessionName: req.sessionName,
+          windowId: req.windowId,
+          windowIndex: req.windowIndex,
+        },
+        {
+          cwd: req.cwd,
+          command: req.command,
+        }
+      );
+    } else if (driver.createWindow) {
+      created = await driver.createWindow(req.sessionName, {
+        windowName: req.windowName,
+        cwd: req.cwd,
+        command: req.command,
+      });
+    } else {
+      await driver.newWindow(req.sessionName, {
+        windowName: req.windowName,
+        cwd: req.cwd,
+        command: req.command,
+      });
+      await this.refreshHostNow(req.hostId);
+      const fallbackPane = (this.hostCaches.get(req.hostId)?.panes ?? []).find(
+        (p) => p.sessionName === req.sessionName.trim() && (p.sourceKind ?? 'tmux') === 'tmux'
+      );
+      const paneId = fallbackPane?.paneId ?? '%0';
+      return {
+        ok: true,
+        mode,
+        paneId,
+        paneKey: makePaneKey(req.hostId, paneId),
+        sessionName: fallbackPane?.sessionName ?? req.sessionName.trim(),
+        windowId: fallbackPane?.windowId ?? '@0',
+        windowIndex: fallbackPane?.windowIndex ?? 0,
+      };
+    }
+
+    await this.refreshHostNow(req.hostId);
+    const paneKey = makePaneKey(req.hostId, created.paneId);
+    return {
+      ok: true,
+      mode,
+      paneId: created.paneId,
+      paneKey,
+      sessionName: created.sessionName,
+      windowId: created.windowId,
+      windowIndex: created.windowIndex,
+    };
+  }
+
+  public async listHostPaths(
+    hostId: string,
+    query: string,
+    limit?: number
+  ): Promise<HostPathsResponse | null> {
+    const driver = this.getDriver(hostId);
+    if (!driver) return null;
+    if (!driver.listPaths) {
+      throw new Error(`Path autocomplete unsupported for host: ${hostId}`);
+    }
+    return driver.listPaths(query, limit);
   }
 
   public async killPane(paneKey: string): Promise<void> {
     const parsed = parsePaneKey(paneKey);
     if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
+    if (this.isStandalonePane(parsed.paneId)) {
+      throw new Error('独立终端进程为只读监控对象，不支持从监控面板关闭');
+    }
+    if (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId)) {
+      throw new Error('飞书虚拟会话不支持关闭窗格');
+    }
+    if (this.isLocalKittyPane(parsed.hostId, parsed.paneId)) {
+      if (!this.kittyDriver) throw new Error('Kitty remote-control driver unavailable');
+      await this.kittyDriver.closeWindow(parsed.paneId);
+      setTimeout(() => {
+        void this.pollHost('local');
+      }, 250);
+      return;
+    }
     const driver = this.getDriver(parsed.hostId);
     if (!driver) throw new Error(`Unknown host: ${parsed.hostId}`);
 

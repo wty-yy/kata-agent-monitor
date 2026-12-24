@@ -11,6 +11,7 @@ import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import clsx from 'clsx';
 import {
+  AppWindow,
   Check,
   CheckCheck,
   CheckCircle2,
@@ -28,9 +29,13 @@ import {
   Plus,
   Search,
   Server,
+  Terminal,
   X,
 } from 'lucide-react';
 import {
+  KITTY_SESSION_ID,
+  STANDALONE_SESSION_ID,
+  isVirtualSessionId,
   renameSessionInOrder,
   reorderSessionNames,
   sortSessionsByOrder,
@@ -73,6 +78,55 @@ export interface PriorityQueueProps {
 }
 
 type QueueTabKey = 'attention' | 'recent';
+
+type VirtualGroupKind = 'feishu' | 'kitty' | 'standalone';
+
+function getVirtualGroupKind(sessionId: string): VirtualGroupKind | null {
+  if (sessionId === '$feishu-agent') return 'feishu';
+  if (sessionId === KITTY_SESSION_ID) return 'kitty';
+  if (sessionId === STANDALONE_SESSION_ID) return 'standalone';
+  return null;
+}
+
+function PaneSourceTag({ pane }: { pane: PaneInfo }) {
+  const { t } = useI18n();
+  if (pane.sourceKind === 'kitty') {
+    return (
+      <span
+        data-source-tag="kitty"
+        className="inline-flex shrink-0 items-center gap-0.5 rounded border border-[var(--border-running)]/45 bg-[var(--bg-running-tint)]/80 px-1 py-[1px] text-[10px] font-semibold leading-none text-[var(--color-cyan)]"
+      >
+        <Terminal className="h-2.5 w-2.5 shrink-0" />
+        <span>{t('common.kittyTag')}</span>
+      </span>
+    );
+  }
+  if (pane.sourceKind === 'standalone') {
+    const label = pane.standaloneMeta?.terminalLabel || t('common.standaloneTag');
+    return (
+      <span
+        data-source-tag="standalone"
+        className="inline-flex max-w-[116px] shrink-0 items-center gap-0.5 truncate rounded border border-[var(--border-hover)]/75 bg-[var(--bg-surface-2)] px-1 py-[1px] text-[10px] font-medium leading-none text-[var(--text-secondary)]"
+        title={label}
+      >
+        <AppWindow className="h-2.5 w-2.5 shrink-0 opacity-80" />
+        <span className="truncate">{label}</span>
+      </span>
+    );
+  }
+  if (pane.sourceKind === 'feishu') {
+    return (
+      <span
+        data-source-tag="feishu"
+        className="inline-flex shrink-0 items-center gap-0.5 rounded border border-[var(--border-accent)]/35 bg-[var(--bg-accent-tint)] px-1 py-[1px] text-[10px] font-semibold leading-none text-[var(--color-accent)]"
+      >
+        <MessageSquare className="h-2.5 w-2.5 shrink-0" />
+        <span>{t('common.feishuTag')}</span>
+      </span>
+    );
+  }
+  return null;
+}
 
 function resolveQueueBody(
   pane: PaneInfo,
@@ -454,6 +508,7 @@ export function PriorityQueueSection({
                         <div className="mt-1.5 flex items-center justify-between gap-2 pl-4">
                           <div className="flex min-w-0 items-center gap-1.5 tabular-nums">
                             <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+                            <PaneSourceTag pane={pane} />
                             <span className="truncate font-mono-code text-[11px] text-[var(--text-muted)]">
                               {pane.target}
                             </span>
@@ -601,6 +656,7 @@ export function PriorityQueueSection({
                         <div className="mt-1.5 flex items-center justify-between gap-2 pl-[22px]">
                           <div className="flex min-w-0 items-center gap-1.5 tabular-nums">
                             <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+                            <PaneSourceTag pane={pane} />
                             <span className="truncate font-mono-code text-[11px] text-[var(--text-muted)]">
                               {pane.target}
                             </span>
@@ -806,7 +862,7 @@ function findVerticalScrollContainer(node: HTMLElement | null): HTMLElement | nu
 interface ActiveSessionDrag {
   hostId: string;
   sessionName: string;
-  isFeishuGroup: boolean;
+  virtualGroupKind: VirtualGroupKind | null;
   attached: boolean;
   pointerY: number;
   ghostLeft: number;
@@ -828,6 +884,12 @@ export interface HostTreeSectionProps {
   searchQuery: string;
   onSelectPane: (paneKey: string) => void;
   onNewWindow: (hostId: string, sessionName: string) => void;
+  onNewPane?: (
+    hostId: string,
+    sessionName: string,
+    windowId: string,
+    windowIndex: number,
+  ) => void;
   onRenameSession?: (hostId: string, sessionName: string, newSessionName: string) => Promise<void>;
   collapsedSessions?: Record<string, boolean>;
   onToggleSession?: (sessionKey: string) => void;
@@ -841,6 +903,7 @@ export function HostTreeSection({
   searchQuery,
   onSelectPane,
   onNewWindow,
+  onNewPane,
   onRenameSession,
   collapsedSessions: controlledCollapsedSessions,
   onToggleSession: controlledOnToggleSession,
@@ -959,7 +1022,7 @@ export function HostTreeSection({
       meta: {
         hostId: string;
         sessionName: string;
-        isFeishuGroup: boolean;
+        virtualGroupKind: VirtualGroupKind | null;
         attached: boolean;
         canReorder: boolean;
       },
@@ -1034,7 +1097,7 @@ export function HostTreeSection({
         const nextDrag: ActiveSessionDrag = {
           hostId: meta.hostId,
           sessionName: meta.sessionName,
-          isFeishuGroup: meta.isFeishuGroup,
+          virtualGroupKind: meta.virtualGroupKind,
           attached: meta.attached,
           pointerY,
           ghostLeft: headerRect.left,
@@ -1226,7 +1289,8 @@ export function HostTreeSection({
                     );
                     const cardRefKey = `${hostTree.host.id}::${session.sessionName}`;
                     const isSessionCollapsed = Boolean(collapsedSessions[sessionKey]);
-                    const isFeishuGroup = session.sessionId === '$feishu-agent';
+                    const virtualGroupKind = getVirtualGroupKind(session.sessionId);
+                    const isVirtualGroup = isVirtualSessionId(session.sessionId);
                     const isRenamingThis = renamingSessionKey === sessionKey;
                     const canReorder = hostTree.sessions.length > 1 && !isRenamingThis;
                     const isBeingDragged =
@@ -1253,6 +1317,8 @@ export function HostTreeSection({
                           }
                         }}
                         data-session-card={session.sessionName}
+                        data-session-id={session.sessionId}
+                        data-virtual-group={virtualGroupKind ?? undefined}
                         className="relative"
                       >
                         {dropIndicator === 'before' && (
@@ -1281,7 +1347,7 @@ export function HostTreeSection({
                               handleSessionHeaderPointerDown(e, {
                                 hostId: hostTree.host.id,
                                 sessionName: session.sessionName,
-                                isFeishuGroup,
+                                virtualGroupKind,
                                 attached: session.attached,
                                 canReorder,
                               })
@@ -1356,15 +1422,35 @@ export function HostTreeSection({
                                   ) : (
                                     <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
                                   )}
-                                  {isFeishuGroup && (
+                                  {virtualGroupKind === 'feishu' && (
                                     <MessageSquare className="h-3 w-3 shrink-0 text-[var(--color-accent)]" />
+                                  )}
+                                  {virtualGroupKind === 'kitty' && (
+                                    <Terminal className="h-3 w-3 shrink-0 text-[var(--color-cyan)]" />
+                                  )}
+                                  {virtualGroupKind === 'standalone' && (
+                                    <AppWindow className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" />
                                   )}
                                   <span className="truncate font-mono-code text-[12px] font-semibold text-[var(--text-primary)]">
                                     {session.sessionName}
                                   </span>
-                                  {isFeishuGroup ? (
+                                  {virtualGroupKind === 'feishu' ? (
                                     <span className="shrink-0 rounded border border-[var(--border-accent)]/35 bg-[var(--bg-accent-tint)] px-1 py-[1px] text-[9.5px] font-semibold leading-none text-[var(--color-accent)]">
                                       {t('common.feishuTag')}
+                                    </span>
+                                  ) : virtualGroupKind === 'kitty' ? (
+                                    <span
+                                      data-virtual-badge="kitty"
+                                      className="shrink-0 rounded border border-[var(--border-running)]/45 bg-[var(--bg-running-tint)]/80 px-1 py-[1px] text-[9.5px] font-semibold leading-none text-[var(--color-cyan)]"
+                                    >
+                                      {t('common.kittyTag')}
+                                    </span>
+                                  ) : virtualGroupKind === 'standalone' ? (
+                                    <span
+                                      data-virtual-badge="standalone"
+                                      className="shrink-0 rounded border border-[var(--border-panel)] bg-[var(--bg-surface-1)] px-1 py-[1px] text-[9.5px] font-semibold leading-none text-[var(--text-secondary)]"
+                                    >
+                                      {t('common.standaloneTag')}
                                     </span>
                                   ) : (
                                     session.attached && (
@@ -1402,7 +1488,7 @@ export function HostTreeSection({
                                   {sMonitoring}
                                 </span>
                               )}
-                              {!isFeishuGroup && onRenameSession && !isRenamingThis && (
+                              {!isVirtualGroup && onRenameSession && !isRenamingThis && (
                                 <button
                                   type="button"
                                   data-session-no-drag="true"
@@ -1417,12 +1503,13 @@ export function HostTreeSection({
                                   <Edit3 className="h-3 w-3" />
                                 </button>
                               )}
-                              {!isFeishuGroup && (
+                              {!isVirtualGroup && (
                                 <button
                                   type="button"
                                   data-session-no-drag="true"
+                                  data-new-window-btn={session.sessionName}
                                   onClick={() => onNewWindow(hostTree.host.id, session.sessionName)}
-                                  className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] opacity-85 hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] sm:opacity-0 sm:group-hover:opacity-100"
+                                  className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] opacity-85 hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
                                   title={t('tree.newWindowTitle', { name: session.sessionName })}
                                   aria-label={t('tree.newWindowAria', { name: session.sessionName })}
                                 >
@@ -1438,42 +1525,67 @@ export function HostTreeSection({
                               {session.windows.map((win) => {
                                 const winKey = `${sessionKey}::${win.windowId}`;
                                 const isWinCollapsed = Boolean(activeCollapsedWindows[winKey]);
+                                const windowDisplay = `${win.windowIndex}: ${localizeWindowName(win.windowName, locale)}`;
                                 return (
                                   <div key={winKey}>
-                                    <button
-                                      type="button"
-                                      onClick={() => toggleWindow(winKey)}
-                                      className="flex h-7 w-full items-center justify-between gap-1.5 rounded-md px-2 text-left hover:bg-[var(--bg-hover)]"
-                                    >
-                                      <span className="flex min-w-0 items-center gap-1.5">
-                                        {isWinCollapsed ? (
-                                          <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                                        ) : (
-                                          <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
-                                        )}
-                                        <span className="font-mono-code text-[11px] font-medium text-[var(--text-muted)] tabular-nums">
-                                          {win.windowIndex}:
+                                    <div className="group/win flex min-h-[30px] items-center justify-between gap-1 rounded-md px-1 hover:bg-[var(--bg-hover)] sm:min-h-[28px]">
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleWindow(winKey)}
+                                        className="flex min-w-0 flex-1 items-center justify-between gap-1.5 py-1 pr-0.5 pl-1 text-left"
+                                      >
+                                        <span className="flex min-w-0 items-center gap-1.5">
+                                          {isWinCollapsed ? (
+                                            <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                                          ) : (
+                                            <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+                                          )}
+                                          <span className="font-mono-code text-[11px] font-medium text-[var(--text-muted)] tabular-nums">
+                                            {win.windowIndex}:
+                                          </span>
+                                          <span className="truncate text-[12px] font-medium text-[var(--text-secondary)]">
+                                            {localizeWindowName(win.windowName, locale)}
+                                          </span>
                                         </span>
-                                        <span className="truncate text-[12px] font-medium text-[var(--text-secondary)]">
-                                          {localizeWindowName(win.windowName, locale)}
-                                        </span>
-                                      </span>
 
-                                      <span className="flex shrink-0 items-center gap-1 text-[10px] text-[var(--text-muted)] tabular-nums">
-                                        {win.attentionCount > 0 && (
-                                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-attention)]" />
-                                        )}
-                                        {win.unreadCount > 0 && (
-                                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-completed)]" />
-                                        )}
-                                        {(win.monitoringCount ?? 0) > 0 && (
-                                          <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-monitoring)]" />
-                                        )}
-                                        <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px]">
-                                          {win.panes.length}
+                                        <span className="flex shrink-0 items-center gap-1 text-[10px] text-[var(--text-muted)] tabular-nums">
+                                          {win.attentionCount > 0 && (
+                                            <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-attention)]" />
+                                          )}
+                                          {win.unreadCount > 0 && (
+                                            <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-completed)]" />
+                                          )}
+                                          {(win.monitoringCount ?? 0) > 0 && (
+                                            <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-monitoring)]" />
+                                          )}
+                                          <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px]">
+                                            {win.panes.length}
+                                          </span>
                                         </span>
-                                      </span>
-                                    </button>
+                                      </button>
+
+                                      {!isVirtualGroup && onNewPane && (
+                                        <button
+                                          type="button"
+                                          data-new-pane-btn={`${session.sessionName}:${win.windowIndex}`}
+                                          data-window-id={win.windowId}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            onNewPane(
+                                              hostTree.host.id,
+                                              session.sessionName,
+                                              win.windowId,
+                                              win.windowIndex,
+                                            );
+                                          }}
+                                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-[var(--text-muted)] opacity-85 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--color-accent)] active:scale-95 sm:h-6 sm:w-6 sm:opacity-45 sm:group-hover/win:opacity-100 sm:focus-visible:opacity-100"
+                                          title={t('tree.newPaneTitle', { window: windowDisplay })}
+                                          aria-label={t('tree.newPaneAria', { window: windowDisplay })}
+                                        >
+                                          <Plus className="h-3.5 w-3.5" />
+                                        </button>
+                                      )}
+                                    </div>
 
                                     {!isWinCollapsed && (
                                       <div className="ml-3 mt-0.5 space-y-0.5 border-l border-[var(--border-subtle)] pl-2">
@@ -1527,15 +1639,29 @@ export function HostTreeSection({
             }}
           >
             <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]" />
-            {activeDrag.isFeishuGroup && (
+            {activeDrag.virtualGroupKind === 'feishu' && (
               <MessageSquare className="h-3 w-3 shrink-0 text-[var(--color-accent)]" />
+            )}
+            {activeDrag.virtualGroupKind === 'kitty' && (
+              <Terminal className="h-3 w-3 shrink-0 text-[var(--color-cyan)]" />
+            )}
+            {activeDrag.virtualGroupKind === 'standalone' && (
+              <AppWindow className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" />
             )}
             <span className="truncate font-mono-code text-[12px] font-semibold text-[var(--text-primary)]">
               {activeDrag.sessionName}
             </span>
-            {activeDrag.isFeishuGroup ? (
+            {activeDrag.virtualGroupKind === 'feishu' ? (
               <span className="shrink-0 rounded border border-[var(--border-accent)]/35 bg-[var(--bg-accent-tint)] px-1 py-[1px] text-[9.5px] font-semibold leading-none text-[var(--color-accent)]">
                 {t('common.feishuTag')}
+              </span>
+            ) : activeDrag.virtualGroupKind === 'kitty' ? (
+              <span className="shrink-0 rounded border border-[var(--border-running)]/45 bg-[var(--bg-running-tint)]/80 px-1 py-[1px] text-[9.5px] font-semibold leading-none text-[var(--color-cyan)]">
+                {t('common.kittyTag')}
+              </span>
+            ) : activeDrag.virtualGroupKind === 'standalone' ? (
+              <span className="shrink-0 rounded border border-[var(--border-panel)] bg-[var(--bg-surface-1)] px-1 py-[1px] text-[9.5px] font-semibold leading-none text-[var(--text-secondary)]">
+                {t('common.standaloneTag')}
               </span>
             ) : (
               activeDrag.attached && (
@@ -1593,7 +1719,13 @@ function TreePaneRow({
         {pane.goalProgress?.active && <GoalProgressChip progress={pane.goalProgress} />}
         <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
         <span className="font-mono-code text-[10px] text-[var(--text-muted)]">
-          {pane.sourceKind === 'feishu' ? `#${pane.paneIndex}` : `.${pane.paneIndex}`}
+          {pane.sourceKind === 'standalone'
+            ? `#${pane.pid}`
+            : pane.sourceKind === 'kitty'
+              ? `#${pane.kittyMeta?.windowId ?? pane.paneIndex}`
+              : pane.sourceKind === 'feishu'
+                ? `#${pane.paneIndex}`
+                : `.${pane.paneIndex}`}
         </span>
       </span>
     </button>
@@ -1617,6 +1749,12 @@ interface SidebarProps {
   onTogglePin: (paneKey: string, pinned: boolean) => void;
   onMarkAllRead: () => void;
   onNewWindow: (hostId: string, sessionName: string) => void;
+  onNewPane?: (
+    hostId: string,
+    sessionName: string,
+    windowId: string,
+    windowIndex: number,
+  ) => void;
   onRenameSession?: (hostId: string, sessionName: string, newSessionName: string) => Promise<void>;
   hasUnread: boolean;
 }
@@ -1638,6 +1776,7 @@ export function Sidebar({
   onTogglePin,
   onMarkAllRead,
   onNewWindow,
+  onNewPane,
   onRenameSession,
   hasUnread,
 }: SidebarProps) {
@@ -1940,6 +2079,7 @@ export function Sidebar({
             searchQuery={searchQuery}
             onSelectPane={onSelectPane}
             onNewWindow={onNewWindow}
+            onNewPane={onNewPane}
             onRenameSession={onRenameSession}
             collapsedSessions={activeCollapsedSessions}
             onToggleSession={handleToggleSession}

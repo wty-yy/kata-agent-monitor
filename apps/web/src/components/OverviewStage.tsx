@@ -12,6 +12,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
+  AppWindow,
   ArrowRight,
   ArrowUp,
   CheckCheck,
@@ -25,13 +26,20 @@ import {
   Folder,
   History,
   Layers,
+  MessageSquare,
   Pin,
   Plus,
   Radar,
   Server,
   Terminal,
 } from 'lucide-react';
-import type { AttentionItem, HostInfo, PaneInfo } from '@agent-monitor/shared';
+import {
+  KITTY_SESSION_ID,
+  STANDALONE_SESSION_ID,
+  type AttentionItem,
+  type HostInfo,
+  type PaneInfo,
+} from '@agent-monitor/shared';
 import {
   formatRelativeTime,
   getAgentLabel,
@@ -63,6 +71,7 @@ interface SessionGroup {
   slug: string;
   hostId: string;
   hostName: string;
+  sessionId: string;
   sessionName: string;
   panes: PaneInfo[];
   attentionCount: number;
@@ -252,6 +261,7 @@ function toSafeSlug(input: string): string {
 }
 
 function getInformativeWindowName(pane: PaneInfo, displayTitle: string): string | null {
+  if (pane.sourceKind === 'standalone') return null;
   const wn = pane.windowName?.trim();
   if (!wn) return null;
   const lower = wn.toLowerCase();
@@ -409,6 +419,46 @@ function PaneCardContextBody({
   );
 }
 
+function OverviewSourceTag({ pane }: { pane: PaneInfo }) {
+  const { t } = useI18n();
+  if (pane.sourceKind === 'kitty') {
+    return (
+      <span
+        data-source-tag="kitty"
+        className="inline-flex shrink-0 items-center gap-0.5 rounded border border-[var(--border-running)]/45 bg-[var(--bg-running-tint)]/80 px-1.5 py-[1px] text-[10px] font-semibold leading-none text-[var(--color-cyan)]"
+      >
+        <Terminal className="h-2.5 w-2.5 shrink-0" />
+        <span>{t('common.kittyTag')}</span>
+      </span>
+    );
+  }
+  if (pane.sourceKind === 'standalone') {
+    const label = pane.standaloneMeta?.terminalLabel || t('common.standaloneTag');
+    return (
+      <span
+        data-source-tag="standalone"
+        className="inline-flex max-w-[128px] shrink-0 items-center gap-0.5 truncate rounded border border-[var(--border-hover)]/75 bg-[var(--bg-surface-2)] px-1.5 py-[1px] text-[10px] font-medium leading-none text-[var(--text-secondary)]"
+        title={label}
+      >
+        <AppWindow className="h-2.5 w-2.5 shrink-0 opacity-80" />
+        <span className="truncate">{label}</span>
+      </span>
+    );
+  }
+  if (pane.sourceKind === 'feishu') {
+    return (
+      <span
+        data-source-tag="feishu"
+        className="inline-flex shrink-0 items-center gap-0.5 rounded border border-[var(--border-accent)]/35 bg-[var(--bg-accent-tint)] px-1.5 py-[1px] text-[10px] font-semibold leading-none text-[var(--color-accent)]"
+      >
+        <MessageSquare className="h-2.5 w-2.5 shrink-0" />
+        <span>{t('common.feishuTag')}</span>
+      </span>
+    );
+  }
+  return null;
+}
+
 function RecentCompletedCard({
   pane,
   now,
@@ -473,7 +523,8 @@ function RecentCompletedCard({
       <div className="flex min-w-0 items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-inset)]/40 px-3.5 py-1.5 text-[11px] text-[var(--text-muted)] tabular-nums">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
-          <span className="font-mono-code whitespace-nowrap font-medium text-[var(--text-secondary)]">
+          <OverviewSourceTag pane={pane} />
+          <span className="truncate font-mono-code font-medium text-[var(--text-secondary)]">
             {pane.target}
           </span>
           {multiHost && (
@@ -617,7 +668,8 @@ function OverviewPaneCard({
       <div className="flex min-w-0 items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-inset)]/40 px-4 py-2 text-[11px] text-[var(--text-muted)] tabular-nums">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
-          <span className="font-mono-code whitespace-nowrap font-medium text-[var(--text-secondary)]">
+          <OverviewSourceTag pane={pane} />
+          <span className="truncate font-mono-code font-medium text-[var(--text-secondary)]">
             {pane.target}
           </span>
           {windowName && (
@@ -908,6 +960,7 @@ export function OverviewStage({
           slug: '',
           hostId: pane.hostId,
           hostName: localizeHostName(pane.hostName, pane.hostId === 'local', locale),
+          sessionId: pane.sessionId,
           sessionName: pane.sessionName,
           panes: [],
           attentionCount: 0,
@@ -1354,6 +1407,7 @@ export function OverviewStage({
                                 {title}
                               </span>
                               <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+                              <OverviewSourceTag pane={pane} />
                               <span className="font-mono-code text-[11px] text-[var(--text-muted)] tabular-nums">
                                 {pane.target}
                               </span>
@@ -1586,9 +1640,10 @@ export function OverviewStage({
                           </div>
 
                           <div className="flex min-w-0 items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-inset)]/40 px-4 py-2 text-[11px] text-[var(--text-muted)] tabular-nums">
-                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <div className="flex min-w-0 flex-1 items-center gap-1.5">
                               <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
-                              <span className="font-mono-code whitespace-nowrap font-medium text-[var(--text-secondary)]">
+                              <OverviewSourceTag pane={pane} />
+                              <span className="truncate font-mono-code font-medium text-[var(--text-secondary)]">
                                 {pane.target}
                               </span>
                               {multiHost && (
@@ -1823,9 +1878,33 @@ export function OverviewStage({
                                   isCollapsed && '-rotate-90',
                                 )}
                               />
+                              {group.sessionId === '$feishu-agent' && (
+                                <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]" />
+                              )}
+                              {group.sessionId === KITTY_SESSION_ID && (
+                                <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--color-cyan)]" />
+                              )}
+                              {group.sessionId === STANDALONE_SESSION_ID && (
+                                <AppWindow className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
+                              )}
                               <span className="truncate font-mono-code text-[13px] font-semibold text-[var(--text-primary)]">
                                 {group.sessionName}
                               </span>
+                              {group.sessionId === '$feishu-agent' && (
+                                <span className="shrink-0 rounded border border-[var(--border-accent)]/35 bg-[var(--bg-accent-tint)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[var(--color-accent)]">
+                                  {t('common.feishuTag')}
+                                </span>
+                              )}
+                              {group.sessionId === KITTY_SESSION_ID && (
+                                <span className="shrink-0 rounded border border-[var(--border-running)]/45 bg-[var(--bg-running-tint)]/80 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[var(--color-cyan)]">
+                                  {t('common.kittyTag')}
+                                </span>
+                              )}
+                              {group.sessionId === STANDALONE_SESSION_ID && (
+                                <span className="shrink-0 rounded border border-[var(--border-panel)] bg-[var(--bg-surface-1)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[var(--text-secondary)]">
+                                  {t('common.standaloneTag')}
+                                </span>
+                              )}
                               {multiHost && (
                                 <span className="shrink-0 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--text-secondary)]">
                                   {group.hostName}

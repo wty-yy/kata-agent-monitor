@@ -3,7 +3,9 @@ import type { FastifyInstance } from 'fastify';
 import type WebSocket from 'ws';
 import {
   computeSnapshotDelta,
+  isStandalonePaneId,
   normalizeSnapshot,
+  parsePaneKey,
   type ClientEventMessage,
   type HostInfo,
   type MonitorSnapshot,
@@ -16,6 +18,7 @@ import {
 import type { AuthService } from '../auth.js';
 import type { MonitorEngine } from '../engine/monitor.js';
 import { hashText } from '../engine/state-machine.js';
+import { isFeishuPaneId } from '../enrichment/feishu-agent.js';
 
 interface EventClientState {
   socket: WebSocket;
@@ -335,6 +338,15 @@ export function registerEventsWs(
     stopCaptureLoop(client);
 
     if (!paneKey) return;
+
+    const parsedSub = parsePaneKey(paneKey);
+    if (
+      parsedSub &&
+      (isStandalonePaneId(parsedSub.paneId) ||
+        (parsedSub.hostId === 'local' && isFeishuPaneId(parsedSub.paneId)))
+    ) {
+      return;
+    }
 
     client.subscribedPaneKey = paneKey;
     client.subscribedLines = normalizedLines;
