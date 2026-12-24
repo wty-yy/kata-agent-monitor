@@ -58,6 +58,7 @@ export interface RemoteStandaloneRawCandidate {
     notFullyIdle?: boolean;
     stepCount?: number;
     lastModified?: string | null;
+    lastUserInput?: string | null;
     steps?: Array<{ title?: string; status?: string }>;
     isGoal?: boolean;
     goalTitle?: string | null;
@@ -69,6 +70,7 @@ export interface RemoteStandaloneRawCandidate {
     promptHint?: string | null;
     latestReply?: { text?: string; createdAt?: string } | null;
     latestPrompt?: string | null;
+    latestPromptAt?: string | null;
     hasReplyForLatestPrompt?: boolean;
     latestTool?: { name?: string; args?: Record<string, unknown> } | null;
     latestThought?: string | null;
@@ -81,6 +83,7 @@ export interface RemoteStandaloneRawCandidate {
     model?: string | null;
     isRunning?: boolean;
     latestPrompt?: string | null;
+    latestPromptAtMs?: number | null;
     latestReply?: { text?: string; tsMs?: number } | null;
     hasReplyForLatestPrompt?: boolean;
     latestTool?: { name?: string; args?: Record<string, unknown> } | null;
@@ -94,6 +97,7 @@ export interface RemoteStandaloneRawCandidate {
     model?: string | null;
     isRunning?: boolean;
     latestPrompt?: string | null;
+    latestPromptAtMs?: number | null;
     latestReply?: { text?: string; tsMs?: number } | null;
     hasReplyForLatestPrompt?: boolean;
     latestTool?: { name?: string; args?: Record<string, unknown> } | null;
@@ -382,6 +386,7 @@ export function parseRemoteStandaloneScanOutput(
     let goalProgress: GoalProgress | null = null;
     let stepCount: number | null = null;
     let lastModifiedMs: number | null = raw.startedAt ?? null;
+    let lastPromptAtMs: number | null = null;
     let transcriptSource: StandaloneTranscriptSource = 'none';
     let transcriptPath: string | null = raw.transcriptPath ?? null;
 
@@ -445,6 +450,14 @@ export function parseRemoteStandaloneScanOutput(
       const swarmActive = Boolean(rec.swarm && (rec.swarm.activeWorkers ?? 0) > 0);
       const parsedMod = parseAgyTimestamp(rec.lastModified);
       lastModifiedMs = parsedMod ?? lastModifiedMs;
+      const transcriptPromptMs = parseAgyTimestamp(rec.latestPromptAt);
+      const dbUserInputMs = parseAgyTimestamp(rec.lastUserInput);
+      lastPromptAtMs =
+        transcriptPromptMs !== null && dbUserInputMs !== null
+          ? Math.abs(dbUserInputMs - transcriptPromptMs) <= 2000
+            ? dbUserInputMs
+            : transcriptPromptMs
+          : transcriptPromptMs ?? dbUserInputMs;
       const isFresh = lastModifiedMs !== null && now - lastModifiedMs <= 60 * 60 * 1000;
       const allowNotFullyIdleFallback = !rec.swarmConcluded && !rec.hasCleanFinalReply;
       isMonitoring =
@@ -582,6 +595,10 @@ export function parseRemoteStandaloneScanOutput(
         typeof rec.lastModifiedMs === 'number' && rec.lastModifiedMs > 0
           ? rec.lastModifiedMs
           : lastModifiedMs;
+      lastPromptAtMs =
+        typeof rec.latestPromptAtMs === 'number' && rec.latestPromptAtMs > 0
+          ? rec.latestPromptAtMs
+          : null;
       latestPrompt = rec.latestPrompt?.trim() || null;
       if (rec.latestReply?.text) {
         latestReply = {
@@ -620,6 +637,10 @@ export function parseRemoteStandaloneScanOutput(
         typeof rec.lastModifiedMs === 'number' && rec.lastModifiedMs > 0
           ? rec.lastModifiedMs
           : lastModifiedMs;
+      lastPromptAtMs =
+        typeof rec.latestPromptAtMs === 'number' && rec.latestPromptAtMs > 0
+          ? rec.latestPromptAtMs
+          : null;
       latestPrompt = rec.latestPrompt?.trim() || null;
       if (rec.latestReply?.text) {
         latestReply = {
@@ -682,6 +703,7 @@ export function parseRemoteStandaloneScanOutput(
       goalProgress,
       stepCount,
       lastModifiedMs,
+      lastPromptAtMs,
       meta,
     };
 
@@ -910,7 +932,7 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   '  best, best_ts, best_sc = None, -1.0, -1',
   '  for con in agy_cons:',
   '    try:',
-  '      row = con.execute("SELECT title,preview,status,not_fully_idle,step_count,last_modified_time FROM conversation_summaries WHERE conversation_id=?", (cid,)).fetchone()',
+  '      row = con.execute("SELECT title,preview,status,not_fully_idle,step_count,last_modified_time,last_user_input_time FROM conversation_summaries WHERE conversation_id=?", (cid,)).fetchone()',
   '      if not row: continue',
   '      ts = parse_ts_ms(row[5]) / 1000.0',
   '      sc = 3 if row[2] == "CASCADE_RUN_STATUS_RUNNING" else (2 if row[3] else (1 if row[2] else 0))',
@@ -919,7 +941,7 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   '  return best',
   'def enrich_agy(cid):',
   '  s = query_agy_sum(cid)',
-  '  item = {"conversationId": cid, "title": s[0] if s else None, "status": s[2] if s else "", "notFullyIdle": bool(s[3]) if s else False, "stepCount": int(s[4]) if s else 0, "lastModified": s[5] if s else None, "steps": [], "isGoal": False, "goalTitle": None, "schedule": None, "hasRunningBg": False, "hasCleanFinalReply": False, "swarmConcluded": False, "waitingForUser": False, "promptHint": None, "latestReply": None, "latestPrompt": None, "hasReplyForLatestPrompt": False, "latestTool": None, "latestThought": None, "swarm": None, "transcriptPath": None}',
+  '  item = {"conversationId": cid, "title": s[0] if s else None, "status": s[2] if s else "", "notFullyIdle": bool(s[3]) if s else False, "stepCount": int(s[4]) if s else 0, "lastModified": s[5] if s else None, "lastUserInput": s[6] if s else None, "steps": [], "isGoal": False, "goalTitle": None, "schedule": None, "hasRunningBg": False, "hasCleanFinalReply": False, "swarmConcluded": False, "waitingForUser": False, "promptHint": None, "latestReply": None, "latestPrompt": None, "latestPromptAt": None, "hasReplyForLatestPrompt": False, "latestTool": None, "latestThought": None, "swarm": None, "transcriptPath": None}',
   '  bdir = None; best_m = -1.0',
   '  for bd in agy_base_dirs:',
   '    cand = os.path.join(bd, "brain", cid)',
@@ -967,7 +989,7 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   '          if not (tp_e in ("USER_INPUT","USER") or src_e in ("USER","USER_EXPLICIT")): continue',
   '          pr = extract_user_prompt(e.get("content"))',
   '          if not pr: continue',
-  '          uidx = i; item["latestPrompt"] = pr',
+  '          uidx = i; item["latestPrompt"] = pr; item["latestPromptAt"] = e.get("created_at")',
   '          rc = e.get("content") if isinstance(e.get("content"), str) else ""',
   '          if re.search(r"(?:^|\\s)/swarm\\b", rc, re.I): has_swarm_turn = True',
   '          if re.search(r"(?:^|\\s)/goal\\b|<GOAL", rc, re.I): item["isGoal"] = True; item["goalTitle"] = re.sub(r"^/goal\\b\\s*", "", pr, flags=re.I).strip()[:72] or None',
@@ -1106,7 +1128,7 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   '      if ln.startswith("{"):',
   '        try: ents.append(json.loads(ln))',
   '        except Exception: pass',
-  '    sid = title = model = lprompt = lreply = ltool = None; lreply_ts = 0; uidx = ridx = -1; turns = 0; pending_tools = set(); last_kind = None',
+  '    sid = title = model = lprompt = lreply = ltool = None; lprompt_ts = 0; lreply_ts = 0; uidx = ridx = -1; turns = 0; pending_tools = set(); last_kind = None',
   '    for i, e in enumerate(ents):',
   '      if not sid and isinstance(e.get("sessionId"), str): sid = e["sessionId"]',
   '      for tk in ("aiTitle","title","summary"):',
@@ -1120,7 +1142,7 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   '          for b in c:',
   '            if isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id"): pending_tools.discard(b["tool_use_id"]); last_kind = "tool_result"',
   '        pr = extract_user_prompt(c)',
-  '        if pr: uidx = i; lprompt = pr; turns += 1; last_kind = "user"',
+  '        if pr: uidx = i; lprompt = pr; lprompt_ts = parse_ts_ms(e.get("timestamp")) or lprompt_ts; turns += 1; last_kind = "user"',
   '      elif tp == "assistant" or role == "assistant":',
   '        c = msg.get("content")',
   '        txts = []',
@@ -1139,7 +1161,7 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   '    has_reply = (ridx > uidx) if uidx >= 0 else (ridx >= 0)',
   '    age_ms = int(time.time() * 1000) - mtime_ms',
   '    is_run = (age_ms <= 6000) or (len(pending_tools) > 0 and age_ms <= 300000) or (not has_reply and last_kind in ("user","tool_use","tool_result") and age_ms <= 120000)',
-  '    return {"sessionId": sid, "title": title, "model": model, "isRunning": is_run, "latestPrompt": lprompt, "latestReply": {"text": lreply, "tsMs": lreply_ts} if lreply else None, "hasReplyForLatestPrompt": has_reply, "latestTool": ltool if not has_reply else None, "lastModifiedMs": mtime_ms, "turnCount": turns, "transcriptPath": chosen}',
+  '    return {"sessionId": sid, "title": title, "model": model, "isRunning": is_run, "latestPrompt": lprompt, "latestPromptAtMs": lprompt_ts if lprompt_ts > 0 else None, "latestReply": {"text": lreply, "tsMs": lreply_ts} if lreply else None, "hasReplyForLatestPrompt": has_reply, "latestTool": ltool if not has_reply else None, "lastModifiedMs": mtime_ms, "turnCount": turns, "transcriptPath": chosen}',
   '  except Exception: return None',
   'def enrich_codex(cwd, started_ms):',
   '  ncwd = os.path.realpath(os.path.expanduser(cwd)) if cwd and os.path.exists(os.path.expanduser(cwd)) else (cwd or "").rstrip("/")',
@@ -1177,7 +1199,7 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   '      if ln.startswith("{"):',
   '        try: ents.append(json.loads(ln))',
   '        except Exception: pass',
-  '    sid = model = lprompt = lreply = ltool = None; lreply_ts = 0; uidx = ridx = -1; turns = 0; active_task = None; pending_calls = set()',
+  '    sid = model = lprompt = lreply = ltool = None; lprompt_ts = 0; lreply_ts = 0; uidx = ridx = -1; turns = 0; active_task = None; pending_calls = set()',
   '    for i, e in enumerate(ents):',
   '      tp = e.get("type"); pl = e.get("payload") if isinstance(e.get("payload"), dict) else {}',
   '      ets = parse_ts_ms(e.get("timestamp"))',
@@ -1190,7 +1212,7 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   '        elif pt in ("task_complete","turn_aborted"): active_task = False; pending_calls.clear()',
   '        elif pt == "user_message":',
   '          pr = extract_user_prompt(pl.get("message"))',
-  '          if pr: uidx = i; lprompt = pr; turns += 1',
+  '          if pr: uidx = i; lprompt = pr; lprompt_ts = ets or lprompt_ts; turns += 1',
   '        elif pt == "agent_message":',
   '          txt = str(pl.get("message") or "").strip()',
   '          if txt: ridx = i; lreply = txt[:16000]; lreply_ts = ets or mtime_ms',
@@ -1200,7 +1222,7 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   '          cs = pl.get("content") or []',
   '          txt = "\\n".join(str(b.get("text") or "").strip() for b in cs if isinstance(b, dict) and b.get("type") in ("input_text","text") and isinstance(b.get("text"), str))',
   '          pr = extract_user_prompt(txt)',
-  '          if pr: uidx = i; lprompt = pr; turns += 1',
+  '          if pr: uidx = i; lprompt = pr; lprompt_ts = ets or lprompt_ts; turns += 1',
   '        elif pt == "message" and pl.get("role") == "assistant":',
   '          cs = pl.get("content") or []',
   '          txt = "\\n\\n".join(str(b.get("text") or "").strip() for b in cs if isinstance(b, dict) and b.get("type") in ("output_text","text") and isinstance(b.get("text"), str)).strip()',
@@ -1217,7 +1239,7 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   '    has_reply = (ridx > uidx) if uidx >= 0 else (ridx >= 0)',
   '    age_ms = int(time.time() * 1000) - mtime_ms',
   '    is_run = (active_task is True and age_ms <= 300000) or (len(pending_calls) > 0 and age_ms <= 300000) or (not has_reply and age_ms <= 120000) or (age_ms <= 6000)',
-  '    return {"sessionId": sid, "title": rname, "model": model, "isRunning": is_run, "latestPrompt": lprompt, "latestReply": {"text": lreply, "tsMs": lreply_ts} if lreply else None, "hasReplyForLatestPrompt": has_reply, "latestTool": ltool if not has_reply else None, "lastModifiedMs": mtime_ms, "turnCount": turns, "transcriptPath": rpath}',
+  '    return {"sessionId": sid, "title": rname, "model": model, "isRunning": is_run, "latestPrompt": lprompt, "latestPromptAtMs": lprompt_ts if lprompt_ts > 0 else None, "latestReply": {"text": lreply, "tsMs": lreply_ts} if lreply else None, "hasReplyForLatestPrompt": has_reply, "latestTool": ltool if not has_reply else None, "lastModifiedMs": mtime_ms, "turnCount": turns, "transcriptPath": rpath}',
   '  except Exception: return None',
   'cands = []',
   'try:',

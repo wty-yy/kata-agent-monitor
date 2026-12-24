@@ -259,6 +259,8 @@ export interface PaneInfo {
   lastCompletedAt: number | null;
   lastActivityAt: number;
   lastReadAt: number | null;
+  /** Timestamp (ms) of the user's most recent prompt in this conversation (stable across spinner/tool ticks). */
+  lastPromptAt?: number | null;
   latestReply: LatestReplySummary | null;
   latestPrompt?: string | null;
   hasReplyForLatestPrompt?: boolean;

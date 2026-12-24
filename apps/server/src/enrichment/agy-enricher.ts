@@ -25,6 +25,7 @@ export interface AgyEnrichment {
   stepCount: number;
   lastModifiedMs: number | null;
   lastUserInputMs: number | null;
+  lastPromptAtMs: number | null;
   isRunning: boolean;
   isMonitoring: boolean;
   waitingForUser: boolean;
@@ -68,6 +69,7 @@ interface TranscriptEntry {
 interface ParsedTranscriptInfo {
   latestReply: LatestReplySummary | null;
   latestPrompt: string | null;
+  latestPromptAtMs: number | null;
   hasReplyForLatestPrompt: boolean;
   currentProgress: string | null;
   waitingForUser: boolean;
@@ -676,6 +678,7 @@ export class AgyEnricher {
     const empty: ParsedTranscriptInfo = {
       latestReply: null,
       latestPrompt: null,
+      latestPromptAtMs: null,
       hasReplyForLatestPrompt: false,
       currentProgress: null,
       waitingForUser: false,
@@ -758,6 +761,7 @@ export class AgyEnricher {
       // Walk backwards to find latest real user message (ignoring system-only wrappers without <USER_REQUEST>)
       let lastRealUserIdx = -1;
       let latestPrompt: string | null = null;
+      let latestPromptAtMs: number | null = null;
       let isGoalTurn = false;
       let goalTitle: string | null = null;
       let hasSwarmActivityInCurrentTurn = false;
@@ -770,6 +774,7 @@ export class AgyEnricher {
 
         lastRealUserIdx = i;
         latestPrompt = prompt;
+        latestPromptAtMs = parseAgyTimestamp(entry.created_at);
         if (typeof entry.content === 'string') {
           if (/(?:^|\s)\/goal\b|<GOAL_MODE>|<GOAL>/i.test(entry.content)) {
             isGoalTurn = true;
@@ -801,6 +806,7 @@ export class AgyEnricher {
             const prompt = extractRealUserPrompt(entry.content, 180);
             if (!prompt) continue;
             latestPrompt = prompt;
+            latestPromptAtMs = parseAgyTimestamp(entry.created_at);
             if (typeof entry.content === 'string') {
               if (/(?:^|\s)\/goal\b|<GOAL_MODE>|<GOAL>/i.test(entry.content)) {
                 isGoalTurn = true;
@@ -984,6 +990,7 @@ export class AgyEnricher {
       const info: ParsedTranscriptInfo = {
         latestReply,
         latestPrompt,
+        latestPromptAtMs,
         hasReplyForLatestPrompt,
         currentProgress,
         waitingForUser,
@@ -1051,6 +1058,12 @@ export class AgyEnricher {
           transcript.latestReply?.capturedAt ?? 0,
         ) || null;
       const lastUserInputMs = parseAgyTimestamp(summary?.last_user_input_time);
+      const lastPromptAtMs =
+        transcript.latestPromptAtMs !== null && lastUserInputMs !== null
+          ? Math.abs(lastUserInputMs - transcript.latestPromptAtMs) <= 2000
+            ? lastUserInputMs
+            : transcript.latestPromptAtMs
+          : transcript.latestPromptAtMs ?? lastUserInputMs;
 
       const steps = transcript.steps;
       const totalSteps = steps.length;
@@ -1268,6 +1281,7 @@ export class AgyEnricher {
         stepCount: summary?.step_count ?? 0,
         lastModifiedMs,
         lastUserInputMs,
+        lastPromptAtMs,
         isRunning,
         isMonitoring,
         waitingForUser,

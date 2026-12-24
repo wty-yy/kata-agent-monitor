@@ -20,6 +20,7 @@ import type {
   PaneInfo,
   StandaloneTranscriptResponse,
 } from '@agent-monitor/shared';
+import { parseAgyTimestamp } from '../enrichment/agy-enricher.js';
 import {
   buildRemoteStandaloneTranscriptResponse,
   parseRemoteStandaloneScanOutput,
@@ -920,7 +921,7 @@ export class SshTmuxDriver implements HostDriver {
       '  best, best_ts, best_sc = None, -1.0, -1',
       '  for con in cons:',
       '    try:',
-      '      row = con.execute("SELECT title,preview,status,not_fully_idle,step_count,last_modified_time FROM conversation_summaries WHERE conversation_id=?", (cid,)).fetchone()',
+      '      row = con.execute("SELECT title,preview,status,not_fully_idle,step_count,last_modified_time,last_user_input_time FROM conversation_summaries WHERE conversation_id=?", (cid,)).fetchone()',
       '      if not row: continue',
       '      ts = parse_ts(row[5])',
       '      sc = 3 if row[2] == "CASCADE_RUN_STATUS_RUNNING" else (2 if row[3] else (1 if row[2] else 0))',
@@ -967,7 +968,7 @@ export class SshTmuxDriver implements HostDriver {
       'try:',
       '  for cid in ids:',
       '    s = query_summary(cid)',
-      '    item = {"title": s[0] if s else None, "status": s[2] if s else "", "notFullyIdle": bool(s[3]) if s else False, "stepCount": int(s[4]) if s else 0, "lastModified": s[5] if s else None, "steps": [], "isGoal": False, "goalTitle": None, "schedule": None, "hasRunningBg": False, "hasCleanFinalReply": False, "swarmConcluded": False, "latestReply": None, "latestPrompt": None, "hasReplyForLatestPrompt": False, "latestTool": None, "latestThought": None, "swarm": None}',
+      '    item = {"title": s[0] if s else None, "status": s[2] if s else "", "notFullyIdle": bool(s[3]) if s else False, "stepCount": int(s[4]) if s else 0, "lastModified": s[5] if s else None, "lastUserInput": s[6] if s else None, "steps": [], "isGoal": False, "goalTitle": None, "schedule": None, "hasRunningBg": False, "hasCleanFinalReply": False, "swarmConcluded": False, "latestReply": None, "latestPrompt": None, "latestPromptAt": None, "hasReplyForLatestPrompt": False, "latestTool": None, "latestThought": None, "swarm": None}',
       '    has_swarm_turn = False',
       '    bdir = find_bdir(cid)',
       '    for fn in ("transcript_full.jsonl", "transcript.jsonl"):',
@@ -999,6 +1000,7 @@ export class SshTmuxDriver implements HostDriver {
       '              if not pr: continue',
       '              uidx = i',
       '              item["latestPrompt"] = pr',
+      '              item["latestPromptAt"] = ents[i].get("created_at")',
       '              raw_c = ents[i].get("content") if isinstance(ents[i].get("content"), str) else ""',
       '              if re.search(r"(?:^|\\s)/swarm\\b", raw_c, re.I): has_swarm_turn = True',
       '              if re.search(r"(?:^|\\s)/goal\\b|<GOAL", raw_c, re.I):',
@@ -1136,6 +1138,7 @@ export class SshTmuxDriver implements HostDriver {
           notFullyIdle?: boolean;
           stepCount?: number;
           lastModified?: string | null;
+          lastUserInput?: string | null;
           steps?: Array<{ title?: string; status?: string }>;
           isGoal?: boolean;
           goalTitle?: string | null;
@@ -1145,6 +1148,7 @@ export class SshTmuxDriver implements HostDriver {
           swarmConcluded?: boolean;
           latestReply?: { text?: string; createdAt?: string } | null;
           latestPrompt?: string | null;
+          latestPromptAt?: string | null;
           hasReplyForLatestPrompt?: boolean;
           latestTool?: { name?: string; args?: Record<string, unknown> } | null;
           latestThought?: string | null;
@@ -1198,8 +1202,15 @@ export class SshTmuxDriver implements HostDriver {
         }
 
         const swarmActive = Boolean(rec.swarm && (rec.swarm.activeWorkers ?? 0) > 0);
-        const modMs = rec.lastModified ? Date.parse(rec.lastModified.replace(' ', 'T').replace(/\.(\d{3})\d+/, '.$1')) : NaN;
-        const lastModifiedMs = Number.isFinite(modMs) ? modMs : null;
+        const lastModifiedMs = parseAgyTimestamp(rec.lastModified);
+        const transcriptPromptMs = parseAgyTimestamp(rec.latestPromptAt);
+        const dbUserInputMs = parseAgyTimestamp(rec.lastUserInput);
+        const lastPromptAtMs =
+          transcriptPromptMs !== null && dbUserInputMs !== null
+            ? Math.abs(dbUserInputMs - transcriptPromptMs) <= 2000
+              ? dbUserInputMs
+              : transcriptPromptMs
+            : transcriptPromptMs ?? dbUserInputMs;
         const isFresh = lastModifiedMs !== null && now - lastModifiedMs <= 60 * 60 * 1000;
         const allowNotFullyIdleFallback = !rec.swarmConcluded && !rec.hasCleanFinalReply;
         const isMonitoring =
@@ -1324,6 +1335,7 @@ export class SshTmuxDriver implements HostDriver {
           currentProgress,
           goalProgress,
           lastModifiedMs,
+          lastPromptAtMs,
           source: 'hybrid',
         });
       }
@@ -1425,7 +1437,7 @@ export class SshTmuxDriver implements HostDriver {
       '        if ln.startswith("{"):',
       '          try: ents.append(json.loads(ln))',
       '          except Exception: pass',
-      '      uidx = -1; ridx = -1; lprompt = None; lreply = None; lreply_ts = 0; last_msg_ts = 0',
+      '      uidx = -1; ridx = -1; lprompt = None; lprompt_ts = 0; lreply = None; lreply_ts = 0; last_msg_ts = 0',
       '      for i in range(len(ents)-1, -1, -1):',
       '        e = ents[i]; tp = e.get("type"); pl = e.get("payload") or {}',
       '        if not isinstance(pl, dict): continue',
@@ -1433,14 +1445,14 @@ export class SshTmuxDriver implements HostDriver {
       '        if tp == "event_msg" and pl.get("type") == "user_message":',
       '          pr = clean_prompt(pl.get("message"))',
       '          if pr:',
-      '            if uidx < 0: uidx = i; lprompt = pr',
+      '            if uidx < 0: uidx = i; lprompt = pr; lprompt_ts = ets',
       '            if ets > last_msg_ts: last_msg_ts = ets',
       '        elif tp == "response_item" and pl.get("type") == "message" and pl.get("role") == "user":',
       '          cs = pl.get("content") or []',
       '          txt = "\\n".join(str(b.get("text") or "").strip() for b in cs if isinstance(b, dict) and b.get("type") in ("input_text", "text") and isinstance(b.get("text"), str))',
       '          pr = clean_prompt(txt)',
       '          if pr:',
-      '            if uidx < 0: uidx = i; lprompt = pr',
+      '            if uidx < 0: uidx = i; lprompt = pr; lprompt_ts = ets',
       '            if ets > last_msg_ts: last_msg_ts = ets',
       '        elif tp == "response_item" and pl.get("type") == "message" and pl.get("role") == "assistant":',
       '          cs = pl.get("content") or []',
@@ -1474,7 +1486,7 @@ export class SshTmuxDriver implements HostDriver {
       '          break',
       '      mtime_ms = int(os.path.getmtime(rpath) * 1000)',
       '      mod_ms = last_msg_ts if last_msg_ts > 0 else mtime_ms',
-      '      out[pid] = {"title": rname or tname or None, "latestPrompt": lprompt, "latestReply": {"text": lreply, "tsMs": lreply_ts or mod_ms} if lreply else None, "hasReplyForLatestPrompt": has_reply, "latestTool": ltool, "lastModifiedMs": mod_ms}',
+      '      out[pid] = {"title": rname or tname or None, "latestPrompt": lprompt, "latestPromptAtMs": lprompt_ts if lprompt_ts > 0 else None, "latestReply": {"text": lreply, "tsMs": lreply_ts or mod_ms} if lreply else None, "hasReplyForLatestPrompt": has_reply, "latestTool": ltool, "lastModifiedMs": mod_ms}',
       '    except Exception: pass',
       'finally:',
       '  if con is not None:',
@@ -1491,6 +1503,7 @@ export class SshTmuxDriver implements HostDriver {
         {
           title?: string | null;
           latestPrompt?: string | null;
+          latestPromptAtMs?: number | null;
           latestReply?: { text?: string; tsMs?: number } | null;
           hasReplyForLatestPrompt?: boolean;
           latestTool?: { name?: string; args?: Record<string, unknown> } | null;
@@ -1529,6 +1542,12 @@ export class SshTmuxDriver implements HostDriver {
             ? formatToolCallProgress(rec.latestTool.name, rec.latestTool.args ?? null)
             : null;
 
+        const lastPromptAtMs =
+          typeof rec.latestPromptAtMs === 'number' &&
+          Number.isFinite(rec.latestPromptAtMs) &&
+          rec.latestPromptAtMs > 0
+            ? rec.latestPromptAtMs
+            : null;
         map.set(paneId, {
           conversationTitle: rec.title?.trim() || null,
           latestReply,
@@ -1536,6 +1555,7 @@ export class SshTmuxDriver implements HostDriver {
           hasReplyForLatestPrompt,
           currentProgress,
           lastModifiedMs,
+          lastPromptAtMs,
           source: 'hybrid',
         });
       }

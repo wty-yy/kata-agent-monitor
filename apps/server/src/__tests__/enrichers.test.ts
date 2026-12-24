@@ -728,6 +728,7 @@ describe('Native Agent Enrichers (Agy, Claude, Codex)', () => {
         }),
         JSON.stringify({
           type: 'user',
+          timestamp: '2026-12-18T10:01:30.000Z',
           message: { role: 'user', content: '优化 WebSocket 断线重连逻辑' },
         }),
         JSON.stringify({
@@ -801,14 +802,97 @@ describe('Native Agent Enrichers (Agy, Claude, Codex)', () => {
     const claude = enricher.enrichClaude('/home/dev/live-claude');
     expect(claude).not.toBeNull();
     expect(claude!.latestPrompt).toBe('优化 WebSocket 断线重连逻辑');
+    expect(claude!.lastPromptAtMs).toBe(Date.parse('2026-12-18T10:01:30.000Z'));
     expect(claude!.hasReplyForLatestPrompt).toBe(false);
     expect(claude!.currentProgress).toBe('正在修改 ws-client.ts');
 
     const codex = enricher.enrichCodex('/home/dev/live-codex');
     expect(codex).not.toBeNull();
     expect(codex!.latestPrompt).toBe('运行 cargo test 检查回归');
+    expect(codex!.lastPromptAtMs).toBe(Date.parse('2026-12-18T11:02:00.000Z'));
     expect(codex!.hasReplyForLatestPrompt).toBe(false);
     expect(codex!.currentProgress).toBe('正在执行：cargo test --workspace');
+  });
+
+  it('extracts stable AgyEnricher lastPromptAtMs from real user prompt ignoring later system wakeups and tool ticks', () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'am-agy-prompt-ts-'));
+    dirs.push(baseDir);
+    const convId = '33333333-4444-5555-6666-777777777777';
+    const logsDir = path.join(baseDir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+
+    const promptIso = '2026-12-24T08:15:10.000Z';
+    const promptDbIso = '2026-12-24 08:15:10.420+00:00';
+    const laterSystemIso = '2026-12-24T09:10:00.000Z';
+
+    const db = new Database(path.join(baseDir, 'conversation_summaries.db'));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        status TEXT,
+        not_fully_idle INTEGER,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        last_user_input_time TEXT
+      )
+    `);
+    db.prepare(
+      `INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      convId,
+      'Goal Monitor Task',
+      'preview',
+      'CASCADE_RUN_STATUS_RUNNING',
+      1,
+      40,
+      '2026-12-24 09:10:05.000+00:00',
+      promptDbIso
+    );
+
+    const entries = [
+      {
+        step_index: 1,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: promptIso,
+        content: '<USER_REQUEST>\n帮我盯着训练曲线\n</USER_REQUEST>',
+      },
+      {
+        step_index: 2,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: laterSystemIso,
+        content: '<SYSTEM_MESSAGE>\nTimer check fired\n</SYSTEM_MESSAGE>',
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-24T09:10:05.000Z',
+        thinking: 'Checking SwanLab metrics...',
+      },
+    ];
+    fs.writeFileSync(
+      path.join(logsDir, 'transcript.jsonl'),
+      entries.map((e) => JSON.stringify(e)).join('\n') + '\n'
+    );
+
+    const enricher = new AgyEnricher(baseDir);
+    try {
+      const res = enricher.enrich(convId);
+      expect(res).not.toBeNull();
+      expect(res!.latestPrompt).toBe('帮我盯着训练曲线');
+      expect(res!.lastPromptAtMs).toBe(Date.parse('2026-12-24T08:15:10.420Z'));
+      expect(res!.lastModifiedMs).toBe(Date.parse('2026-12-24T09:10:05.000Z'));
+    } finally {
+      enricher.close();
+      db.close();
+    }
   });
 });
 

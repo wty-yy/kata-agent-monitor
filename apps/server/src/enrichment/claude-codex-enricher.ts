@@ -13,6 +13,7 @@ import {
 export interface ExternalAgentEnrichment {
   latestReply: LatestReplySummary | null;
   latestPrompt: string | null;
+  lastPromptAtMs: number | null;
   hasReplyForLatestPrompt: boolean;
   currentProgress: string | null;
   lastModifiedMs: number | null;
@@ -23,6 +24,7 @@ interface FileReplyCacheEntry {
   size: number;
   reply: LatestReplySummary | null;
   latestPrompt: string | null;
+  lastPromptAtMs: number | null;
   hasReplyForLatestPrompt: boolean;
   currentProgress: string | null;
 }
@@ -143,6 +145,7 @@ export class ClaudeCodexEnricher {
         return {
           latestReply: cached.reply,
           latestPrompt: cached.latestPrompt,
+          lastPromptAtMs: cached.lastPromptAtMs,
           hasReplyForLatestPrompt: cached.hasReplyForLatestPrompt,
           currentProgress: cached.currentProgress,
           lastModifiedMs: Math.round(latest.mtimeMs),
@@ -164,6 +167,7 @@ export class ClaudeCodexEnricher {
 
       let lastUserIdx = -1;
       let latestPrompt: string | null = null;
+      let lastPromptAtMs: number | null = null;
       let fallbackLastPrompt: string | null = null;
 
       for (let i = entries.length - 1; i >= 0; i--) {
@@ -177,6 +181,8 @@ export class ClaudeCodexEnricher {
         if (prompt) {
           lastUserIdx = i;
           latestPrompt = prompt;
+          const parsedTs = obj.timestamp ? Date.parse(obj.timestamp) : NaN;
+          lastPromptAtMs = Number.isFinite(parsedTs) ? parsedTs : null;
           break;
         }
       }
@@ -259,12 +265,14 @@ export class ClaudeCodexEnricher {
         size: latest.size,
         reply,
         latestPrompt,
+        lastPromptAtMs,
         hasReplyForLatestPrompt,
         currentProgress,
       });
       return {
         latestReply: reply,
         latestPrompt,
+        lastPromptAtMs,
         hasReplyForLatestPrompt,
         currentProgress,
         lastModifiedMs: Math.round(latest.mtimeMs),
@@ -294,6 +302,7 @@ export class ClaudeCodexEnricher {
           return {
             latestReply: cached.reply,
             latestPrompt: cached.latestPrompt,
+            lastPromptAtMs: cached.lastPromptAtMs,
             hasReplyForLatestPrompt: cached.hasReplyForLatestPrompt,
             currentProgress: cached.currentProgress,
             lastModifiedMs: Math.round(file.mtimeMs),
@@ -315,6 +324,7 @@ export class ClaudeCodexEnricher {
 
         let lastUserIdx = -1;
         let latestPrompt: string | null = null;
+        let lastPromptAtMs: number | null = null;
         for (let i = entries.length - 1; i >= 0; i--) {
           const obj = entries[i];
           let rawPrompt: unknown = null;
@@ -332,6 +342,8 @@ export class ClaudeCodexEnricher {
             if (prompt) {
               lastUserIdx = i;
               latestPrompt = prompt;
+              const parsedTs = obj.timestamp ? Date.parse(obj.timestamp) : NaN;
+              lastPromptAtMs = Number.isFinite(parsedTs) ? parsedTs : null;
               break;
             }
           }
@@ -436,12 +448,14 @@ export class ClaudeCodexEnricher {
           size: file.size,
           reply,
           latestPrompt,
+          lastPromptAtMs,
           hasReplyForLatestPrompt,
           currentProgress,
         });
         return {
           latestReply: reply,
           latestPrompt,
+          lastPromptAtMs,
           hasReplyForLatestPrompt,
           currentProgress,
           lastModifiedMs: Math.round(file.mtimeMs),

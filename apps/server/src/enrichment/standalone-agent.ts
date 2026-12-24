@@ -59,6 +59,7 @@ export interface StandaloneAgentSession {
   goalProgress: GoalProgress | null;
   stepCount: number | null;
   lastModifiedMs: number | null;
+  lastPromptAtMs?: number | null;
   meta: StandalonePaneMeta;
 }
 
@@ -100,6 +101,7 @@ export interface ParsedTranscriptResult {
   hasReplyForLatestPrompt: boolean;
   currentProgress: string | null;
   lastEntryAtMs: number | null;
+  lastPromptAtMs: number | null;
 }
 
 const POLL_TAIL_BYTES = 512 * 1024;
@@ -995,6 +997,7 @@ export function parseClaudeTranscriptTurns(
     hasReplyForLatestPrompt,
     currentProgress,
     lastEntryAtMs,
+    lastPromptAtMs: lastTurn?.createdAt ?? null,
   };
 }
 
@@ -1373,6 +1376,7 @@ export function parseCodexTranscriptTurns(
     hasReplyForLatestPrompt,
     currentProgress,
     lastEntryAtMs: state.lastEntryAtMs,
+    lastPromptAtMs: lastTurn?.createdAt ?? null,
   };
 }
 
@@ -1396,6 +1400,7 @@ interface AgyModelCacheEntry {
   model: string | null;
   inferredRunning: boolean;
   latestPrompt: string | null;
+  lastPromptAtMs: number | null;
   latestReply: LatestReplySummary | null;
   hasReplyForLatestPrompt: boolean;
   currentProgress: string | null;
@@ -1943,6 +1948,7 @@ export class StandaloneAgentMonitor {
       model: null,
       inferredRunning: false,
       latestPrompt: null,
+      lastPromptAtMs: null,
       latestReply: null,
       hasReplyForLatestPrompt: false,
       currentProgress: null,
@@ -2007,6 +2013,7 @@ export class StandaloneAgentMonitor {
         model,
         inferredRunning,
         latestPrompt,
+        lastPromptAtMs: lastTurn?.createdAt ?? null,
         latestReply,
         hasReplyForLatestPrompt,
         currentProgress,
@@ -2315,6 +2322,7 @@ export class StandaloneAgentMonitor {
     let goalProgress: GoalProgress | null = null;
     let stepCount: number | null = null;
     let lastModifiedMs: number | null = cand.startedAt;
+    let lastPromptAtMs: number | null = null;
 
     if (cand.agentKind === 'agy' || cand.agentKind === 'agy2') {
       if (!conversationId) {
@@ -2356,6 +2364,7 @@ export class StandaloneAgentMonitor {
           goalProgress = agy.goalProgress;
           stepCount = agy.stepCount > 0 ? agy.stepCount : null;
           lastModifiedMs = agy.lastModifiedMs ?? lastModifiedMs;
+          lastPromptAtMs = agy.lastPromptAtMs ?? fallbackInfo?.lastPromptAtMs ?? null;
           sessionTitle = formatSessionTitleFallback(agy.title, latestPrompt);
         } else if (fallbackInfo) {
           isRunning = fallbackInfo.inferredRunning;
@@ -2364,6 +2373,7 @@ export class StandaloneAgentMonitor {
           hasReplyForLatestPrompt = fallbackInfo.hasReplyForLatestPrompt;
           currentProgress = fallbackInfo.currentProgress;
           lastModifiedMs = fallbackInfo.mtimeMs || lastModifiedMs;
+          lastPromptAtMs = fallbackInfo.lastPromptAtMs;
           sessionTitle = formatSessionTitleFallback(null, latestPrompt);
         }
       }
@@ -2391,6 +2401,7 @@ export class StandaloneAgentMonitor {
           hasReplyForLatestPrompt = parsed.hasReplyForLatestPrompt;
           currentProgress = parsed.currentProgress;
           lastModifiedMs = parsed.lastEntryAtMs ?? mtimeMs;
+          lastPromptAtMs = parsed.lastPromptAtMs;
           sessionTitle = formatSessionTitleFallback(parsed.sessionTitle, latestPrompt);
         }
       }
@@ -2416,6 +2427,7 @@ export class StandaloneAgentMonitor {
           hasReplyForLatestPrompt = parsed.hasReplyForLatestPrompt;
           currentProgress = parsed.currentProgress;
           lastModifiedMs = parsed.lastEntryAtMs ?? mtimeMs;
+          lastPromptAtMs = parsed.lastPromptAtMs;
           sessionTitle = formatSessionTitleFallback(parsed.sessionTitle, latestPrompt);
         }
       }
@@ -2454,6 +2466,7 @@ export class StandaloneAgentMonitor {
       goalProgress,
       stepCount,
       lastModifiedMs,
+      lastPromptAtMs,
       meta,
     };
 

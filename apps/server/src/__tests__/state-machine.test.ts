@@ -166,8 +166,8 @@ describe('State machine & priority queue', () => {
     expect(queue.map((q) => [q.paneKey, q.bucket])).toEqual([
       ['local::%4', 'needs_attention'],
       ['local::%5', 'pinned'],
-      ['local::%3', 'running'],
       ['local::%2', 'monitoring'],
+      ['local::%3', 'running'],
       ['local::%6', 'monitoring'],
     ]);
   });
@@ -1872,5 +1872,169 @@ describe('State machine & priority queue', () => {
     expect(oldRes.pane.status).toBe('idle');
     expect(oldRes.pane.unread).toBe(false);
     expect(oldRes.emittedEvent).toBeNull();
+  });
+
+  it('sorts Priority Attention Queue stably by lastPromptAt DESC without jumping on poll/spinner ticks or running<->monitoring transitions', () => {
+    const activeGoal = {
+      mode: 'goal' as const,
+      active: true,
+      goalTitle: '每小时巡检训练',
+      phaseLabel: 'Goal 巡检 · 2/4 步',
+      steps: [],
+      doneSteps: 2,
+      totalSteps: 4,
+      percent: 50,
+      currentStep: '观察 loss',
+      scheduleInfo: { kind: 'timer' as const, intervalText: '每 1h', prompt: null, nextWakeAt: null },
+      swarmInfo: null,
+      updatedAt: 90_000,
+    };
+
+    // Prompt order: paneB (3000) > paneC (2000, monitoring) > paneA (1000, running)
+    // Even though paneA has the freshest lastActivityAt (simulating staggered host poll), order must follow lastPromptAt!
+    const paneA = makePane({
+      hostId: '4090_133',
+      paneId: '%1',
+      status: 'running',
+      lastPromptAt: 1_000,
+      lastActivityAt: 99_999,
+    });
+    const paneB = makePane({
+      hostId: 'local',
+      paneId: '%2',
+      status: 'running',
+      lastPromptAt: 3_000,
+      lastActivityAt: 91_000,
+    });
+    const paneC = makePane({
+      hostId: '4090',
+      paneId: '%3',
+      status: 'monitoring',
+      goalProgress: activeGoal,
+      lastPromptAt: 2_000,
+      lastActivityAt: 95_000,
+    });
+
+    const queueTick1 = buildAttentionQueue([paneA, paneB, paneC]);
+    expect(queueTick1.map((i) => i.paneKey)).toEqual([
+      'local::%2',
+      '4090::%3',
+      '4090_133::%1',
+    ]);
+    for (let i = 1; i < queueTick1.length; i++) {
+      expect(queueTick1[i - 1].priorityScore).toBeGreaterThanOrEqual(queueTick1[i].priorityScore);
+    }
+
+    // Next tick: paneC flips from monitoring -> running and paneA's lastActivityAt jumps again:
+    // queue order MUST NOT jump!
+    const queueTick2 = buildAttentionQueue([
+      { ...paneA, lastActivityAt: 105_000 },
+      { ...paneB, lastActivityAt: 101_000 },
+      { ...paneC, status: 'running', lastActivityAt: 106_000 },
+    ]);
+    expect(queueTick2.map((i) => i.paneKey)).toEqual([
+      'local::%2',
+      '4090::%3',
+      '4090_133::%1',
+    ]);
+
+    // User asks a brand-new question in paneA (lastPromptAt = 5_000) -> promotes paneA cleanly to top
+    const queueTick3 = buildAttentionQueue([
+      { ...paneA, lastPromptAt: 5_000, lastActivityAt: 108_000 },
+      { ...paneB, lastActivityAt: 109_000 },
+      { ...paneC, lastActivityAt: 110_000 },
+    ]);
+    expect(queueTick3.map((i) => i.paneKey)).toEqual([
+      '4090_133::%1',
+      'local::%2',
+      '4090::%3',
+    ]);
+
+    // Priority buckets remain strictly respected (needs_attention > unread_completed > pinned > active)
+    // and within unread_completed items also sort by lastPromptAt DESC.
+    const unreadOlderPrompt = makePane({
+      paneId: '%10',
+      status: 'completed',
+      unread: true,
+      lastPromptAt: 1_500,
+      lastCompletedAt: 50_000,
+      lastActivityAt: 50_000,
+    });
+    const unreadNewerPrompt = makePane({
+      paneId: '%11',
+      status: 'completed',
+      unread: true,
+      lastPromptAt: 4_500,
+      lastCompletedAt: 40_000,
+      lastActivityAt: 40_000,
+    });
+    const queueWithUnread = buildAttentionQueue([paneB, unreadOlderPrompt, unreadNewerPrompt]);
+    expect(queueWithUnread.map((i) => [i.paneKey, i.bucket])).toEqual([
+      ['local::%11', 'unread_completed'],
+      ['local::%10', 'unread_completed'],
+      ['local::%2', 'running'],
+    ]);
+  });
+
+  it('keeps lastPromptAt stable across spinner ticks and stamps heuristic lastPromptAt only on new turn or prompt change', () => {
+    const raw = makeRawPane({ paneId: '%88', currentCommand: 'opencode' });
+
+    // Initial idle pane
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'opencode',
+      conversationId: null,
+      plainCapture: 'Ready.\n> ',
+      native: null,
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 10_000,
+    });
+    expect(p1.pane.lastPromptAt).toBeNull();
+
+    // User submits prompt -> enters running turn at t=20_000 -> lastPromptAt stamped to 20_000
+    const p2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'opencode',
+      conversationId: null,
+      plainCapture: '> 请重构状态机\n⠋ Thinking...',
+      native: null,
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 20_000,
+    });
+    expect(p2.pane.status).toBe('running');
+    expect(p2.pane.lastPromptAt).toBe(20_000);
+    expect(p2.shouldPersist).toBe(true);
+
+    // Subsequent spinner/tool output ticks at t=25_000 and t=30_000 -> lastActivityAt advances, lastPromptAt MUST stay 20_000!
+    const p3 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'opencode',
+      conversationId: null,
+      plainCapture: '> 请重构状态机\n⠙ Running tests (12/20)...',
+      native: null,
+      prev: p2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 25_000,
+    });
+    expect(p3.pane.status).toBe('running');
+    expect(p3.pane.lastActivityAt).toBe(25_000);
+    expect(p3.pane.lastPromptAt).toBe(20_000);
   });
 });

@@ -421,9 +421,10 @@ export function PriorityQueueSection({
                     const isSelected = selectedPaneKey === pane.key;
                     const title = getPaneDisplayTitle(pane, locale);
                     const timeVal =
-                      bucket === 'unread_completed'
+                      pane.lastPromptAt ??
+                      (bucket === 'unread_completed'
                         ? pane.lastCompletedAt ?? pane.lastActivityAt
-                        : pane.lastActivityAt;
+                        : pane.lastActivityAt);
 
                     return (
                       <motion.div

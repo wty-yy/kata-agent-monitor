@@ -573,7 +573,7 @@ function OverviewPaneCard({
 
   const ts =
     isRunningVariant || isMonitoringVariant || isAttentionVariant || activePane
-      ? pane.lastActivityAt
+      ? pane.lastPromptAt ?? pane.lastActivityAt
       : getCompletedTimestamp(pane);
 
   const rawWindowName = showWindowName ? getInformativeWindowName(pane, title) : null;
@@ -902,11 +902,10 @@ export function OverviewStage({
     const list = panes
       .filter((p) => !attentionKeys.has(p.key) && isActivePane(p))
       .sort((a, b) => {
-        const aRun = a.status === 'running' ? 0 : 1;
-        const bRun = b.status === 'running' ? 0 : 1;
-        if (aRun !== bRun) return aRun - bRun;
         if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-        if (b.lastActivityAt !== a.lastActivityAt) return b.lastActivityAt - a.lastActivityAt;
+        const aTime = a.lastPromptAt ?? a.lastActivityAt;
+        const bTime = b.lastPromptAt ?? b.lastActivityAt;
+        if (bTime !== aTime) return bTime - aTime;
         const sessionCmp = compareNatural(a.sessionName, b.sessionName);
         if (sessionCmp !== 0) return sessionCmp;
         if (a.windowIndex !== b.windowIndex) return a.windowIndex - b.windowIndex;
@@ -1438,7 +1437,7 @@ export function OverviewStage({
 
                           <div className="flex shrink-0 items-center gap-2.5 pt-0.5">
                             <span className="text-[11px] whitespace-nowrap text-[var(--text-muted)] tabular-nums">
-                              {formatRelativeTime(pane.lastActivityAt, now, locale)}
+                              {formatRelativeTime(pane.lastPromptAt ?? pane.lastActivityAt, now, locale)}
                             </span>
                             <span className="inline-flex h-7 items-center gap-1 rounded bg-[var(--bg-attention-tint)] px-2.5 text-[11px] font-medium text-[var(--color-attention)]">
                               <span>{t('overview.goHandle')}</span>
@@ -1616,7 +1615,7 @@ export function OverviewStage({
                                   compact
                                 />
                                 <span className="text-[11px] whitespace-nowrap text-[var(--text-muted)]">
-                                  {formatRelativeTime(pane.lastActivityAt, now, locale)}
+                                  {formatRelativeTime(pane.lastPromptAt ?? pane.lastActivityAt, now, locale)}
                                 </span>
                               </div>
                               {isRunning && (

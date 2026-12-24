@@ -575,6 +575,7 @@ export class MonitorEngine extends EventEmitter {
             customAlias: evaluated.runtime.customAlias,
             lastCompletedAt: evaluated.runtime.lastCompletedAt,
             lastReadAt: evaluated.runtime.lastReadAt,
+            lastPromptAt: evaluated.runtime.lastPromptAt,
             latestReply: evaluated.runtime.latestReply,
           });
         }
@@ -722,6 +723,7 @@ export class MonitorEngine extends EventEmitter {
                 customAlias: evaluated.runtime.customAlias,
                 lastCompletedAt: evaluated.runtime.lastCompletedAt,
                 lastReadAt: evaluated.runtime.lastReadAt,
+                lastPromptAt: evaluated.runtime.lastPromptAt,
                 latestReply: evaluated.runtime.latestReply,
               });
             }
@@ -861,6 +863,7 @@ export class MonitorEngine extends EventEmitter {
             lastModifiedMs:
               Math.max(agy?.latestReply?.capturedAt ?? 0, agy?.lastModifiedMs ?? 0, fsess.updatedAtMs) ||
               fsess.updatedAtMs,
+            lastPromptAtMs: agy?.lastPromptAtMs ?? null,
             source: 'native',
           };
 
@@ -900,6 +903,7 @@ export class MonitorEngine extends EventEmitter {
               customAlias: evaluated.runtime.customAlias,
               lastCompletedAt: evaluated.runtime.lastCompletedAt,
               lastReadAt: evaluated.runtime.lastReadAt,
+              lastPromptAt: evaluated.runtime.lastPromptAt,
               latestReply: evaluated.runtime.latestReply,
             });
           }
@@ -1016,6 +1020,7 @@ export class MonitorEngine extends EventEmitter {
                     sess.lastModifiedMs ?? 0,
                     sess.meta.startedAt ?? 0
                   ) || sess.lastModifiedMs,
+                lastPromptAtMs: sess.lastPromptAtMs ?? null,
                 source: 'native',
               };
 
@@ -1056,6 +1061,7 @@ export class MonitorEngine extends EventEmitter {
                   customAlias: evaluated.runtime.customAlias,
                   lastCompletedAt: evaluated.runtime.lastCompletedAt,
                   lastReadAt: evaluated.runtime.lastReadAt,
+                  lastPromptAt: evaluated.runtime.lastPromptAt,
                   latestReply: evaluated.runtime.latestReply,
                 });
               }
@@ -1161,6 +1167,7 @@ export class MonitorEngine extends EventEmitter {
         currentProgress: agy.currentProgress,
         goalProgress: agy.goalProgress,
         lastModifiedMs: agy.lastModifiedMs,
+        lastPromptAtMs: agy.lastPromptAtMs,
         source: 'hybrid',
       };
     }
@@ -1176,6 +1183,7 @@ export class MonitorEngine extends EventEmitter {
         hasReplyForLatestPrompt: claude.hasReplyForLatestPrompt,
         currentProgress: claude.currentProgress,
         lastModifiedMs: claude.lastModifiedMs,
+        lastPromptAtMs: claude.lastPromptAtMs,
         source: 'hybrid',
       };
     }
@@ -1191,6 +1199,7 @@ export class MonitorEngine extends EventEmitter {
         hasReplyForLatestPrompt: codex.hasReplyForLatestPrompt,
         currentProgress: codex.currentProgress,
         lastModifiedMs: codex.lastModifiedMs,
+        lastPromptAtMs: codex.lastPromptAtMs,
         source: 'hybrid',
       };
     }

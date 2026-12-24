@@ -27,6 +27,7 @@ export interface PersistedPaneState {
   customAlias: string | null;
   lastCompletedAt: number | null;
   lastReadAt: number | null;
+  lastPromptAt?: number | null;
   latestReply: LatestReplySummary | null;
   updatedAt: number;
 }
@@ -49,6 +50,7 @@ interface PaneStateRow {
   custom_alias: string | null;
   last_completed_at: number | null;
   last_read_at: number | null;
+  last_prompt_at: number | null;
   last_reply_json: string | null;
   updated_at: number;
 }
@@ -107,6 +109,7 @@ export class AppDatabase {
         custom_alias TEXT,
         last_completed_at INTEGER,
         last_read_at INTEGER,
+        last_prompt_at INTEGER,
         last_reply_json TEXT,
         updated_at INTEGER NOT NULL
       );
@@ -116,6 +119,11 @@ export class AppDatabase {
         value TEXT NOT NULL
       );
     `);
+
+    const cols = this.db.prepare('PRAGMA table_info(pane_state)').all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'last_prompt_at')) {
+      this.db.exec('ALTER TABLE pane_state ADD COLUMN last_prompt_at INTEGER');
+    }
   }
 
   private mapHostRow(row: HostRow): StoredHost {
@@ -147,6 +155,7 @@ export class AppDatabase {
       customAlias: row.custom_alias,
       lastCompletedAt: row.last_completed_at,
       lastReadAt: row.last_read_at,
+      lastPromptAt: row.last_prompt_at ?? null,
       latestReply,
       updatedAt: row.updated_at,
     };
@@ -275,6 +284,10 @@ export class AppDatabase {
           ? patch.lastCompletedAt
           : (existing?.lastCompletedAt ?? null),
       lastReadAt: patch.lastReadAt !== undefined ? patch.lastReadAt : (existing?.lastReadAt ?? null),
+      lastPromptAt:
+        patch.lastPromptAt !== undefined
+          ? patch.lastPromptAt
+          : (existing?.lastPromptAt ?? null),
       latestReply:
         patch.latestReply !== undefined ? patch.latestReply : (existing?.latestReply ?? null),
       updatedAt: now,
@@ -283,15 +296,16 @@ export class AppDatabase {
     this.db
       .prepare(
         `INSERT INTO pane_state (
-           pane_key, unread, pinned, custom_alias, last_completed_at, last_read_at, last_reply_json, updated_at
+           pane_key, unread, pinned, custom_alias, last_completed_at, last_read_at, last_prompt_at, last_reply_json, updated_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(pane_key) DO UPDATE SET
            unread = excluded.unread,
            pinned = excluded.pinned,
            custom_alias = excluded.custom_alias,
            last_completed_at = excluded.last_completed_at,
            last_read_at = excluded.last_read_at,
+           last_prompt_at = excluded.last_prompt_at,
            last_reply_json = excluded.last_reply_json,
            updated_at = excluded.updated_at`
       )
@@ -302,6 +316,7 @@ export class AppDatabase {
         next.customAlias,
         next.lastCompletedAt,
         next.lastReadAt,
+        next.lastPromptAt ?? null,
         next.latestReply ? JSON.stringify(next.latestReply) : null,
         next.updatedAt
       );

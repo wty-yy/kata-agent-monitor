@@ -41,6 +41,7 @@ export interface NativeEnrichmentSignal {
   currentProgress?: string | null;
   goalProgress?: GoalProgress | null;
   lastModifiedMs?: number | null;
+  lastPromptAtMs?: number | null;
   source: 'native' | 'hybrid';
 }
 
@@ -72,6 +73,7 @@ export interface PaneRuntimeState {
   customAlias: string | null;
   lastCompletedAt: number | null;
   lastReadAt: number | null;
+  lastPromptAt: number | null;
   lastActivityAt: number;
   latestReply: LatestReplySummary | null;
   latestPrompt: string | null;
@@ -131,6 +133,10 @@ function computeReplyHash(reply: LatestReplySummary | null): string | null {
   if (!reply) return null;
   const body = (reply.fullText || reply.preview || '').trim();
   return body ? hashText(body) : null;
+}
+
+function normalizePositiveTimestamp(ts: number | null | undefined): number | null {
+  return typeof ts === 'number' && Number.isFinite(ts) && ts > 0 ? ts : null;
 }
 
 function repliesEqual(a: LatestReplySummary | null, b: LatestReplySummary | null): boolean {
@@ -399,6 +405,13 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       conversationChanged: false,
     });
 
+    const nativePromptAt = normalizePositiveTimestamp(native?.lastPromptAtMs);
+    const persistedPromptAt = normalizePositiveTimestamp(persisted?.lastPromptAt);
+    let lastPromptAt: number | null = nativePromptAt ?? persistedPromptAt;
+    if (lastPromptAt === null && (initialInProgress || status === 'needs_attention')) {
+      lastPromptAt = realActivityAt || now;
+    }
+
     const runtime: PaneRuntimeState = {
       lastHash: currentHash,
       lastWidth: raw.width,
@@ -425,6 +438,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       customAlias,
       lastCompletedAt,
       lastReadAt,
+      lastPromptAt,
       lastActivityAt: Math.max(lastActivityAt, lastCompletedAt ?? 0),
       latestReply,
       latestPrompt: initialPromptProgress.latestPrompt,
@@ -748,6 +762,25 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     conversationChanged,
   });
 
+  const nativePromptAt = normalizePositiveTimestamp(native?.lastPromptAtMs);
+  const prevPromptAt = conversationChanged ? null : prev.lastPromptAt;
+  let lastPromptAt: number | null = nativePromptAt ?? prevPromptAt;
+  if (nativePromptAt === null && !nativeTemporarilyUnavailable) {
+    const promptChangedToNew =
+      promptProgress.latestPrompt !== null &&
+      promptProgress.latestPrompt !== (conversationChanged ? null : prev.latestPrompt);
+    const enteredRunningTurn =
+      status === 'running' && prev.status !== 'running' && prev.status !== 'monitoring';
+    if (promptChangedToNew || enteredRunningTurn) {
+      lastPromptAt = now;
+    } else if (
+      lastPromptAt === null &&
+      (status === 'running' || status === 'monitoring' || status === 'needs_attention')
+    ) {
+      lastPromptAt = now;
+    }
+  }
+
   const runtime: PaneRuntimeState = {
     lastHash: currentHash,
     lastWidth: raw.width,
@@ -770,6 +803,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     customAlias: prev.customAlias,
     lastCompletedAt,
     lastReadAt: prev.lastReadAt,
+    lastPromptAt,
     lastActivityAt,
     latestReply,
     latestPrompt: promptProgress.latestPrompt,
@@ -786,6 +820,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     runtime.customAlias !== prev.customAlias ||
     runtime.lastCompletedAt !== prev.lastCompletedAt ||
     runtime.lastReadAt !== prev.lastReadAt ||
+    runtime.lastPromptAt !== prev.lastPromptAt ||
     !repliesEqual(runtime.latestReply, prev.latestReply);
 
   return {
@@ -840,6 +875,7 @@ export function buildPaneInfo(
     lastCompletedAt: runtime.lastCompletedAt,
     lastActivityAt: runtime.lastActivityAt,
     lastReadAt: runtime.lastReadAt,
+    lastPromptAt: runtime.lastPromptAt,
     latestReply: runtime.latestReply,
     latestPrompt: runtime.latestPrompt,
     hasReplyForLatestPrompt: runtime.hasReplyForLatestPrompt,
@@ -1022,7 +1058,7 @@ const BUCKET_RANK: Record<AttentionBucket, number> = {
   unread_completed: 1,
   pinned: 2,
   running: 3,
-  monitoring: 4,
+  monitoring: 3,
 };
 
 const BUCKET_BASE_SCORE: Record<AttentionBucket, number> = {
@@ -1030,8 +1066,24 @@ const BUCKET_BASE_SCORE: Record<AttentionBucket, number> = {
   unread_completed: 4_000_000_000_000,
   pinned: 3_000_000_000_000,
   running: 2_000_000_000_000,
-  monitoring: 1_000_000_000_000,
+  monitoring: 2_000_000_000_000,
 };
+
+/**
+ * Stable sort timestamp for Priority Attention Queue ordering:
+ * prefers the user's most recent prompt timestamp (`lastPromptAt`) so cards never
+ * jump up and down on poll/spinner/tool ticks or staggered multi-host updates.
+ */
+export function getAttentionSortTimestamp(pane: PaneInfo, bucket: AttentionBucket): number {
+  const promptAt = normalizePositiveTimestamp(pane.lastPromptAt);
+  if (promptAt !== null) {
+    return promptAt;
+  }
+  if (bucket === 'unread_completed') {
+    return pane.lastCompletedAt ?? pane.lastActivityAt;
+  }
+  return pane.lastActivityAt;
+}
 
 /**
  * Returns true when a pane's active supervisory state is a routine scheduled
@@ -1051,45 +1103,39 @@ export function isRoutineScheduledMonitor(pane: Pick<PaneInfo, 'goalProgress'>):
 
 /**
  * Builds the strictly prioritized attention queue:
- * 1. needs_attention (newest activity first)
- * 2. unread_completed (!isPaneActivelyWorking && unread && (completed || lastCompletedAt != null), lastCompletedAt DESC)
- * 3. pinned (pinned panes not already in buckets 1-2, newest activity first)
- * 4. running (active running agent panes not already in buckets 1-3, newest activity first)
- * 5. monitoring (active /goal, Swarm, or continuous supervisory panes; excludes routine cron/timer patrols)
+ * 1. needs_attention (most recent user prompt first)
+ * 2. unread_completed (!isPaneActivelyWorking && unread && (completed || lastCompletedAt != null), most recent prompt first, fallback lastCompletedAt)
+ * 3. pinned (pinned panes not already in buckets 1-2, most recent prompt first)
+ * 4. running + monitoring (unified active tier; excludes routine cron/timer patrols; sorted strictly by most recent prompt DESC so active panes never jump)
  */
 export function buildAttentionQueue(allPanes: PaneInfo[]): AttentionItem[] {
   const items: AttentionItem[] = [];
 
   for (const pane of allPanes) {
     let bucket: AttentionBucket | null = null;
-    let timeScore = pane.lastActivityAt;
 
     if (pane.status === 'needs_attention') {
       bucket = 'needs_attention';
-      timeScore = pane.lastActivityAt;
     } else if (
       !isPaneActivelyWorking(pane) &&
       pane.unread &&
       (pane.status === 'completed' || pane.lastCompletedAt !== null)
     ) {
       bucket = 'unread_completed';
-      timeScore = pane.lastCompletedAt ?? pane.lastActivityAt;
     } else if (pane.pinned) {
       bucket = 'pinned';
-      timeScore = pane.lastActivityAt;
     } else if (pane.isAgent && pane.status === 'running') {
       bucket = 'running';
-      timeScore = pane.lastActivityAt;
     } else if (
       (pane.status === 'monitoring' || pane.goalProgress?.active) &&
       !isRoutineScheduledMonitor(pane)
     ) {
       bucket = 'monitoring';
-      timeScore = pane.lastActivityAt;
     }
 
     if (!bucket) continue;
 
+    const timeScore = getAttentionSortTimestamp(pane, bucket);
     // Normalize timestamp within 0..999_999_999_999ms range (fits easily within safe integers)
     const normalizedTs = Math.max(0, Math.min(999_999_999_999, Math.floor(timeScore / 10)));
     items.push({
@@ -1104,15 +1150,9 @@ export function buildAttentionQueue(allPanes: PaneInfo[]): AttentionItem[] {
     const rankDiff = BUCKET_RANK[a.bucket] - BUCKET_RANK[b.bucket];
     if (rankDiff !== 0) return rankDiff;
 
-    if (a.bucket === 'unread_completed') {
-      const aTime = a.pane.lastCompletedAt ?? a.pane.lastActivityAt;
-      const bTime = b.pane.lastCompletedAt ?? b.pane.lastActivityAt;
-      if (bTime !== aTime) return bTime - aTime;
-    } else {
-      if (b.pane.lastActivityAt !== a.pane.lastActivityAt) {
-        return b.pane.lastActivityAt - a.pane.lastActivityAt;
-      }
-    }
+    const aTime = getAttentionSortTimestamp(a.pane, a.bucket);
+    const bTime = getAttentionSortTimestamp(b.pane, b.bucket);
+    if (bTime !== aTime) return bTime - aTime;
 
     return a.paneKey.localeCompare(b.paneKey);
   });
