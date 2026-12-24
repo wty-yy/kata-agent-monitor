@@ -1,5 +1,5 @@
 const ANSI_STRIP_RE =
-  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
+  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9:;<=>?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
 
 const SHORTCUT_HINT_RE = /(?:^|\s)\?\s+for\s+shortcuts\b/i;
 

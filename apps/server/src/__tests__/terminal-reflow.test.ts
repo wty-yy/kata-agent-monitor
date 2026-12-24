@@ -11,7 +11,7 @@ import {
 } from '@agent-monitor/shared';
 
 function stripAnsi(s: string): string {
-  return s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+  return s.replace(/\x1b\[[0-9:;<=>?]*[ -/]*[@-~]/g, '');
 }
 
 /**
@@ -586,6 +586,18 @@ describe('ANSI-aware terminal viewport reflow', () => {
       expect(inferTerminalCursorStyle(lines)).toBe('bar');
       expect(inferTerminalCursorStyle(['hello', '-- VISUAL LINE -- ? for shortcuts'])).toBe('block');
       expect(inferTerminalCursorStyle(['hello', '-- REPLACE --'])).toBe('underline');
+    });
+
+    it('preserves ISO-8613-3 colon-separated SGR ANSI codes without leaking parameter text into visible width', () => {
+      const colonColored =
+        '\x1b[38:5:199m❐ holomotion\x1b[0m \x1b[38:5:232;48:5:236m 1 agy \x1b[0m \x1b[38:2::255:128:0m10:09\x1b[0m';
+      const res = adaptAnsiLineToCols(colonColored, 40);
+      expect(res.lines.length).toBe(1);
+      const plain = stripAnsi(res.lines[0]);
+      expect(plain).toBe('❐ holomotion  1 agy  10:09');
+      expect(plain).not.toContain('5:199m');
+      expect(plain).not.toContain('48:5:236m');
+      expect(plain).not.toContain('38:2::');
     });
   });
 });

@@ -4,7 +4,7 @@ import type { GoalProgress, GoalStepItem, GoalWorkMode, LatestReplySummary } fro
 // Matches CSI, OSC, DCS/APC/PM/SOS, charset selection, and 2-byte ESC sequences
 const ANSI_OSC_REGEX = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 const ANSI_DCS_REGEX = /\x1b[P^_X][\s\S]*?(?:\x1b\\|\x07)/g;
-const ANSI_CSI_REGEX = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const ANSI_CSI_REGEX = /\x1b\[[0-9:;<=>?]*[ -/]*[@-~]/g;
 const ANSI_CHARSET_REGEX = /\x1b[()*+\-./][A-Za-z0-9]/g;
 const ANSI_SINGLE_REGEX = /\x1b[@-Z\\-_]/g;
 // Control chars other than \n (0x0A) and \t (0x09)
