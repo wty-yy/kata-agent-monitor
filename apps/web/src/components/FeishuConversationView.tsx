@@ -519,14 +519,38 @@ export function FeishuConversationView({
     };
   }, [isRunning, loadTranscript]);
 
-  // Auto-grow composer textarea from single line (32px) up to max-h-36 (144px)
-  useEffect(() => {
+  // Auto-grow composer textarea from exact single line (32px) up to 160px without visible scrollbar
+  const syncTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = '0px';
-    const nextHeight = Math.max(32, Math.min(el.scrollHeight, 144));
+    const MIN_H = 32;
+    const MAX_H = 160;
+    if (!el.value) {
+      el.style.height = `${MIN_H}px`;
+      el.style.overflowY = 'hidden';
+      return;
+    }
+    el.style.overflowY = 'hidden';
+    el.style.height = `${MIN_H}px`;
+    const scrollH = el.scrollHeight;
+    const nextHeight = Math.max(MIN_H, Math.min(scrollH, MAX_H));
     el.style.height = `${nextHeight}px`;
-  }, [draft, pane.key]);
+    el.style.overflowY = scrollH > MAX_H ? 'auto' : 'hidden';
+  }, []);
+
+  useEffect(() => {
+    syncTextareaHeight();
+  }, [draft, pane.key, syncTextareaHeight]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      syncTextareaHeight();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [syncTextareaHeight]);
 
   // Sync draft form fields when opening session editor
   useEffect(() => {
@@ -1185,7 +1209,7 @@ export function FeishuConversationView({
             </div>
           )}
 
-          <div className="flex items-end gap-2 rounded-[22px] border border-[var(--border-panel)] bg-[var(--bg-inset)] p-1.5 transition-colors focus-within:border-[var(--color-accent)]">
+          <div className="flex items-end gap-2 rounded-[22px] border border-[var(--border-panel)] bg-[var(--bg-inset)] p-[6px] transition-colors focus-within:border-[var(--color-accent)]">
             {isMobile && (
               <>
                 <input
@@ -1217,7 +1241,7 @@ export function FeishuConversationView({
                   data-feishu-upload-image="true"
                   title={t('feishu.uploadImageTitle')}
                   aria-label={t('feishu.uploadImageAria')}
-                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-transparent text-[var(--text-secondary)] transition-colors hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] active:scale-[0.94] disabled:cursor-not-allowed disabled:opacity-40"
+                  className="inline-flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-full border border-transparent text-[var(--text-secondary)] transition-colors hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] active:scale-[0.94] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <ImagePlus className="h-4 w-4" />
                 </button>
@@ -1259,7 +1283,7 @@ export function FeishuConversationView({
                     : t('feishu.placeholderDefault')
               }
               className={clsx(
-                'block max-h-36 min-h-[32px] flex-1 resize-none overflow-y-auto bg-transparent py-[6px] text-[13px] leading-[20px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-50',
+                'no-scrollbar block max-h-[160px] min-h-[32px] flex-1 resize-none overflow-y-hidden bg-transparent py-[6px] text-[13px] leading-[20px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-50',
                 isMobile ? 'px-1.5' : 'pr-1.5 pl-3',
               )}
             />
@@ -1269,7 +1293,7 @@ export function FeishuConversationView({
                 type="button"
                 disabled={cancelling}
                 onClick={() => void handleCancelTurn()}
-                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--color-error)] text-white transition-all hover:opacity-90 active:scale-[0.94] disabled:opacity-50"
+                className="inline-flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-full bg-[var(--color-error)] text-white transition-all hover:opacity-90 active:scale-[0.94] disabled:opacity-50"
                 title={t('feishu.stopTurnTitle')}
                 aria-label={t('common.stop')}
               >
@@ -1290,7 +1314,7 @@ export function FeishuConversationView({
                 onClick={() => void handleSend()}
                 title={t('common.send')}
                 aria-label={t('common.send')}
-                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--color-accent)] text-[var(--color-accent-fg)] transition-all hover:bg-[var(--color-accent-hover)] active:scale-[0.94] disabled:cursor-not-allowed disabled:opacity-40"
+                className="inline-flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-full bg-[var(--color-accent)] text-[var(--color-accent-fg)] transition-all hover:bg-[var(--color-accent-hover)] active:scale-[0.94] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {sending ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
