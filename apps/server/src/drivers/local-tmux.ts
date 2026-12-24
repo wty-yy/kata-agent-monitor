@@ -7,8 +7,21 @@ import {
   ALLOWED_TMUX_KEYS,
   normalizePasteForTmux,
   shouldUseAtomicPaste,
+  type HostPathsResponse,
 } from '@agent-monitor/shared';
 import { stripAnsi } from '../enrichment/terminal-cleaner.js';
+import {
+  expandLocalTilde,
+  parseCreatedPaneOutput,
+  parsePaneGeometries,
+  planNextPaneSplit,
+  TMUX_CREATED_PANE_FORMAT,
+  TMUX_WINDOW_META_FORMAT,
+  TMUX_WINDOW_PANES_LAYOUT_FORMAT,
+  validateNoControlChars,
+  validateTmuxWindowId,
+} from './pane-layout.js';
+import { listLocalPaths } from './path-suggest.js';
 import {
   chunkUtf8Buffer,
   clampCaptureLines,
@@ -21,8 +34,11 @@ import {
 } from './tmux-parser.js';
 import type {
   CaptureResult,
+  CreatedTmuxPane,
   HostDriver,
   HostDriverStatus,
+  NewPaneOptions,
+  NewPaneTarget,
   NewWindowOptions,
   PaneFrameResult,
   PaneZoomResult,
@@ -434,26 +450,21 @@ export class LocalTmuxDriver implements HostDriver {
   }
 
   public async newWindow(sessionName: string, opts?: NewWindowOptions): Promise<void> {
-    validateTmuxSessionName(sessionName);
-    const args = ['new-window', '-t', sessionName.trim()];
-    if (opts?.windowName?.trim()) {
-      args.push('-n', opts.windowName.trim());
-    }
-    if (opts?.cwd?.trim()) {
-      args.push('-c', opts.cwd.trim());
-    }
-    if (opts?.command?.trim()) {
-      args.push(opts.command.trim());
-    }
-    await this.execTmux(args, 8000);
+    await this.createWindow(sessionName, opts);
   }
 
-  public async openOrCreateWindow(
+  public async createWindow(
     sessionName: string,
     opts?: NewWindowOptions
-  ): Promise<{ paneId: string; sessionName: string }> {
+  ): Promise<CreatedTmuxPane> {
     validateTmuxSessionName(sessionName);
     const cleanSession = sessionName.trim();
+    const cleanWinName = opts?.windowName?.trim() || undefined;
+    const cleanCwd = opts?.cwd?.trim() ? expandLocalTilde(opts.cwd) : undefined;
+    const cleanCmd = opts?.command?.trim() || undefined;
+    if (cleanWinName) validateNoControlChars(cleanWinName, 'windowName');
+    if (cleanCmd) validateNoControlChars(cleanCmd, 'command');
+
     let sessionExists = false;
     try {
       await this.execTmux(['has-session', '-t', `=${cleanSession}`], 3000);
@@ -463,23 +474,115 @@ export class LocalTmuxDriver implements HostDriver {
     }
 
     const args = sessionExists
-      ? ['new-window', '-P', '-F', '#{pane_id}', '-t', `=${cleanSession}`]
-      : ['new-session', '-d', '-P', '-F', '#{pane_id}', '-s', cleanSession];
+      ? ['new-window', '-P', '-F', TMUX_CREATED_PANE_FORMAT, '-t', `=${cleanSession}`]
+      : ['new-session', '-d', '-P', '-F', TMUX_CREATED_PANE_FORMAT, '-s', cleanSession];
 
-    if (opts?.windowName?.trim()) {
-      args.push('-n', opts.windowName.trim().slice(0, 40));
+    if (cleanWinName) {
+      args.push('-n', cleanWinName);
     }
-    if (opts?.cwd?.trim()) {
-      args.push('-c', opts.cwd.trim());
+    if (cleanCwd) {
+      args.push('-c', cleanCwd);
     }
-    if (opts?.command?.trim()) {
-      args.push(opts.command.trim());
+    if (cleanCmd) {
+      args.push('--', cleanCmd);
     }
 
-    const raw = (await this.execTmux(args, 8000)).trim();
-    const paneId = raw.split(/\r?\n/)[0]?.trim() ?? '';
-    validateTmuxPaneId(paneId);
-    return { paneId, sessionName: cleanSession };
+    const raw = await this.execTmux(args, 8000);
+    return parseCreatedPaneOutput(raw);
+  }
+
+  public async createPaneInWindow(
+    target: NewPaneTarget,
+    opts?: NewPaneOptions
+  ): Promise<CreatedTmuxPane> {
+    validateTmuxSessionName(target.sessionName);
+    const cleanSession = target.sessionName.trim();
+
+    let windowTarget: string;
+    if (target.windowId?.trim()) {
+      const wid = target.windowId.trim();
+      validateTmuxWindowId(wid);
+      windowTarget = wid;
+    } else if (
+      typeof target.windowIndex === 'number' &&
+      Number.isInteger(target.windowIndex) &&
+      target.windowIndex >= 0
+    ) {
+      windowTarget = `=${cleanSession}:${target.windowIndex}`;
+    } else {
+      throw new Error('Either windowId or windowIndex is required when creating a pane');
+    }
+
+    const cleanCwd = opts?.cwd?.trim() ? expandLocalTilde(opts.cwd) : undefined;
+    const cleanCmd = opts?.command?.trim() || undefined;
+    if (cleanCmd) validateNoControlChars(cleanCmd, 'command');
+
+    // Inspect target window and unzoom first if zoomed so pane coordinates are real
+    const metaRaw = await this.execTmux(
+      ['display-message', '-p', '-t', windowTarget, TMUX_WINDOW_META_FORMAT],
+      4000
+    );
+    const metaParts = metaRaw.trim().split('\t');
+    const resolvedWindowId = metaParts[0]?.trim() ?? '';
+    validateTmuxWindowId(resolvedWindowId);
+    const isZoomed = metaParts[3]?.trim() === '1';
+
+    if (isZoomed) {
+      await this.execTmux(['resize-pane', '-Z', '-t', resolvedWindowId], 5000);
+    }
+
+    const layoutRaw = await this.execTmux(
+      ['list-panes', '-t', resolvedWindowId, '-F', TMUX_WINDOW_PANES_LAYOUT_FORMAT],
+      4000
+    );
+    const panes = parsePaneGeometries(layoutRaw);
+    const plan = planNextPaneSplit(panes);
+
+    for (const step of plan.preSplitResize) {
+      await this.execTmux(
+        ['resize-pane', '-t', step.paneId, '-y', String(step.targetHeight)],
+        4000
+      ).catch(() => {});
+    }
+
+    const splitArgs = ['split-window', plan.direction === 'h' ? '-h' : '-v'];
+    if (plan.fullWindow) {
+      splitArgs.push('-f');
+    }
+    splitArgs.push('-P', '-F', TMUX_CREATED_PANE_FORMAT, '-t', plan.targetPaneId);
+    if (cleanCwd) {
+      splitArgs.push('-c', cleanCwd);
+    }
+    if (cleanCmd) {
+      splitArgs.push('--', cleanCmd);
+    }
+
+    const createdRaw = await this.execTmux(splitArgs, 8000);
+    const created = parseCreatedPaneOutput(createdRaw);
+
+    for (const step of plan.rebalance) {
+      await this.execTmux(
+        ['resize-pane', '-t', step.paneId, '-y', String(step.targetHeight)],
+        4000
+      ).catch(() => {});
+    }
+
+    return created;
+  }
+
+  public async listPaths(query: string, limit?: number): Promise<HostPathsResponse> {
+    return listLocalPaths(query, { limit });
+  }
+
+  public async openOrCreateWindow(
+    sessionName: string,
+    opts?: NewWindowOptions
+  ): Promise<{ paneId: string; sessionName: string }> {
+    const created = await this.createWindow(sessionName, {
+      ...opts,
+      windowName: opts?.windowName?.trim() ? opts.windowName.trim().slice(0, 40) : undefined,
+    });
+    return { paneId: created.paneId, sessionName: created.sessionName };
   }
 
   public async renameSession(oldName: string, newName: string): Promise<void> {

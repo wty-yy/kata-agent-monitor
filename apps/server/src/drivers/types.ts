@@ -1,4 +1,4 @@
-import type { HostConnectionState } from '@agent-monitor/shared';
+import type { HostConnectionState, HostPathsResponse } from '@agent-monitor/shared';
 
 export interface RawTmuxPane {
   sessionId: string;
@@ -46,6 +46,24 @@ export interface NewWindowOptions {
   command?: string;
 }
 
+export interface NewPaneTarget {
+  sessionName: string;
+  windowId?: string;
+  windowIndex?: number;
+}
+
+export interface NewPaneOptions {
+  cwd?: string;
+  command?: string;
+}
+
+export interface CreatedTmuxPane {
+  paneId: string;
+  sessionName: string;
+  windowId: string;
+  windowIndex: number;
+}
+
 export interface HostDriverStatus {
   connectionState: HostConnectionState;
   latencyMs: number | null;
@@ -86,6 +104,9 @@ export interface HostDriver {
   pasteImage?(paneId: string, imageBytes: Buffer, mimeType: string): Promise<PasteImageResult>;
   sendKey(paneId: string, tmuxKey: string): Promise<void>;
   newWindow(sessionName: string, opts?: NewWindowOptions): Promise<void>;
+  createWindow?(sessionName: string, opts?: NewWindowOptions): Promise<CreatedTmuxPane>;
+  createPaneInWindow?(target: NewPaneTarget, opts?: NewPaneOptions): Promise<CreatedTmuxPane>;
+  listPaths?(query: string, limit?: number): Promise<HostPathsResponse>;
   openOrCreateWindow?(
     sessionName: string,
     opts?: NewWindowOptions

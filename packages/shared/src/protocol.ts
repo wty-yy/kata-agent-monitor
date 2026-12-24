@@ -3,11 +3,20 @@ import type {
   ConversationTranscriptResponse,
   FeishuSessionMeta,
   HostInfo,
+  HostPathsResponse,
+  KittyPaneMeta,
   LatestReplySummary,
   MonitorSnapshot,
+  NewTmuxTargetMode,
   PaneCaptureResponse,
   PaneInfo,
+  PaneSourceKind,
+  PathSuggestionItem,
+  PathSuggestionMatchKind,
   SshConfigHost,
+  StandalonePaneMeta,
+  StandaloneTranscriptResponse,
+  StandaloneTranscriptSource,
 } from './types.js';
 import type { NormalizedSnapshot, SnapshotDelta } from './snapshot-delta.js';
 import type { PaneTermDelta } from './pane-term-delta.js';
@@ -72,9 +81,25 @@ export interface MarkAllReadRequest {
 export interface NewWindowRequest {
   hostId: string;
   sessionName: string;
+  /** 'window' (default) creates a new tmux window (or new session if missing); 'pane' splits inside an existing window using left-to-right bottom-left -> bottom-right layout. */
+  mode?: NewTmuxTargetMode;
+  /** Target tmux window ID (e.g. '@12') when mode === 'pane'. */
+  windowId?: string;
+  /** Optional fallback window index when mode === 'pane' and windowId is omitted. */
+  windowIndex?: number;
   windowName?: string;
   cwd?: string;
   command?: string;
+}
+
+export interface NewWindowResponse {
+  ok: true;
+  mode: NewTmuxTargetMode;
+  paneId: string;
+  paneKey: string;
+  sessionName: string;
+  windowId: string;
+  windowIndex: number;
 }
 
 export interface RenameSessionRequest {
@@ -204,4 +229,17 @@ export type ClientPaneTermMessage =
   | { type: 'resume' }
   | { type: 'ping' };
 
-export type { ConversationTranscriptResponse, FeishuSessionMeta, PaneCaptureResponse };
+export type {
+  ConversationTranscriptResponse,
+  FeishuSessionMeta,
+  HostPathsResponse,
+  KittyPaneMeta,
+  NewTmuxTargetMode,
+  PaneCaptureResponse,
+  PaneSourceKind,
+  PathSuggestionItem,
+  PathSuggestionMatchKind,
+  StandalonePaneMeta,
+  StandaloneTranscriptResponse,
+  StandaloneTranscriptSource,
+};

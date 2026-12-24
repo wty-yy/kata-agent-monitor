@@ -63,7 +63,31 @@ export interface GoalProgress {
 
 export type EnrichmentSource = 'native' | 'tmux' | 'hybrid';
 
-export type PaneSourceKind = 'tmux' | 'feishu';
+export type PaneSourceKind = 'tmux' | 'feishu' | 'kitty' | 'standalone';
+
+export type StandaloneTranscriptSource = 'agy' | 'claude' | 'codex' | 'none';
+
+export interface KittyPaneMeta {
+  socketPath: string;
+  kittyPid: number;
+  osWindowId: number;
+  tabId: number;
+  tabTitle: string;
+  windowId: number;
+  isFocused: boolean;
+}
+
+export interface StandalonePaneMeta {
+  pid: number;
+  ppid: number;
+  tty: string | null;
+  terminalApp: string;
+  terminalLabel: string;
+  cmdline: string;
+  startedAt: number | null;
+  transcriptSource: StandaloneTranscriptSource;
+  canSendInput: boolean;
+}
 
 export interface FeishuPendingApproval {
   approvalId: string;
@@ -144,6 +168,25 @@ export interface ConversationTranscriptResponse {
   feishuMeta: FeishuSessionMeta | null;
 }
 
+export interface StandaloneTranscriptResponse {
+  paneKey: string;
+  conversationId: string | null;
+  sessionTitle: string | null;
+  model: string | null;
+  cwd: string;
+  agentType: AgentKind;
+  updatedAt: number;
+  turns: ConversationTurnItem[];
+  totalTurns: number;
+  truncated: boolean;
+  terminalApp: string;
+  terminalLabel: string;
+  pid: number;
+  tty: string | null;
+  transcriptSource: StandaloneTranscriptSource;
+  standaloneMeta: StandalonePaneMeta | null;
+}
+
 export interface HostStats {
   totalPanes: number;
   agentPanes: number;
@@ -222,10 +265,14 @@ export interface PaneInfo {
   currentProgress?: string | null;
   goalProgress?: GoalProgress | null;
   enrichmentSource: EnrichmentSource;
-  /** Distinguishes standard tmux panes from headless `feishu-agent` sessions. Defaults to `'tmux'`. */
+  /** Distinguishes standard tmux panes from headless `feishu-agent`, native `kitty`, and `standalone` sessions. Defaults to `'tmux'`. */
   sourceKind?: PaneSourceKind;
   /** Rich metadata for `feishu-agent` sessions (`sourceKind === 'feishu'`). */
   feishuMeta?: FeishuSessionMeta | null;
+  /** Rich metadata for native Kitty remote-control windows (`sourceKind === 'kitty'`). */
+  kittyMeta?: KittyPaneMeta | null;
+  /** Rich metadata for standalone non-tmux terminal agents (`sourceKind === 'standalone'`). */
+  standaloneMeta?: StandalonePaneMeta | null;
 }
 
 export interface TmuxWindowTree {
@@ -299,6 +346,86 @@ export interface PaneCaptureResponse {
   width: number;
   height: number;
   capturedAt: number;
+}
+
+export type NewTmuxTargetMode = 'window' | 'pane';
+
+export type PathSuggestionMatchKind = 'child' | 'prefix' | 'segment';
+
+export interface PathSuggestionItem {
+  /** Absolute directory path on the target host, e.g. `/home/yy/Coding/GitHub` */
+  path: string;
+  /** Display path with leading `~` when inside `homeDir`, e.g. `~/Coding/GitHub` */
+  displayPath: string;
+  /** Directory basename, e.g. `GitHub` (or `~` for `homeDir`, `/` for root) */
+  name: string;
+  matchKind: PathSuggestionMatchKind;
+}
+
+export interface HostPathsResponse {
+  homeDir: string;
+  baseDir: string;
+  query: string;
+  items: PathSuggestionItem[];
+}
+
+export const KITTY_SESSION_ID = '$kitty';
+export const KITTY_SESSION_NAME = 'kitty';
+
+export const STANDALONE_SESSION_ID = '$standalone';
+export const STANDALONE_SESSION_NAME = 'standalone';
+
+export const VIRTUAL_SESSION_IDS: ReadonlySet<string> = new Set([
+  '$feishu-agent',
+  KITTY_SESSION_ID,
+  STANDALONE_SESSION_ID,
+]);
+
+export const VIRTUAL_SESSION_NAMES: ReadonlySet<string> = new Set([
+  'feishu-agent',
+  KITTY_SESSION_NAME,
+  STANDALONE_SESSION_NAME,
+]);
+
+export function isVirtualSessionId(sessionId: string): boolean {
+  return VIRTUAL_SESSION_IDS.has(sessionId);
+}
+
+export function isVirtualSessionName(sessionName: string): boolean {
+  return VIRTUAL_SESSION_NAMES.has(sessionName);
+}
+
+export function makeKittyPaneId(kittyPid: number, windowId: number): string {
+  return `kitty:${kittyPid}:${windowId}`;
+}
+
+export function isKittyPaneId(paneId: string): boolean {
+  return /^kitty:\d+:\d+$/.test(paneId);
+}
+
+export function parseKittyPaneId(paneId: string): { kittyPid: number; windowId: number } | null {
+  const m = paneId.match(/^kitty:(\d+):(\d+)$/);
+  if (!m) return null;
+  const kittyPid = Number.parseInt(m[1], 10);
+  const windowId = Number.parseInt(m[2], 10);
+  if (!Number.isFinite(kittyPid) || !Number.isFinite(windowId)) return null;
+  return { kittyPid, windowId };
+}
+
+export function makeStandalonePaneId(pid: number): string {
+  return `standalone:${pid}`;
+}
+
+export function isStandalonePaneId(paneId: string): boolean {
+  return /^standalone:\d+$/.test(paneId);
+}
+
+export function parseStandalonePaneId(paneId: string): { pid: number } | null {
+  const m = paneId.match(/^standalone:(\d+)$/);
+  if (!m) return null;
+  const pid = Number.parseInt(m[1], 10);
+  if (!Number.isFinite(pid) || pid <= 0) return null;
+  return { pid };
 }
 
 export function makePaneKey(hostId: string, paneId: string): string {
