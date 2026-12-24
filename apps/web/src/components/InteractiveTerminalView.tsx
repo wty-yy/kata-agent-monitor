@@ -419,9 +419,11 @@ export function InteractiveTerminalView({
       }
       imeBridgeRef.current?.resetTextarea();
       sendRawInputRef.current?.(seq);
-      focusTerminalKeepingKeyboard();
+      if (!isMobile) {
+        focusTerminalKeepingKeyboard();
+      }
     },
-    [exitSelectMode, focusTerminalKeepingKeyboard],
+    [exitSelectMode, focusTerminalKeepingKeyboard, isMobile],
   );
 
   const handleToggleSelectMode = useCallback(() => {

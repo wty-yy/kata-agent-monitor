@@ -129,17 +129,15 @@ const MAX_CELL_RATIO = 0.72;
 const DEFAULT_LINE_HEIGHT = 1.22;
 const DESKTOP_MIN_LINE_HEIGHT = 1.04;
 const DESKTOP_VERTICAL_CHROME_PX = 24; // 20px .xterm vertical padding + 4px subpixel safety cushion
-const MOBILE_MIN_LINE_HEIGHT = 1.0;
-const MOBILE_MAX_LINE_HEIGHT = 1.32;
-const MOBILE_VERTICAL_FIT_MIN_FONT = 6;
-const MOBILE_VERTICAL_FIT_MIN_HOST_HEIGHT = 180;
+const MOBILE_SLICE_MIN_LINE_HEIGHT = 1.12;
+const MOBILE_SLICE_MAX_LINE_HEIGHT = 1.34;
+const MOBILE_EXACT_FIT_CHROME_PX = 9; // 8px (.xterm padding 4px top + 4px bottom) + 1px subpixel guard
 const DEFAULT_CHAR_HEIGHT_RATIO = 1.18;
 const MIN_CHAR_HEIGHT_RATIO = 1.0;
 const MAX_CHAR_HEIGHT_RATIO = 1.48;
 const AUTO_FIT_MIN_FONT_SIZE = 6;
 const AUTO_FIT_CHROME_PX = 46; // 28px .xterm padding + 12px scrollbar + 6px crisp margin
 const MOBILE_WRAP_CHROME_PX = 18; // 12-16px mobile .xterm horizontal padding + 2-6px crisp right margin
-const MOBILE_VERTICAL_CHROME_PX = 4; // 4px .xterm vertical padding (2px top + 2px bottom)
 const PREFERRED_CONTENT_CHROME_PX = 62;
 const RIGHT_EDGE_GUARD_PX = 32;
 const MOBILE_RIGHT_EDGE_GUARD_PX = 14;
@@ -160,49 +158,35 @@ function readStoredMobileWrap(): boolean {
   return true;
 }
 
-function computeMobileVerticalFit(
-  frameHeight: number,
-  prefFontSize: number,
+/**
+ * Computes a gentle lineHeight on mobile so an integer number of terminal rows
+ * fills the exact visible screen height between the top toolbar and bottom composer
+ * with zero vertical overflow, zero vertical scrollbar, and no awkward bottom gap.
+ */
+function computeMobileExactViewportLineHeight(
+  fontSize: number,
   hostClientHeight: number,
   charHeightRatio: number,
-): { fontSize: number; lineHeight: number } {
-  if (frameHeight <= 0 || hostClientHeight <= 0) {
-    return { fontSize: prefFontSize, lineHeight: DEFAULT_LINE_HEIGHT };
+): number {
+  if (fontSize <= 0 || hostClientHeight < 120) {
+    return DEFAULT_LINE_HEIGHT;
   }
-  const availPx = Math.max(120, hostClientHeight - MOBILE_VERTICAL_CHROME_PX);
-  const targetCellH = availPx / frameHeight;
-  const baseLinePxAtPref = prefFontSize * charHeightRatio;
+  const availH = Math.max(80, hostClientHeight - MOBILE_EXACT_FIT_CHROME_PX);
+  const baseCellH = Math.max(6, fontSize * charHeightRatio);
+  const nominalRows = Math.max(5, Math.floor(availH / (baseCellH * DEFAULT_LINE_HEIGHT)));
 
-  if (baseLinePxAtPref * DEFAULT_LINE_HEIGHT <= targetCellH) {
-    return { fontSize: prefFontSize, lineHeight: DEFAULT_LINE_HEIGHT };
-  }
-
-  // First tighten lineHeight while keeping the user's preferred fontSize completely intact
-  const neededLh = targetCellH / Math.max(1, baseLinePxAtPref);
-  if (neededLh >= MOBILE_MIN_LINE_HEIGHT) {
-    const steppedLh = Math.max(
-      MOBILE_MIN_LINE_HEIGHT,
-      Math.min(DEFAULT_LINE_HEIGHT, Math.floor(neededLh * 100) / 100),
-    );
-    return { fontSize: prefFontSize, lineHeight: steppedLh };
+  // First check whether 1 extra row fits comfortably with minimal tightening
+  const tightLh = Math.floor((availH / ((nominalRows + 1) * baseCellH)) * 100) / 100;
+  if (tightLh >= 1.16 && tightLh <= DEFAULT_LINE_HEIGHT) {
+    return tightLh;
   }
 
-  // If even minimum lineHeight overflows vertically, gently fit fontSize down to readable floor
-  const rawFont = targetCellH / Math.max(0.5, charHeightRatio * MOBILE_MIN_LINE_HEIGHT);
-  const steppedFont = Math.floor(rawFont * 2) / 2;
-  const clampedFont = Math.max(
-    MOBILE_VERTICAL_FIT_MIN_FONT,
-    Math.min(prefFontSize, steppedFont),
+  // Otherwise gently expand lineHeight so `nominalRows` fills the exact screen height
+  const fillLh = Math.floor((availH / (nominalRows * baseCellH)) * 100) / 100;
+  return Math.max(
+    MOBILE_SLICE_MIN_LINE_HEIGHT,
+    Math.min(MOBILE_SLICE_MAX_LINE_HEIGHT, fillLh),
   );
-  // Use the largest clean lineHeight that fits at clampedFont
-  const bestLh = Math.max(
-    MOBILE_MIN_LINE_HEIGHT,
-    Math.min(
-      DEFAULT_LINE_HEIGHT,
-      Math.floor((targetCellH / Math.max(1, clampedFont * charHeightRatio)) * 100) / 100,
-    ),
-  );
-  return { fontSize: clampedFont, lineHeight: bestLh };
 }
 
 const ANSI_STRIP_RE =
@@ -390,7 +374,6 @@ export function SinglePaneTerminalView({
   const isFullscreenRef = useRef(isFullscreen);
   isFullscreenRef.current = isFullscreen;
   const prevIsFullscreenRef = useRef(isFullscreen);
-  const fullscreenExitedAtRef = useRef<number>(-Infinity);
 
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const terminalWrapperRef = useRef<HTMLDivElement | null>(null);
@@ -404,6 +387,19 @@ export function SinglePaneTerminalView({
   const pendingFrameRef = useRef<PaneTerminalFrame | null>(null);
   const stickToBottomRef = useRef(true);
   const altLocalViewportOffsetRef = useRef(0);
+  const altSliceOffsetRef = useRef(0);
+  const altSliceMaxOffsetRef = useRef(0);
+  const lastAdaptedAltStateRef = useRef<{
+    frame: PaneTerminalFrame;
+    renderLines: string[];
+    totalLines: number;
+    cursorVisualRow: number;
+    cursorVisualCol: number;
+    baseVisualRowMap: VisualRowMapping[] | null;
+    rows: number;
+    cols: number;
+  } | null>(null);
+  const altSliceDrawRafRef = useRef<number | null>(null);
   const prevZoomedRef = useRef(pane.windowZoomed);
   const pendingWritesRef = useRef(0);
   const ignoreScrollUntilRef = useRef(0);
@@ -415,21 +411,14 @@ export function SinglePaneTerminalView({
   const charHeightRatioRef = useRef<number>(DEFAULT_CHAR_HEIGHT_RATIO);
   const appliedFontSizeRef = useRef<number>(fontSize);
   const appliedLineHeightRef = useRef<number>(DEFAULT_LINE_HEIGHT);
-  const lastStableMobileFitRef = useRef<{
-    fontSize: number;
-    lineHeight: number;
-    isFullscreen: boolean;
-  } | null>(null);
   const lockedMobileFitRef = useRef<{
-    frameHeight: number;
     hostHeight: number;
-    prefFontSize: number;
     fontSize: number;
     lineHeight: number;
-    isFullscreen: boolean;
+    mobileWrap: boolean;
   } | null>(null);
+  const prevMobileFitRowsRef = useRef<number>(0);
   const verifyPassCountRef = useRef<number>(0);
-  const effectiveAltRowsRef = useRef<number>(pane.height || 30);
   const maxFailedMobileLhRef = useRef<{ fontSize: number; lh: number } | null>(null);
   const verifyRafRef = useRef<number | null>(null);
   const lastFitContextRef = useRef<{
@@ -533,42 +522,16 @@ export function SinglePaneTerminalView({
   );
   const lastTouchGestureAtRef = useRef<number>(0);
   const lastTapClickHandledAtRef = useRef<number>(0);
-  const taWasFocusedAtTouchStartRef = useRef<boolean>(false);
-  const maxVpHeightByModeRef = useRef<{
-    normal: { orient: 'port' | 'land'; maxH: number };
-    fullscreen: { orient: 'port' | 'land'; maxH: number };
-  }>({
-    normal: { orient: 'port', maxH: 0 },
-    fullscreen: { orient: 'port', maxH: 0 },
-  });
-  const isMobileKeyboardLikelyOpen = useCallback((): boolean => {
-    if (typeof window === 'undefined') return false;
-    const curVvH = window.visualViewport?.height || window.innerHeight || 0;
-    const orient: 'port' | 'land' = window.innerWidth > window.innerHeight ? 'land' : 'port';
-    const isFs = isFullscreenRef.current;
-    const bucket = isFs
-      ? maxVpHeightByModeRef.current.fullscreen
-      : maxVpHeightByModeRef.current.normal;
-    // During the brief grace period after exiting fullscreen, mobile browsers may still report
-    // the taller fullscreen viewport before restoring browser bars — avoid polluting normal.maxH.
-    const allowGrow = isFs || performance.now() - fullscreenExitedAtRef.current >= 400;
-    if (bucket.orient !== orient) {
-      if (allowGrow) {
-        bucket.orient = orient;
-        bucket.maxH = curVvH;
-      }
-    } else if (allowGrow && curVvH > bucket.maxH) {
-      bucket.maxH = curVvH;
-    }
-    return curVvH > 0 && bucket.maxH > 0 && bucket.maxH - curVvH > 120;
-  }, []);
   const mouseDownPointRef = useRef<{ x: number; y: number; at: number } | null>(null);
   const emitRemoteClickRef = useRef<((clientX: number, clientY: number) => boolean) | null>(null);
-  const sendRawInputRef = useRef<((data: string) => void) | null>(null);
-  const sendPasteRef = useRef<((text: string) => void) | null>(null);
-  const snapToBottomRef = useRef<(() => void) | null>(null);
+  const sendRawInputRef = useRef<
+    ((data: string, options?: { snapToBottom?: boolean }) => void) | null
+  >(null);
+  const sendPasteRef = useRef<
+    ((text: string, options?: { snapToBottom?: boolean }) => void) | null
+  >(null);
   const composerFocusedRef = useRef<boolean>(false);
-  const composerSnapTimersRef = useRef<number[]>([]);
+  const composerSubmitTimersRef = useRef<number[]>([]);
   const forceReconnectRef = useRef<(() => void) | null>(null);
 
   // Sticky mobile modifier state (Ctrl / Alt / Shift) combining with mobile soft keyboard & special keys
@@ -615,42 +578,13 @@ export function SinglePaneTerminalView({
   const [isAtBottom, setIsAtBottom] = useState(true);
   const [hasUnseenOutput, setHasUnseenOutput] = useState(false);
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
-  const [isAltScreen, setIsAltScreen] = useState(false);
-  const nativeAltScroll = disableAutoShrink && isAltScreen;
-  const nativeAltScrollRef = useRef(nativeAltScroll);
-  nativeAltScrollRef.current = nativeAltScroll;
-  const nativeAltStickToBottomRef = useRef(true);
-  const nativeIgnoreScrollUntilRef = useRef(0);
-
-  // Snap mobile native-scroll container cleanly to bottom once `.am-xterm-host-native-scroll` attaches
-  useEffect(() => {
-    if (!nativeAltScroll) return;
-    let cancelled = false;
-    const snap = () => {
-      if (cancelled || !containerRef.current || !nativeAltStickToBottomRef.current) return;
-      const el = containerRef.current;
-      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
-      if (maxTop > 0 && Math.abs(el.scrollTop - maxTop) > 1) {
-        nativeIgnoreScrollUntilRef.current = performance.now() + 140;
-        el.scrollTop = maxTop;
-      }
-    };
-    const r1 = window.requestAnimationFrame(() => {
-      snap();
-      window.requestAnimationFrame(snap);
-    });
-    return () => {
-      cancelled = true;
-      window.cancelAnimationFrame(r1);
-    };
-  }, [nativeAltScroll, pane.key]);
 
   useEffect(() => {
     return () => {
-      for (const id of composerSnapTimersRef.current) {
+      for (const id of composerSubmitTimersRef.current) {
         window.clearTimeout(id);
       }
-      composerSnapTimersRef.current = [];
+      composerSubmitTimersRef.current = [];
     };
   }, []);
 
@@ -661,37 +595,22 @@ export function SinglePaneTerminalView({
       setSelectionHandles(null);
       setSelectedCharCount(0);
     }
-    snapToBottomRef.current?.();
+    // Bottom composer is completely independent: never yank the upper terminal to bottom
     if (text.length > 0) {
-      sendPasteRef.current?.(text);
+      sendPasteRef.current?.(text, { snapToBottom: false });
       if (submit) {
         const timerId = window.setTimeout(() => {
-          sendRawInputRef.current?.('\r');
-          snapToBottomRef.current?.();
+          sendRawInputRef.current?.('\r', { snapToBottom: false });
         }, 60);
-        composerSnapTimersRef.current.push(timerId);
+        composerSubmitTimersRef.current.push(timerId);
       }
     } else if (submit) {
-      sendRawInputRef.current?.('\r');
+      sendRawInputRef.current?.('\r', { snapToBottom: false });
     }
   }, []);
 
   const handleComposerFocusChange = useCallback((focused: boolean) => {
     composerFocusedRef.current = focused;
-    for (const id of composerSnapTimersRef.current) {
-      window.clearTimeout(id);
-    }
-    composerSnapTimersRef.current = [];
-    if (!focused) return;
-    const snapNow = () => {
-      nativeAltStickToBottomRef.current = true;
-      snapToBottomRef.current?.();
-    };
-    snapNow();
-    composerSnapTimersRef.current = [
-      window.setTimeout(snapNow, 120),
-      window.setTimeout(snapNow, 320),
-    ];
   }, []);
 
   // Direct in-place xterm.js touch selection (explicitly enabled only via the "选字" keybar toggle)
@@ -829,21 +748,7 @@ export function SinglePaneTerminalView({
     const term = termRef.current;
     if (!term) return;
     const buf = term.buffer.active;
-    let targetRow = selectionEndpointsRef.current?.start.row;
-    if (targetRow === undefined) {
-      const hostEl = containerRef.current;
-      const screenEl = hostEl?.querySelector('.xterm-screen') as HTMLElement | null;
-      if (hostEl && nativeAltScrollRef.current && screenEl && screenEl.clientHeight > 0) {
-        const rowH = screenEl.clientHeight / Math.max(1, term.rows);
-        const midY = hostEl.scrollTop + hostEl.clientHeight * 0.5;
-        targetRow = Math.max(
-          0,
-          Math.min(buf.length - 1, buf.viewportY + Math.floor(midY / Math.max(1, rowH))),
-        );
-      } else {
-        targetRow = buf.baseY + buf.cursorY;
-      }
-    }
+    const targetRow = selectionEndpointsRef.current?.start.row ?? buf.baseY + buf.cursorY;
     const endpoints = selectLogicalLineAtBufferRow(term, targetRow, visualRowMapRef.current);
     if (endpoints) {
       applySelectionEndpoints(endpoints, true);
@@ -876,7 +781,10 @@ export function SinglePaneTerminalView({
         resetModifiersRef.current();
       }
       imeBridgeRef.current?.resetTextarea();
-      sendRawInputRef.current?.(seq);
+      sendRawInputRef.current?.(
+        seq,
+        disableAutoShrinkRef.current ? { snapToBottom: false } : undefined,
+      );
       if (!disableAutoShrinkRef.current) {
         focusTerminalKeepingKeyboard();
       }
@@ -971,11 +879,9 @@ export function SinglePaneTerminalView({
               targetCols = Math.max(frame.width, safeProposedCols);
             }
             if (frame.alternateOn && frame.height > 0) {
-              // On mobile alt-screen TUI panes, render all visual pane rows (including wrapped rows)
-              // into .xterm-screen so native browser GPU scrolling replaces jerky 18px xterm jumps.
-              targetRows = nativeAltScrollRef.current
-                ? visualAltRows
-                : Math.max(5, Math.min(proposed.rows, visualAltRows));
+              // Fit alt-screen TUI panes to exact viewport height on BOTH desktop and mobile
+              // so `baseY === 0` (zero vertical overflow, zero vertical scrollbar).
+              targetRows = Math.max(5, Math.min(proposed.rows, visualAltRows));
             } else {
               targetRows = Math.max(10, proposed.rows);
             }
@@ -1081,140 +987,97 @@ export function SinglePaneTerminalView({
         );
       }
 
-      // Mobile alt-screen post-render vertical calibration (works in BOTH small window and fullscreen):
-      // 1) Eliminates overflow if font metrics quantized slightly taller than estimated,
-      // 2) Expands lineHeight (sub-pixel DPR granularity in xterm.js, up to MOBILE_MAX_LINE_HEIGHT) to eliminate empty bottom gap,
-      // 3) Locks converged (fontSize, lineHeight) in lockedMobileFitRef keyed on effectiveRows so scrolling NEVER oscillates.
-      const effectiveRows =
-        nativeAltScrollRef.current && frame.alternateOn
-          ? Math.max(5, effectiveAltRowsRef.current || frame.height)
-          : frame.height;
+      // Mobile exact-viewport vertical calibration (works both with keyboard closed AND open):
+      // 1) Eliminates 1px DPR overflow if xterm cell height quantized slightly taller than estimated,
+      // 2) Fine-tunes lineHeight (up to MOBILE_SLICE_MAX_LINE_HEIGHT) so full-screen alt-screen rows
+      //    fill the exact terminal height between top bar and bottom composer with zero bottom gap,
+      // 3) Locks converged lineHeight in lockedMobileFitRef keyed on (hostHeight, fontSize, mobileWrap)
+      //    so subsequent live frames NEVER oscillate.
       const targetFontSize = fontAutoFitRef.current
         ? defaultFontSizeRef.current
         : fontSizeRef.current;
-      const shouldMobileVerticalFit =
-        nativeAltScrollRef.current &&
-        !mobileWrapRef.current &&
-        fontAutoFitRef.current &&
+      const shouldMobileExactFit =
+        disableAutoShrinkRef.current &&
         frame.alternateOn &&
-        effectiveRows > 0 &&
-        hostEl.clientHeight >= MOBILE_VERTICAL_FIT_MIN_HOST_HEIGHT &&
-        !isMobileKeyboardLikelyOpen();
+        hostEl.clientHeight >= 120 &&
+        !selectModeRef.current;
 
-      if (allowOverflowNudge && shouldMobileVerticalFit) {
-        const canPersistStableFit =
-          isFullscreenRef.current || performance.now() - fullscreenExitedAtRef.current >= 400;
-        const availScreenH = Math.max(120, hostEl.clientHeight - MOBILE_VERTICAL_CHROME_PX);
-        const overflowsBottom =
-          screenRect.height > availScreenH + 0.25 || hostEl.scrollHeight > hostEl.clientHeight;
-        const bottomGapPx = availScreenH - screenRect.height;
+      if (allowOverflowNudge && shouldMobileExactFit) {
+        const xtermEl = hostEl.querySelector('.xterm') as HTMLElement | null;
+        const xtermCs = xtermEl ? window.getComputedStyle(xtermEl) : null;
+        const xtermPadY = xtermCs
+          ? (parseFloat(xtermCs.paddingTop) || 0) + (parseFloat(xtermCs.paddingBottom) || 0)
+          : 8;
+        const availMobileH = Math.max(80, hostEl.clientHeight - xtermPadY);
+        const viewportElNow = hostEl.querySelector('.xterm-viewport') as HTMLElement | null;
+        const overflowsBottomMobile =
+          term.buffer.active.baseY > 0 ||
+          screenRect.height > availMobileH + 0.5 ||
+          hostEl.scrollHeight > hostEl.clientHeight + 1 ||
+          Boolean(viewportElNow && viewportElNow.scrollHeight > viewportElNow.clientHeight + 1);
+        const droppedRowAfterExpand =
+          prevMobileFitRowsRef.current > 0 &&
+          term.rows < prevMobileFitRowsRef.current &&
+          appliedLh > DEFAULT_LINE_HEIGHT + 0.01;
+        const bottomGapPx = availMobileH - screenRect.height;
 
-        if (overflowsBottom && verifyPassCountRef.current < MAX_VERIFY_PASSES) {
+        if (
+          (overflowsBottomMobile || droppedRowAfterExpand) &&
+          verifyPassCountRef.current < MAX_VERIFY_PASSES
+        ) {
           verifyPassCountRef.current += 1;
           const prevFailed = maxFailedMobileLhRef.current;
-          if (!prevFailed || prevFailed.fontSize !== appliedSize || appliedLh < prevFailed.lh) {
+          if (!prevFailed || Math.abs(prevFailed.fontSize - appliedSize) >= 0.05 || appliedLh < prevFailed.lh) {
             maxFailedMobileLhRef.current = { fontSize: appliedSize, lh: appliedLh };
           }
-          const calibrated = computeMobileVerticalFit(
-            effectiveRows,
-            targetFontSize,
-            hostEl.clientHeight,
-            charHeightRatioRef.current,
+          const nextLh = Math.max(
+            MOBILE_SLICE_MIN_LINE_HEIGHT,
+            Math.round((appliedLh - 0.02) * 100) / 100,
           );
-          let nextFont = calibrated.fontSize;
-          let nextLh = calibrated.lineHeight;
-          if (appliedLh > DEFAULT_LINE_HEIGHT + 0.01 && nextFont >= appliedSize - 0.05) {
-            // Gently step back down if bottom-gap lineHeight expansion overshot by 1 device pixel
-            const baseCellH =
-              measuredCellH > 4 ? measuredCellH / appliedLh : appliedSize * charHeightRatioRef.current;
-            const targetCellH = availScreenH / effectiveRows;
-            const exactLh = Math.floor((targetCellH / Math.max(1, baseCellH)) * 100) / 100;
-            nextFont = appliedSize;
-            nextLh = Math.max(
-              MOBILE_MIN_LINE_HEIGHT,
-              Math.min(Math.round((appliedLh - 0.02) * 100) / 100, exactLh),
-            );
-          } else if (nextFont >= appliedSize - 0.05 && nextLh >= appliedLh - 0.01) {
-            // Guarantee monotonic downward progress when xterm DPR quantization rounded a row up by 1px
-            if (appliedLh > MOBILE_MIN_LINE_HEIGHT + 0.015) {
-              nextLh = Math.max(MOBILE_MIN_LINE_HEIGHT, Math.round((appliedLh - 0.03) * 100) / 100);
-            } else if (appliedSize > MOBILE_VERTICAL_FIT_MIN_FONT) {
-              nextFont = Math.max(
-                MOBILE_VERTICAL_FIT_MIN_FONT,
-                Math.round((appliedSize - 0.5) * 2) / 2,
-              );
-              const targetCellH = availScreenH / effectiveRows;
-              nextLh = Math.max(
-                MOBILE_MIN_LINE_HEIGHT,
-                Math.min(
-                  DEFAULT_LINE_HEIGHT,
-                  Math.floor((targetCellH / Math.max(1, nextFont * charHeightRatioRef.current)) * 100) /
-                    100,
-                ),
-              );
-            }
-          }
-          if (nextFont < appliedSize - 0.05 || nextLh < appliedLh - 0.015) {
-            if (canPersistStableFit) {
-              lastStableMobileFitRef.current = {
-                fontSize: nextFont,
-                lineHeight: nextLh,
-                isFullscreen: isFullscreenRef.current,
-              };
-            }
+          if (nextLh < appliedLh - 0.01) {
             lockedMobileFitRef.current = {
-              frameHeight: effectiveRows,
               hostHeight: hostEl.clientHeight,
-              prefFontSize: targetFontSize,
-              fontSize: nextFont,
+              fontSize: appliedSize,
               lineHeight: nextLh,
-              isFullscreen: isFullscreenRef.current,
+              mobileWrap: mobileWrapRef.current,
             };
             if (renderFrameToXtermRef.current) {
               renderFrameToXtermRef.current(frame, {
-                overrideFontSize: nextFont,
+                overrideFontSize: appliedSize,
                 overrideLineHeight: nextLh,
               });
             } else {
-              applyFontAndResize(term, fitRef.current, frame, nextFont, nextLh, effectiveRows);
+              applyFontAndResize(term, fitRef.current, frame, appliedSize, nextLh);
             }
             return;
           }
         } else if (
-          !overflowsBottom &&
-          bottomGapPx > 14 &&
+          !overflowsBottomMobile &&
+          bottomGapPx > 6 &&
+          lastVisualRowsRef.current >= term.rows &&
           measuredCellH > 4 &&
           verifyPassCountRef.current < MAX_VERIFY_PASSES
         ) {
-          // Fill remaining bottom slack via fine lineHeight tuning (up to MOBILE_MAX_LINE_HEIGHT)
           const failedAtSize = maxFailedMobileLhRef.current;
           const lhCeiling =
             failedAtSize && Math.abs(failedAtSize.fontSize - appliedSize) < 0.05
-              ? Math.min(MOBILE_MAX_LINE_HEIGHT, Math.round((failedAtSize.lh - 0.02) * 100) / 100)
-              : MOBILE_MAX_LINE_HEIGHT;
+              ? Math.min(MOBILE_SLICE_MAX_LINE_HEIGHT, Math.round((failedAtSize.lh - 0.02) * 100) / 100)
+              : MOBILE_SLICE_MAX_LINE_HEIGHT;
           if (appliedLh < lhCeiling - 0.015) {
             const baseCellH = measuredCellH / appliedLh;
-            const targetCellH = availScreenH / effectiveRows;
+            const targetCellH = (availMobileH - 2) / Math.max(1, term.rows);
             const expandedLh = Math.max(
-              MOBILE_MIN_LINE_HEIGHT,
-              Math.min(lhCeiling, Math.floor((targetCellH / baseCellH) * 100) / 100),
+              MOBILE_SLICE_MIN_LINE_HEIGHT,
+              Math.min(lhCeiling, Math.floor((targetCellH / Math.max(1, baseCellH)) * 100) / 100),
             );
             if (expandedLh > appliedLh + 0.015) {
               verifyPassCountRef.current += 1;
-              if (canPersistStableFit) {
-                lastStableMobileFitRef.current = {
-                  fontSize: appliedSize,
-                  lineHeight: expandedLh,
-                  isFullscreen: isFullscreenRef.current,
-                };
-              }
+              prevMobileFitRowsRef.current = term.rows;
               lockedMobileFitRef.current = {
-                frameHeight: effectiveRows,
                 hostHeight: hostEl.clientHeight,
-                prefFontSize: targetFontSize,
                 fontSize: appliedSize,
                 lineHeight: expandedLh,
-                isFullscreen: isFullscreenRef.current,
+                mobileWrap: mobileWrapRef.current,
               };
               if (renderFrameToXtermRef.current) {
                 renderFrameToXtermRef.current(frame, {
@@ -1222,28 +1085,20 @@ export function SinglePaneTerminalView({
                   overrideLineHeight: expandedLh,
                 });
               } else {
-                applyFontAndResize(term, fitRef.current, frame, appliedSize, expandedLh, effectiveRows);
+                applyFontAndResize(term, fitRef.current, frame, appliedSize, expandedLh);
               }
               return;
             }
           }
         }
 
-        // Converged cleanly: lock so subsequent scroll frames NEVER oscillate
-        if (canPersistStableFit) {
-          lastStableMobileFitRef.current = {
-            fontSize: appliedSize,
-            lineHeight: appliedLh,
-            isFullscreen: isFullscreenRef.current,
-          };
-        }
+        // Converged cleanly: lock so subsequent live frames NEVER oscillate
+        prevMobileFitRowsRef.current = term.rows;
         lockedMobileFitRef.current = {
-          frameHeight: effectiveRows,
           hostHeight: hostEl.clientHeight,
-          prefFontSize: targetFontSize,
           fontSize: appliedSize,
           lineHeight: appliedLh,
-          isFullscreen: isFullscreenRef.current,
+          mobileWrap: mobileWrapRef.current,
         };
       }
 
@@ -1487,10 +1342,9 @@ export function SinglePaneTerminalView({
       }
 
       const effectiveRowCount =
-        frame.alternateOn && nativeAltScrollRef.current && visibleScreenLines.length > 0
+        frame.alternateOn && disableAutoShrinkRef.current && visibleScreenLines.length > 0
           ? Math.max(5, visibleScreenLines.length)
           : frame.height;
-      effectiveAltRowsRef.current = effectiveRowCount;
 
       if (
         options?.overrideFontSize === undefined &&
@@ -1516,6 +1370,7 @@ export function SinglePaneTerminalView({
             mobileWrap: mobileWrapRef.current,
           };
           verifyPassCountRef.current = 0;
+          prevMobileFitRowsRef.current = 0;
           maxFailedMobileLhRef.current = null;
           lockedMaxFontRef.current = null;
           lockedWrapColsRef.current = null;
@@ -1530,50 +1385,21 @@ export function SinglePaneTerminalView({
         nextFontSize = options?.overrideFontSize ?? appliedFontSizeRef.current ?? prefFontSize;
         nextLineHeight = options?.overrideLineHeight ?? appliedLineHeightRef.current ?? DEFAULT_LINE_HEIGHT;
       } else if (disableAutoShrinkRef.current) {
-        if (
-          !mobileWrapRef.current &&
-          nativeAltScrollRef.current &&
-          fontAutoFitRef.current &&
-          frame.alternateOn &&
-          effectiveRowCount > 0 &&
-          prefFontSize <= defaultFontSizeRef.current
-        ) {
+        if (hostHeight >= 120) {
           const mLock = lockedMobileFitRef.current;
-          const kbOpen = isMobileKeyboardLikelyOpen();
           if (
             mLock &&
-            mLock.isFullscreen === isFullscreenRef.current &&
-            mLock.frameHeight === effectiveRowCount &&
-            mLock.prefFontSize === prefFontSize &&
+            mLock.mobileWrap === mobileWrapRef.current &&
+            Math.abs(mLock.fontSize - nextFontSize) < 0.05 &&
             Math.abs(mLock.hostHeight - hostHeight) < 4
           ) {
-            nextFontSize = mLock.fontSize;
             nextLineHeight = mLock.lineHeight;
-          } else if (hostHeight >= MOBILE_VERTICAL_FIT_MIN_HOST_HEIGHT && !kbOpen) {
-            const fitted = computeMobileVerticalFit(
-              effectiveRowCount,
-              prefFontSize,
+          } else if (frame.alternateOn) {
+            nextLineHeight = computeMobileExactViewportLineHeight(
+              nextFontSize,
               hostHeight,
               charHeightRatioRef.current,
             );
-            nextFontSize = fitted.fontSize;
-            nextLineHeight = fitted.lineHeight;
-            if (
-              isFullscreenRef.current ||
-              performance.now() - fullscreenExitedAtRef.current >= 400
-            ) {
-              lastStableMobileFitRef.current = {
-                ...fitted,
-                isFullscreen: isFullscreenRef.current,
-              };
-            }
-          } else if (
-            lastStableMobileFitRef.current &&
-            lastStableMobileFitRef.current.isFullscreen === isFullscreenRef.current
-          ) {
-            // Keep pre-keyboard fitted font & lineHeight when soft keyboard shrinks viewport
-            nextFontSize = Math.min(prefFontSize, lastStableMobileFitRef.current.fontSize);
-            nextLineHeight = lastStableMobileFitRef.current.lineHeight;
           }
         }
       } else if (shouldAutoFitWidthRef.current) {
@@ -1730,23 +1556,52 @@ export function SinglePaneTerminalView({
       let displayLines = renderLines;
       let displayTotalLines = totalLines;
       let cursorViewportRow0 = cursorVisualRow - (totalLines > rows ? totalLines - rows : 0);
+      let cursorVisibleInViewport = frame.cursorVisible;
 
-      // On desktop alt-screen TUI panes (agy/claude/codex/vim), automatically fit vertically
-      // into the exact visible viewport height even at zoomed manual font sizes (12px/14px/16px+):
-      // slice to a cursor-aware, bottom-anchored `rows`-line window so `baseY === 0` (zero
-      // vertical scrollbar, input box + status footer always pinned cleanly at bottom, mouse
-      // wheel scrolls the TUI directly in one layer, and clicks map accurately via visualRowMap).
-      if (frame.alternateOn && !nativeAltScrollRef.current && totalLines > rows && rows >= 5) {
-        const sliced = sliceAltScreenViewportRows(
+      // On BOTH desktop and mobile alt-screen TUI panes (agy/claude/codex/vim), fit vertically
+      // into the exact visible viewport height so `baseY === 0` (zero vertical overflow, zero
+      // vertical scrollbar, input box + status footer fill cleanly down to the bottom edge).
+      // Users can scroll smoothly through wrapped/tall frame rows via `altSliceOffsetRef` with
+      // zero-latency cached slicing and seamless handoff to remote TUI wheel at the edges.
+      if (frame.alternateOn) {
+        const baseVisualRowMap = wrapCols !== null ? visualRowMapRef.current : null;
+        lastAdaptedAltStateRef.current = {
+          frame,
           renderLines,
-          rows,
+          totalLines,
           cursorVisualRow,
-          visualRowMapRef.current,
-        );
-        displayLines = sliced.lines;
-        displayTotalLines = sliced.lines.length;
-        visualRowMapRef.current = sliced.visualRowMap;
-        cursorViewportRow0 = sliced.cursorViewportRow;
+          cursorVisualCol,
+          baseVisualRowMap,
+          rows,
+          cols: term.cols,
+        };
+        if (totalLines > rows && rows >= 5) {
+          const maxOff = totalLines - rows;
+          altSliceMaxOffsetRef.current = maxOff;
+          const clampedOff = Math.max(0, Math.min(maxOff, altSliceOffsetRef.current));
+          altSliceOffsetRef.current = clampedOff;
+          const sliced = sliceAltScreenViewportRows(
+            renderLines,
+            rows,
+            cursorVisualRow,
+            baseVisualRowMap,
+            clampedOff,
+          );
+          displayLines = sliced.lines;
+          displayTotalLines = sliced.lines.length;
+          visualRowMapRef.current = sliced.visualRowMap;
+          cursorViewportRow0 = sliced.cursorViewportRow;
+          cursorVisibleInViewport = frame.cursorVisible && sliced.cursorInViewport;
+        } else {
+          altSliceMaxOffsetRef.current = 0;
+          altSliceOffsetRef.current = 0;
+        }
+        const atBottomNow = altSliceOffsetRef.current === 0;
+        setIsAtBottom((prev) => (prev === atBottomNow ? prev : atBottomNow));
+      } else {
+        lastAdaptedAltStateRef.current = null;
+        altSliceMaxOffsetRef.current = 0;
+        altSliceOffsetRef.current = 0;
       }
 
       const cursorViewportRow = Math.max(1, Math.min(rows, cursorViewportRow0 + 1));
@@ -1754,7 +1609,7 @@ export function SinglePaneTerminalView({
 
       // Synchronized atomic draw (DEC mode 2026) — eliminates flicker completely in xterm.js 5.5
       const body = displayLines.join('\x1b[0m\r\n');
-      const cursorSeq = `\x1b[${cursorViewportRow};${cursorViewportCol}H${frame.cursorVisible ? '\x1b[?25h' : '\x1b[?25l'}`;
+      const cursorSeq = `\x1b[${cursorViewportRow};${cursorViewportCol}H${cursorVisibleInViewport ? '\x1b[?25h' : '\x1b[?25l'}`;
       const payload = `\x1b[?2026h\x1b[?25l\x1b[0m\x1b[3J\x1b[2J\x1b[H${body}\x1b[0m${cursorSeq}\x1b[?2026l`;
 
       pendingWritesRef.current += 1;
@@ -1765,52 +1620,20 @@ export function SinglePaneTerminalView({
         if (frame.alternateOn) {
           const hostElToggle = containerRef.current;
           if (hostElToggle) {
-            // Hide phantom subpixel scrollbar on desktop alt-screen panes when all rows fit cleanly (baseY === 0)
+            // Suppress phantom subpixel scrollbar whenever all alt-screen rows fit cleanly (`baseY === 0`)
             hostElToggle.classList.toggle(
               'am-xterm-host-no-vscroll',
-              !nativeAltScrollRef.current && term.buffer.active.baseY === 0,
+              term.buffer.active.baseY === 0,
             );
           }
-          if (nativeAltScrollRef.current) {
+          const baseY = term.buffer.active.baseY;
+          if (baseY > 0) {
+            const clampedOffset = Math.max(0, Math.min(baseY, altLocalViewportOffsetRef.current));
+            altLocalViewportOffsetRef.current = clampedOffset;
+            term.scrollToLine(Math.max(0, baseY - clampedOffset));
+          } else {
             altLocalViewportOffsetRef.current = 0;
             term.scrollToBottom();
-            const hostElNow = containerRef.current;
-            if (hostElNow) {
-              clampHelperTextareaToScreen(term, hostElNow.querySelector('.xterm-screen'));
-              const alignNativeScrollBottom = () => {
-                if (disposedRef.current || !containerRef.current) {
-                  return;
-                }
-                const el = containerRef.current;
-                clampHelperTextareaToScreen(term, el.querySelector('.xterm-screen'));
-                const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
-                if (maxTop <= 2) {
-                  nativeAltStickToBottomRef.current = true;
-                  if (el.scrollTop !== 0) {
-                    nativeIgnoreScrollUntilRef.current = performance.now() + 140;
-                    el.scrollTop = 0;
-                  }
-                } else if (nativeAltStickToBottomRef.current && Math.abs(el.scrollTop - maxTop) > 1) {
-                  nativeIgnoreScrollUntilRef.current = performance.now() + 140;
-                  el.scrollTop = maxTop;
-                }
-              };
-              window.requestAnimationFrame(() => {
-                alignNativeScrollBottom();
-                // Double-rAF ensures `.xterm-screen` height changes after `term.resize` are committed
-                window.requestAnimationFrame(alignNativeScrollBottom);
-              });
-            }
-          } else {
-            const baseY = term.buffer.active.baseY;
-            if (baseY > 0) {
-              const clampedOffset = Math.max(0, Math.min(baseY, altLocalViewportOffsetRef.current));
-              altLocalViewportOffsetRef.current = clampedOffset;
-              term.scrollToLine(Math.max(0, baseY - clampedOffset));
-            } else {
-              altLocalViewportOffsetRef.current = 0;
-              term.scrollToBottom();
-            }
           }
         } else if (stickToBottomRef.current) {
           containerRef.current?.classList.remove('am-xterm-host-no-vscroll');
@@ -1850,8 +1673,97 @@ export function SinglePaneTerminalView({
   );
   renderFrameToXtermRef.current = renderFrameToXterm;
 
+  const paintCachedAltSlice = useCallback(() => {
+    const term = termRef.current;
+    const cached = lastAdaptedAltStateRef.current;
+    if (
+      disposedRef.current ||
+      !term ||
+      !cached ||
+      cached.frame !== lastFrameRef.current ||
+      cached.rows !== term.rows ||
+      cached.totalLines <= cached.rows ||
+      cached.rows < 5
+    ) {
+      return;
+    }
+
+    const maxOff = Math.max(0, cached.totalLines - cached.rows);
+    altSliceMaxOffsetRef.current = maxOff;
+    const clampedOff = Math.max(0, Math.min(maxOff, altSliceOffsetRef.current));
+    altSliceOffsetRef.current = clampedOff;
+    const sliced = sliceAltScreenViewportRows(
+      cached.renderLines,
+      cached.rows,
+      cached.cursorVisualRow,
+      cached.baseVisualRowMap,
+      clampedOff,
+    );
+    visualRowMapRef.current = sliced.visualRowMap;
+
+    const cursorViewportRow = Math.max(1, Math.min(cached.rows, sliced.cursorViewportRow + 1));
+    const cursorViewportCol = Math.max(1, Math.min(cached.cols, cached.cursorVisualCol + 1));
+    const cursorVisibleInViewport = cached.frame.cursorVisible && sliced.cursorInViewport;
+    const body = sliced.lines.join('\x1b[0m\r\n');
+    const cursorSeq = `\x1b[${cursorViewportRow};${cursorViewportCol}H${cursorVisibleInViewport ? '\x1b[?25h' : '\x1b[?25l'}`;
+    const payload = `\x1b[?2026h\x1b[?25l\x1b[0m\x1b[3J\x1b[2J\x1b[H${body}\x1b[0m${cursorSeq}\x1b[?2026l`;
+
+    pendingWritesRef.current += 1;
+    term.write(payload, () => {
+      pendingWritesRef.current = Math.max(0, pendingWritesRef.current - 1);
+      if (disposedRef.current || termRef.current !== term) return;
+      ignoreScrollUntilRef.current = performance.now() + 60;
+      if (term.buffer.active.baseY === 0) {
+        term.scrollToBottom();
+      }
+    });
+  }, []);
+
+  const schedulePaintCachedAltSlice = useCallback(() => {
+    if (pendingWritesRef.current === 0) {
+      if (altSliceDrawRafRef.current !== null) {
+        window.cancelAnimationFrame(altSliceDrawRafRef.current);
+        altSliceDrawRafRef.current = null;
+      }
+      paintCachedAltSlice();
+      return;
+    }
+    if (altSliceDrawRafRef.current !== null) return;
+    altSliceDrawRafRef.current = window.requestAnimationFrame(() => {
+      altSliceDrawRafRef.current = null;
+      paintCachedAltSlice();
+    });
+  }, [paintCachedAltSlice]);
+
+  const scrollAltSliceByRows = useCallback(
+    (deltaRows: number): number => {
+      if (deltaRows === 0) return 0;
+      const maxOff = altSliceMaxOffsetRef.current;
+      if (maxOff <= 0) return 0;
+      const prevOff = Math.max(0, Math.min(maxOff, altSliceOffsetRef.current));
+      const nextOff = Math.max(0, Math.min(maxOff, prevOff + deltaRows));
+      const consumed = nextOff - prevOff;
+      if (consumed === 0) return 0;
+      altSliceOffsetRef.current = nextOff;
+      const atBottomNow = nextOff === 0;
+      setIsAtBottom((prev) => (prev === atBottomNow ? prev : atBottomNow));
+      if (lastAdaptedAltStateRef.current) {
+        schedulePaintCachedAltSlice();
+      } else if (lastFrameRef.current) {
+        renderFrameToXterm(lastFrameRef.current);
+      }
+      return consumed;
+    },
+    [renderFrameToXterm, schedulePaintCachedAltSlice],
+  );
+  const scrollAltSliceByRowsRef = useRef(scrollAltSliceByRows);
+  scrollAltSliceByRowsRef.current = scrollAltSliceByRows;
+
   const handleScrollToBottom = useCallback(() => {
     const term = termRef.current;
+    const wasAltSliceScrolled = altSliceOffsetRef.current > 0;
+    altSliceOffsetRef.current = 0;
+    altLocalViewportOffsetRef.current = 0;
     stickToBottomRef.current = true;
     setIsAtBottom(true);
     setHasUnseenOutput(false);
@@ -1859,10 +1771,16 @@ export function SinglePaneTerminalView({
       const pending = pendingFrameRef.current;
       pendingFrameRef.current = null;
       renderFrameToXterm(pending);
+    } else if (wasAltSliceScrolled && lastFrameRef.current) {
+      if (lastAdaptedAltStateRef.current?.frame === lastFrameRef.current) {
+        paintCachedAltSlice();
+      } else {
+        renderFrameToXterm(lastFrameRef.current);
+      }
     } else {
       term?.scrollToBottom();
     }
-  }, [renderFrameToXterm]);
+  }, [paintCachedAltSlice, renderFrameToXterm]);
 
   const handleManualRefresh = useCallback(() => {
     const ws = wsRef.current;
@@ -1901,7 +1819,7 @@ export function SinglePaneTerminalView({
     lastReportedWidthRef.current = null;
     lastReportedSizeRef.current = null;
     verifyPassCountRef.current = 0;
-    effectiveAltRowsRef.current = pane.height || 30;
+    prevMobileFitRowsRef.current = 0;
     maxFailedMobileLhRef.current = null;
     lastFitContextRef.current = null;
     lockedMaxFontRef.current = null;
@@ -1913,7 +1831,11 @@ export function SinglePaneTerminalView({
     selectionMutationSeqRef.current += 1;
     setActiveWrapCols(null);
     lockedMobileFitRef.current = null;
-    lastStableMobileFitRef.current = null;
+    lastAdaptedAltStateRef.current = null;
+    if (altSliceDrawRafRef.current !== null) {
+      window.cancelAnimationFrame(altSliceDrawRafRef.current);
+      altSliceDrawRafRef.current = null;
+    }
     if (verifyRafRef.current !== null) {
       window.cancelAnimationFrame(verifyRafRef.current);
       verifyRafRef.current = null;
@@ -1944,9 +1866,8 @@ export function SinglePaneTerminalView({
     pendingFrameRef.current = null;
     stickToBottomRef.current = true;
     altLocalViewportOffsetRef.current = 0;
-    nativeAltStickToBottomRef.current = true;
-    setIsAltScreen(false);
-    nativeAltScrollRef.current = false;
+    altSliceOffsetRef.current = 0;
+    altSliceMaxOffsetRef.current = 0;
     prevZoomedRef.current = pane.windowZoomed;
     setIsAtBottom(true);
     setHasUnseenOutput(false);
@@ -2022,30 +1943,29 @@ export function SinglePaneTerminalView({
     const wsUrl = buildWsUrl(`/ws/pane-term?${params.toString()}`);
 
     const snapToBottomForInput = () => {
+      const wasAltSliceScrolled = altSliceOffsetRef.current > 0;
       altLocalViewportOffsetRef.current = 0;
-      nativeAltStickToBottomRef.current = true;
-      if (nativeAltScrollRef.current) {
-        const maxTop = Math.max(0, hostEl.scrollHeight - hostEl.clientHeight);
-        if (maxTop > 0) {
-          nativeIgnoreScrollUntilRef.current = performance.now() + 140;
-          hostEl.scrollTop = maxTop;
+      altSliceOffsetRef.current = 0;
+      term.scrollToBottom();
+      if (wasAltSliceScrolled) {
+        if (lastAdaptedAltStateRef.current?.frame === lastFrameRef.current) {
+          schedulePaintCachedAltSlice();
+        } else if (lastFrameRef.current) {
+          renderFrameToXterm(lastFrameRef.current);
         }
-      } else {
-        term.scrollToBottom();
       }
-      if (!stickToBottomRef.current) {
+      if (!stickToBottomRef.current || wasAltSliceScrolled) {
         stickToBottomRef.current = true;
         setIsAtBottom(true);
         setHasUnseenOutput(false);
       }
     };
-    snapToBottomRef.current = snapToBottomForInput;
 
     const sendInput = (data: string, options?: { snapToBottom?: boolean }) => {
       const activeWs = wsRef.current;
       if (!data || !activeWs || activeWs.readyState !== WebSocket.OPEN) return;
       const shouldSnap = options?.snapToBottom !== false;
-      // Typing snaps cleanly back to live bottom view
+      // Direct desktop terminal typing snaps cleanly back to live bottom view
       if (shouldSnap) {
         selectionMutationSeqRef.current += 1;
         activeSavedSelectionRef.current = null;
@@ -2057,7 +1977,8 @@ export function SinglePaneTerminalView({
         // Ignore transient error
       }
     };
-    sendRawInputRef.current = (data: string) => sendInput(data);
+    sendRawInputRef.current = (data: string, options?: { snapToBottom?: boolean }) =>
+      sendInput(data, options);
 
     const dispatchKeyboardInput = (rawData: string) => {
       if (!rawData) return;
@@ -2077,12 +1998,14 @@ export function SinglePaneTerminalView({
       }
     };
 
-    const sendPaste = (rawText: string) => {
+    const sendPaste = (rawText: string, options?: { snapToBottom?: boolean }) => {
       const activeWs = wsRef.current;
       if (!rawText || !activeWs || activeWs.readyState !== WebSocket.OPEN) return;
       const data = sanitizePasteText(rawText);
       if (!data) return;
-      snapToBottomForInput();
+      if (options?.snapToBottom !== false) {
+        snapToBottomForInput();
+      }
       try {
         activeWs.send(JSON.stringify({ type: 'paste', data } satisfies ClientPaneTermMessage));
       } catch {
@@ -2270,26 +2193,34 @@ export function SinglePaneTerminalView({
       frame: PaneTerminalFrame,
     ) => {
       if (steps <= 0) return;
+      let remainingSteps = steps;
+      if (frame.alternateOn && altSliceMaxOffsetRef.current > 0) {
+        const consumed = Math.abs(
+          scrollAltSliceByRowsRef.current(dir === 'up' ? remainingSteps : -remainingSteps),
+        );
+        remainingSteps = Math.max(0, remainingSteps - consumed);
+        if (remainingSteps === 0) return;
+      }
       const buf = term.buffer.active;
       const baseY = buf.baseY;
       const curY = buf.viewportY;
       if (frame.alternateOn && baseY > 0) {
         if (dir === 'up' && curY > 0) {
-          const nextY = Math.max(0, curY - Math.max(1, steps));
+          const nextY = Math.max(0, curY - Math.max(1, remainingSteps));
           ignoreScrollUntilRef.current = performance.now() + 60;
           term.scrollToLine(nextY);
           altLocalViewportOffsetRef.current = Math.max(0, baseY - nextY);
           return;
         }
         if (dir === 'down' && curY < baseY) {
-          const nextY = Math.min(baseY, curY + Math.max(1, steps));
+          const nextY = Math.min(baseY, curY + Math.max(1, remainingSteps));
           ignoreScrollUntilRef.current = performance.now() + 60;
           term.scrollToLine(nextY);
           altLocalViewportOffsetRef.current = Math.max(0, baseY - nextY);
           return;
         }
       }
-      emitRemoteWheel(dir, steps, clientX, clientY, frame);
+      emitRemoteWheel(dir, remainingSteps, clientX, clientY, frame);
     };
 
     let lastWheelZoomAt = 0;
@@ -2408,30 +2339,17 @@ export function SinglePaneTerminalView({
     let remoteMomentumTimer: number | null = null;
     let touchAxis: 'none' | 'x' | 'y' = 'none';
     let touchAccumPx = 0;
-    let lastTouchScrollMode: 'none' | 'local' | 'remote' = 'none';
-    let touchStartedAtTopEdge = false;
-    let touchStartedAtBottomEdge = false;
-    let nativeEdgeRemoteActive = false;
-    let nativeScrollMoved = false;
+    let altSliceAccumPx = 0;
+    let lastTouchScrollMode: 'none' | 'alt_slice' | 'local' | 'remote' = 'none';
     const TOUCH_REMOTE_STEP_PX = 18;
     const TOUCH_LOCK_THRESHOLD_PX = 5;
 
-    // Track user vertical scroll position in native 2D GPU scroll mode so incoming frames never jump
-    const onHostNativeScroll = () => {
+    const onHostScroll = () => {
       if (selectModeRef.current) {
         syncSelectionHudRef.current();
       }
-      if (
-        disposed ||
-        !nativeAltScrollRef.current ||
-        performance.now() < nativeIgnoreScrollUntilRef.current
-      ) {
-        return;
-      }
-      const maxTop = Math.max(0, hostEl.scrollHeight - hostEl.clientHeight);
-      nativeAltStickToBottomRef.current = maxTop <= 2 || maxTop - hostEl.scrollTop <= 14;
     };
-    hostEl.addEventListener('scroll', onHostNativeScroll, { passive: true });
+    hostEl.addEventListener('scroll', onHostScroll, { passive: true });
 
     // Coalesce bursty remote wheel steps (avoids queueing 10+ sequential SSH round trips on one swipe)
     let pendingRemoteWheel: {
@@ -2641,6 +2559,48 @@ export function SinglePaneTerminalView({
       vertMomentumRafId = window.requestAnimationFrame(step);
     };
 
+    const startAltSliceMomentum = (initialVelocityPxPerMs: number) => {
+      if (vertMomentumRafId !== null) {
+        window.cancelAnimationFrame(vertMomentumRafId);
+        vertMomentumRafId = null;
+      }
+      let velocity = Math.max(-3.8, Math.min(3.8, initialVelocityPxPerMs));
+      if (Math.abs(velocity) < 0.12) return;
+      let prevTime = performance.now();
+      let carryPx = 0;
+      const step = (now: number) => {
+        if (disposed || altSliceMaxOffsetRef.current <= 0) {
+          vertMomentumRafId = null;
+          return;
+        }
+        const dt = Math.min(32, Math.max(4, now - prevTime));
+        prevTime = now;
+        const rowStepPx = Math.max(
+          12,
+          (appliedFontSizeRef.current || 12) *
+            charHeightRatioRef.current *
+            (appliedLineHeightRef.current || DEFAULT_LINE_HEIGHT),
+        );
+        carryPx += velocity * dt;
+        const deltaRows = Math.trunc(carryPx / rowStepPx);
+        if (deltaRows !== 0) {
+          const consumed = scrollAltSliceByRowsRef.current(deltaRows);
+          carryPx -= consumed * rowStepPx;
+          if (consumed === 0) {
+            vertMomentumRafId = null;
+            return;
+          }
+        }
+        velocity *= Math.pow(0.92, dt / 16.67);
+        if (Math.abs(velocity) < 0.04) {
+          vertMomentumRafId = null;
+          return;
+        }
+        vertMomentumRafId = window.requestAnimationFrame(step);
+      };
+      vertMomentumRafId = window.requestAnimationFrame(step);
+    };
+
     const startRemoteWheelMomentum = (
       initialVelocityPxPerMs: number,
       clientX: number,
@@ -2683,9 +2643,6 @@ export function SinglePaneTerminalView({
         return;
       }
       cancelAllMomentum();
-      const curTa = term.textarea;
-      taWasFocusedAtTouchStartRef.current = Boolean(curTa && document.activeElement === curTa);
-      isMobileKeyboardLikelyOpen();
       if (ev.touches.length !== 1) {
         touchHadMultiTouch = true;
         touchStartX = null;
@@ -2695,11 +2652,9 @@ export function SinglePaneTerminalView({
         touchAxis = 'none';
         touchVelocityX = 0;
         touchVelocityY = 0;
+        touchAccumPx = 0;
+        altSliceAccumPx = 0;
         lastTouchScrollMode = 'none';
-        touchStartedAtTopEdge = false;
-        touchStartedAtBottomEdge = false;
-        nativeEdgeRemoteActive = false;
-        nativeScrollMoved = false;
         return;
       }
       touchHadMultiTouch = false;
@@ -2713,18 +2668,8 @@ export function SinglePaneTerminalView({
       touchVelocityY = 0;
       touchAxis = 'none';
       touchAccumPx = 0;
+      altSliceAccumPx = 0;
       lastTouchScrollMode = 'none';
-      nativeEdgeRemoteActive = false;
-      nativeScrollMoved = false;
-
-      if (nativeAltScrollRef.current) {
-        const maxTop = Math.max(0, hostEl.scrollHeight - hostEl.clientHeight);
-        touchStartedAtTopEdge = hostEl.scrollTop <= 1;
-        touchStartedAtBottomEdge = maxTop <= 1 || hostEl.scrollTop >= maxTop - 1;
-      } else {
-        touchStartedAtTopEdge = false;
-        touchStartedAtBottomEdge = false;
-      }
     };
 
     const onTouchMove = (ev: TouchEvent) => {
@@ -2742,75 +2687,6 @@ export function SinglePaneTerminalView({
       }
       const touch = ev.touches[0];
       const now = performance.now();
-
-      // Mobile alt-screen native 2D GPU scroll path:
-      // Let browser compositor drive buttery 120Hz X/Y scrolling natively inside the pane,
-      // while blocking xterm.js's bubble listener via stopPropagation() and handing off cleanly
-      // to single-RTT remote TUI wheel ONLY when deliberately pulling past the top/bottom edge.
-      if (nativeAltScrollRef.current) {
-        ev.stopPropagation();
-        const totalDx = touch.clientX - touchStartX;
-        const totalDy = touch.clientY - touchStartY;
-        const absDx = Math.abs(totalDx);
-        const absDy = Math.abs(totalDy);
-
-        // Require >= 10px intentional vertical drag before hijacking with preventDefault(),
-        // so normal thumb taps (which naturally wobble 2-8px) NEVER cancel browser click / soft keyboard!
-        if (!nativeEdgeRemoteActive && !nativeScrollMoved) {
-          const pullingPastTop = touchStartedAtTopEdge && totalDy >= 10 && absDy > absDx * 1.1;
-          const pullingPastBottom = touchStartedAtBottomEdge && totalDy <= -10 && absDy > absDx * 1.1;
-          if (pullingPastTop || pullingPastBottom) {
-            const frame = lastFrameRef.current;
-            if (frame && (frame.mouseEnabled || frame.alternateOn)) {
-              nativeEdgeRemoteActive = true;
-              touchAxis = 'y';
-              // Apply the accumulated initial drag cleanly so there is zero deadzone jump
-              touchAccumPx = totalDy;
-              touchLastX = touch.clientX;
-              touchLastY = touch.clientY;
-              touchLastMoveAt = now;
-              if (ev.cancelable) ev.preventDefault();
-              lastTouchScrollMode = 'remote';
-              const initSteps = Math.min(
-                8,
-                Math.floor(Math.abs(touchAccumPx) / TOUCH_REMOTE_STEP_PX),
-              );
-              if (initSteps > 0) {
-                touchAccumPx -= Math.sign(touchAccumPx) * initSteps * TOUCH_REMOTE_STEP_PX;
-                queueRemoteWheel(totalDy > 0 ? 'up' : 'down', initSteps, touch.clientX, touch.clientY);
-              }
-              return;
-            }
-          }
-        }
-
-        if (nativeEdgeRemoteActive) {
-          if (ev.cancelable) ev.preventDefault();
-          const dy = touch.clientY - touchLastY;
-          touchLastX = touch.clientX;
-          touchLastY = touch.clientY;
-          touchLastMoveAt = now;
-          if (dy === 0) return;
-          lastTouchScrollMode = 'remote';
-          if (touchAccumPx * dy < 0) touchAccumPx = 0;
-          touchAccumPx += dy;
-          const steps = Math.min(8, Math.floor(Math.abs(touchAccumPx) / TOUCH_REMOTE_STEP_PX));
-          if (steps > 0) {
-            touchAccumPx -= Math.sign(touchAccumPx) * steps * TOUCH_REMOTE_STEP_PX;
-            queueRemoteWheel(dy > 0 ? 'up' : 'down', steps, touch.clientX, touch.clientY);
-          }
-          return;
-        }
-
-        // Native GPU scroll owns both axes inside the pane; only mark moved beyond tap-wobble tolerance
-        if (Math.hypot(totalDx, totalDy) >= 12) {
-          nativeScrollMoved = true;
-        }
-        touchLastX = touch.clientX;
-        touchLastY = touch.clientY;
-        touchLastMoveAt = now;
-        return;
-      }
 
       let justLocked = false;
 
@@ -2866,20 +2742,63 @@ export function SinglePaneTerminalView({
       ev.stopPropagation();
       if (ev.cancelable) ev.preventDefault();
 
-      // 1) Pixel-smooth 1:1 local viewport scrolling FIRST (normal scrollback)
       let remainingDy = dy;
-      if (viewportEl && viewportEl.scrollHeight > viewportEl.clientHeight + 1) {
+      const frame = lastFrameRef.current;
+
+      // 1a) Alt-screen exact-height sliced viewport scrolling FIRST (zero-latency local pan through wrapped lines)
+      if (frame?.alternateOn && altSliceMaxOffsetRef.current > 0) {
+        const rowStepPx = Math.max(
+          12,
+          (appliedFontSizeRef.current || 12) *
+            charHeightRatioRef.current *
+            (appliedLineHeightRef.current || DEFAULT_LINE_HEIGHT),
+        );
+        if (altSliceAccumPx * remainingDy < 0) {
+          altSliceAccumPx = 0;
+        }
+        altSliceAccumPx += remainingDy;
+        const wantedRows = Math.trunc(altSliceAccumPx / rowStepPx);
+        if (wantedRows !== 0) {
+          const consumedRows = scrollAltSliceByRowsRef.current(wantedRows);
+          if (consumedRows !== 0) {
+            altSliceAccumPx -= consumedRows * rowStepPx;
+            lastTouchScrollMode = 'alt_slice';
+            if (consumedRows === wantedRows) {
+              return;
+            }
+            // Reached local top/bottom edge: hand off leftover drag cleanly to remote TUI wheel
+            remainingDy = altSliceAccumPx;
+            altSliceAccumPx = 0;
+          } else {
+            remainingDy = altSliceAccumPx;
+            altSliceAccumPx = 0;
+          }
+        } else {
+          const canScrollLocally =
+            (remainingDy > 0 && altSliceOffsetRef.current < altSliceMaxOffsetRef.current) ||
+            (remainingDy < 0 && altSliceOffsetRef.current > 0);
+          if (canScrollLocally) {
+            lastTouchScrollMode = 'alt_slice';
+            return;
+          }
+          remainingDy = altSliceAccumPx;
+          altSliceAccumPx = 0;
+        }
+      }
+
+      // 1b) Pixel-smooth 1:1 local viewport scrolling (normal scrollback)
+      if (!frame?.alternateOn && viewportEl && viewportEl.scrollHeight > viewportEl.clientHeight + 1) {
         const maxTop = viewportEl.scrollHeight - viewportEl.clientHeight;
         const curTop = viewportEl.scrollTop;
         const canScrollLocal =
-          (dy > 0 && curTop > 0.5) || (dy < 0 && curTop < maxTop - 0.5);
+          (remainingDy > 0 && curTop > 0.5) || (remainingDy < 0 && curTop < maxTop - 0.5);
         if (canScrollLocal) {
-          const desiredTop = curTop - dy;
+          const desiredTop = curTop - remainingDy;
           const clampedTop = Math.max(0, Math.min(maxTop, desiredTop));
           const consumedDy = curTop - clampedTop;
           viewportEl.scrollTop = clampedTop;
           syncLocalViewportOffsetFromScrollTop(clampedTop, maxTop);
-          remainingDy = dy - consumedDy;
+          remainingDy -= consumedDy;
           lastTouchScrollMode = 'local';
           if (Math.abs(remainingDy) < 1) {
             return;
@@ -2888,7 +2807,6 @@ export function SinglePaneTerminalView({
       }
 
       // 2) At local top/bottom edge of mouse/alt-screen TUI: forward steady coalesced remote wheel
-      const frame = lastFrameRef.current;
       if (frame && (frame.mouseEnabled || frame.alternateOn)) {
         lastTouchScrollMode = 'remote';
         if (touchAccumPx * remainingDy < 0) touchAccumPx = 0;
@@ -2912,7 +2830,7 @@ export function SinglePaneTerminalView({
       }
       const now = performance.now();
       const endTouch = ev.changedTouches.length > 0 ? ev.changedTouches[0] : null;
-      const didGesture = touchAxis !== 'none' || nativeEdgeRemoteActive || nativeScrollMoved;
+      const didGesture = touchAxis !== 'none';
       if (didGesture) {
         lastTouchGestureAtRef.current = now;
       } else if (
@@ -2935,17 +2853,19 @@ export function SinglePaneTerminalView({
         }
       }
 
-      if (nativeEdgeRemoteActive) {
+      if (touchAxis === 'x') {
+        if (now - touchLastMoveAt < 90 && Math.abs(touchVelocityX) > 0.12) {
+          startHorizontalMomentum(touchVelocityX);
+        }
+      } else if (touchAxis === 'y') {
         flushRemoteWheel();
-      } else if (!nativeAltScrollRef.current) {
-        if (touchAxis === 'x') {
-          if (now - touchLastMoveAt < 90 && Math.abs(touchVelocityX) > 0.12) {
-            startHorizontalMomentum(touchVelocityX);
-          }
-        } else if (touchAxis === 'y') {
-          flushRemoteWheel();
-          if (now - touchLastMoveAt < 95 && lastTouchScrollMode === 'local' && Math.abs(touchVelocityY) > 0.12) {
+        if (now - touchLastMoveAt < 95 && Math.abs(touchVelocityY) > 0.12) {
+          if (lastTouchScrollMode === 'alt_slice') {
+            startAltSliceMomentum(touchVelocityY);
+          } else if (lastTouchScrollMode === 'local') {
             startVerticalLocalMomentum(touchVelocityY);
+          } else if (lastTouchScrollMode === 'remote' && Math.abs(touchVelocityY) >= 0.45 && endTouch) {
+            startRemoteWheelMomentum(touchVelocityY, endTouch.clientX, endTouch.clientY);
           }
         }
       }
@@ -2961,11 +2881,8 @@ export function SinglePaneTerminalView({
       touchVelocityY = 0;
       touchAxis = 'none';
       touchAccumPx = 0;
+      altSliceAccumPx = 0;
       lastTouchScrollMode = 'none';
-      touchStartedAtTopEdge = false;
-      touchStartedAtBottomEdge = false;
-      nativeEdgeRemoteActive = false;
-      nativeScrollMoved = false;
     };
 
     hostEl.addEventListener('touchstart', onTouchStart, { passive: true, capture: true });
@@ -2982,10 +2899,11 @@ export function SinglePaneTerminalView({
       }
       const buf = term.buffer.active;
       if (lastFrameRef.current?.alternateOn) {
-        // Alt-screen frames stay live continuously; never show spurious "Back to bottom" pill or defer frames
+        // Alt-screen frames stay live continuously; reflect altSliceOffsetRef for "Back to bottom" pill
         altLocalViewportOffsetRef.current = Math.max(0, buf.baseY - buf.viewportY);
         stickToBottomRef.current = true;
-        setIsAtBottom(true);
+        const atBottomNow = altSliceOffsetRef.current === 0;
+        setIsAtBottom((prev) => (prev === atBottomNow ? prev : atBottomNow));
         setHasUnseenOutput(false);
         return;
       }
@@ -3065,13 +2983,10 @@ export function SinglePaneTerminalView({
       }
       lastFrameRef.current = frame;
 
-      const nextAlt = Boolean(frame.alternateOn);
-      nativeAltScrollRef.current = disableAutoShrinkRef.current && nextAlt;
-      setIsAltScreen((prev) => (prev === nextAlt ? prev : nextAlt));
-
       if (heightOrModeChanged) {
         altLocalViewportOffsetRef.current = 0;
-        nativeAltStickToBottomRef.current = true;
+        altSliceOffsetRef.current = 0;
+        altSliceMaxOffsetRef.current = 0;
         stickToBottomRef.current = true;
         setIsAtBottom(true);
         setHasUnseenOutput(false);
@@ -3082,7 +2997,8 @@ export function SinglePaneTerminalView({
       } else if (frame.alternateOn) {
         pendingFrameRef.current = null;
         stickToBottomRef.current = true;
-        setIsAtBottom(true);
+        const atBottomNow = altSliceOffsetRef.current === 0;
+        setIsAtBottom((prev) => (prev === atBottomNow ? prev : atBottomNow));
         setHasUnseenOutput(false);
         renderFrameToXterm(frame);
       } else if (stickToBottomRef.current) {
@@ -3349,16 +3265,8 @@ export function SinglePaneTerminalView({
     const ro = new ResizeObserver(() => {
       if (disposed) return;
       // Ignore browser scrollTop clamping events triggered synchronously by container height resize
-      // (e.g. toggling fullscreen or opening/closing mobile keyboard) before debounced refit runs.
+      // (e.g. toggling fullscreen or opening/closing mobile keyboard) so user scroll position stays intact.
       ignoreScrollUntilRef.current = performance.now() + 220;
-      nativeIgnoreScrollUntilRef.current = performance.now() + 220;
-      if (composerFocusedRef.current && nativeAltScrollRef.current) {
-        nativeAltStickToBottomRef.current = true;
-        const maxTop = Math.max(0, hostEl.scrollHeight - hostEl.clientHeight);
-        if (maxTop > 0) {
-          hostEl.scrollTop = maxTop;
-        }
-      }
       if (resizeTimer) window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
         if (disposed) return;
@@ -3374,6 +3282,7 @@ export function SinglePaneTerminalView({
           renderFrameToXterm(frame);
         } else if (frame) {
           verifyPassCountRef.current = 0;
+          prevMobileFitRowsRef.current = 0;
           lockedMaxFontRef.current = null;
           lockedWrapColsRef.current = null;
           const targetResizeFont = fontAutoFitRef.current
@@ -3387,6 +3296,14 @@ export function SinglePaneTerminalView({
                 hostEl.clientWidth,
                 cellRatioRef.current,
               );
+          const nextLineHeight =
+            disableAutoShrinkRef.current && hostEl.clientHeight >= 120
+              ? computeMobileExactViewportLineHeight(
+                  nextFontSize,
+                  hostEl.clientHeight,
+                  charHeightRatioRef.current,
+                )
+              : DEFAULT_LINE_HEIGHT;
           const shouldResizeWrap =
             (!disableAutoShrinkRef.current && !shouldAutoFitWidthRef.current) ||
             (disableAutoShrinkRef.current && mobileWrapRef.current);
@@ -3404,7 +3321,7 @@ export function SinglePaneTerminalView({
             fitAddon,
             frame,
             nextFontSize,
-            DEFAULT_LINE_HEIGHT,
+            nextLineHeight,
             undefined,
             resizeWrapCols !== null && resizeWrapCols < frame.width ? resizeWrapCols : null,
           );
@@ -3428,6 +3345,10 @@ export function SinglePaneTerminalView({
         window.cancelAnimationFrame(verifyRafRef.current);
         verifyRafRef.current = null;
       }
+      if (altSliceDrawRafRef.current !== null) {
+        window.cancelAnimationFrame(altSliceDrawRafRef.current);
+        altSliceDrawRafRef.current = null;
+      }
       if (pinchHudTimerRef.current !== null) {
         window.clearTimeout(pinchHudTimerRef.current);
         pinchHudTimerRef.current = null;
@@ -3447,8 +3368,8 @@ export function SinglePaneTerminalView({
       emitRemoteClickRef.current = null;
       sendRawInputRef.current = null;
       sendPasteRef.current = null;
-      snapToBottomRef.current = null;
       forceReconnectRef.current = null;
+      lastAdaptedAltStateRef.current = null;
       ro.disconnect();
       clipboardCtrl?.dispose();
       clipboardCtrlRef.current = null;
@@ -3465,7 +3386,7 @@ export function SinglePaneTerminalView({
       window.removeEventListener('online', onWakeOrOnline);
       window.removeEventListener('focus', onWakeOrOnline);
       window.removeEventListener('pageshow', onWakeOrOnline);
-      hostEl.removeEventListener('scroll', onHostNativeScroll);
+      hostEl.removeEventListener('scroll', onHostScroll);
       hostEl.removeEventListener('mousedown', onMouseDown, true);
       window.removeEventListener('mouseup', onMouseUp);
       hostEl.removeEventListener('wheel', onWheel, true);
@@ -3507,6 +3428,8 @@ export function SinglePaneTerminalView({
     if (prevZoomedRef.current === pane.windowZoomed) return;
     prevZoomedRef.current = pane.windowZoomed;
     altLocalViewportOffsetRef.current = 0;
+    altSliceOffsetRef.current = 0;
+    altSliceMaxOffsetRef.current = 0;
     stickToBottomRef.current = true;
     setIsAtBottom(true);
     setHasUnseenOutput(false);
@@ -3525,6 +3448,8 @@ export function SinglePaneTerminalView({
     if (prevWidenedRef.current === isWindowWidened) return;
     prevWidenedRef.current = isWindowWidened;
     altLocalViewportOffsetRef.current = 0;
+    altSliceOffsetRef.current = 0;
+    altSliceMaxOffsetRef.current = 0;
     stickToBottomRef.current = true;
     setIsAtBottom(true);
     setHasUnseenOutput(false);
@@ -3545,15 +3470,13 @@ export function SinglePaneTerminalView({
     lastReportedWidthRef.current = null;
     lastReportedSizeRef.current = null;
     verifyPassCountRef.current = 0;
+    prevMobileFitRowsRef.current = 0;
     maxFailedMobileLhRef.current = null;
     lockedMaxFontRef.current = null;
     lockedWrapColsRef.current = null;
     lockedMobileFitRef.current = null;
-    if (disableAutoShrink) {
-      nativeAltStickToBottomRef.current = true;
-      if (hostEl.scrollLeft !== 0) {
-        hostEl.scrollLeft = 0;
-      }
+    if (disableAutoShrink && hostEl.scrollLeft !== 0) {
+      hostEl.scrollLeft = 0;
     }
 
     const targetSyncFont = fontAutoFit ? defaultFontSize : fontSize;
@@ -3628,19 +3551,13 @@ export function SinglePaneTerminalView({
     const prevFullscreen = prevIsFullscreenRef.current;
     prevIsFullscreenRef.current = isFullscreen;
     if (prevFullscreen !== isFullscreen) {
-      if (prevFullscreen && !isFullscreen) {
-        fullscreenExitedAtRef.current = performance.now();
-      } else if (isFullscreen) {
-        maxVpHeightByModeRef.current.fullscreen = { orient: 'port', maxH: 0 };
-      }
-      lastStableMobileFitRef.current = null;
       lockedMobileFitRef.current = null;
       verifyPassCountRef.current = 0;
+      prevMobileFitRowsRef.current = 0;
       maxFailedMobileLhRef.current = null;
       lastFitContextRef.current = null;
     }
     ignoreScrollUntilRef.current = performance.now() + 200;
-    nativeIgnoreScrollUntilRef.current = performance.now() + 200;
     const timer = window.setTimeout(() => {
       const term = termRef.current;
       const hostEl = containerRef.current;
@@ -4005,12 +3922,8 @@ export function SinglePaneTerminalView({
           }}
           className={clsx(
             'am-xterm-host min-h-0 flex-1',
-            nativeAltScroll
-              ? 'am-xterm-host-native-scroll'
-              : clsx(
-                  isMobileAutoWrap ? 'overflow-hidden' : 'overflow-x-auto overflow-y-hidden',
-                  disableAutoShrink && 'am-xterm-host-mobile am-xterm-host-js-touch',
-                ),
+            isMobileAutoWrap ? 'overflow-hidden' : 'overflow-x-auto overflow-y-hidden',
+            disableAutoShrink && 'am-xterm-host-mobile am-xterm-host-js-touch',
             isMobileAutoWrap && 'am-xterm-host-mobile-wrap',
             selectMode && 'am-xterm-host-selecting',
           )}
@@ -4056,7 +3969,7 @@ export function SinglePaneTerminalView({
           paneKey={pane.key}
           modifiers={modifiers}
           onToggleModifier={handleToggleModifier}
-          onSendSequence={(seq) => sendRawInputRef.current?.(seq)}
+          onSendSequence={(seq) => sendRawInputRef.current?.(seq, { snapToBottom: false })}
           onSendText={handleSendComposerText}
           onComposerFocusChange={handleComposerFocusChange}
           onSpecialKey={handleSpecialKey}

@@ -1704,27 +1704,33 @@ export interface AltScreenViewportSliceResult {
   lines: string[];
   visualRowMap: VisualRowMapping[] | null;
   sliceStart: number;
+  maxBottomOffset: number;
   cursorViewportRow: number;
+  cursorInViewport: boolean;
 }
 
 /**
- * Vertically fits an alt-screen TUI frame into an exact `viewportRows`-line desktop
- * window so zoomed manual font sizes (`12px`, `14px`, `16px+`) never produce an extra
- * vertical scrollbar or push the bottom input prompt / status bar off-screen.
+ * Vertically fits an alt-screen TUI frame into an exact `viewportRows`-line
+ * window (used on both desktop and mobile) so zoomed or wrapped fonts fill the
+ * exact terminal viewport height without producing an extra vertical scrollbar
+ * or pushing the bottom prompt / status bar off-screen.
  *
- * - Default anchors to the bottom `viewportRows` lines (keeping the `>` input box and
- *   `-- INSERT --` footer pinned at the bottom of the screen).
- * - If the live cursor sits above that bottom window (e.g. `vim` / `htop` / top menu),
- *   shifts the slice upward just enough to keep the cursor comfortably in view.
- * - Preserves exact `VisualRowMapping` indices (slicing an existing reflow map or
- *   synthesizing a 1:1 offset map when not horizontally wrapped) so mouse clicks and
- *   soft-wrap-aware copy remain pixel-accurate.
+ * - Default (`bottomOffsetRows = 0`) anchors to the bottom `viewportRows` lines
+ *   (keeping the `>` input box and `-- INSERT --` footer pinned at the bottom).
+ * - If the live cursor sits above that bottom window (e.g. `vim` / `htop` / top menu)
+ *   and `bottomOffsetRows === 0`, shifts the slice upward to keep the cursor in view.
+ * - When `bottomOffsetRows > 0`, shifts the window upward by that many rows so the
+ *   user can smoothly scroll through wrapped lines while keeping exact viewport height
+ *   (`baseY === 0`, zero scrollbar) and preserving their reading position independently.
+ * - Preserves exact `VisualRowMapping` indices so clicks and soft-wrap-aware copy
+ *   remain pixel-accurate at any scroll offset.
  */
 export function sliceAltScreenViewportRows(
   lines: readonly string[],
   viewportRows: number,
   cursorVisualRow: number,
   visualRowMap: readonly VisualRowMapping[] | null,
+  bottomOffsetRows: number = 0,
 ): AltScreenViewportSliceResult {
   const total = lines.length;
   const rows = Math.max(1, Math.floor(viewportRows));
@@ -1735,13 +1741,18 @@ export function sliceAltScreenViewportRows(
       lines: [...lines],
       visualRowMap: visualRowMap ? [...visualRowMap] : null,
       sliceStart: 0,
+      maxBottomOffset: 0,
       cursorViewportRow: clampedCursor,
+      cursorInViewport: cursorVisualRow >= 0 && cursorVisualRow < total,
     };
   }
 
-  let sliceStart = total - rows;
-  if (cursorVisualRow >= 0 && cursorVisualRow < sliceStart) {
-    sliceStart = Math.max(0, Math.min(total - rows, cursorVisualRow - 2));
+  const maxBottomOffset = total - rows;
+  const clampedOffset = Math.max(0, Math.min(maxBottomOffset, Math.floor(bottomOffsetRows || 0)));
+
+  let sliceStart = maxBottomOffset - clampedOffset;
+  if (clampedOffset === 0 && cursorVisualRow >= 0 && cursorVisualRow < sliceStart) {
+    sliceStart = Math.max(0, Math.min(maxBottomOffset, cursorVisualRow - 2));
   }
 
   const slicedLines = lines.slice(sliceStart, sliceStart + rows);
@@ -1752,10 +1763,15 @@ export function sliceAltScreenViewportRows(
         colOffset: 0,
       }));
 
+  const cursorInViewport =
+    cursorVisualRow >= sliceStart && cursorVisualRow < sliceStart + slicedLines.length;
+
   return {
     lines: slicedLines,
     visualRowMap: nextRowMap,
     sliceStart,
+    maxBottomOffset,
     cursorViewportRow: Math.max(0, Math.min(rows - 1, cursorVisualRow - sliceStart)),
+    cursorInViewport,
   };
 }

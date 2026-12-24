@@ -612,12 +612,32 @@ describe('ANSI-aware terminal viewport reflow', () => {
       // Bottom-anchored TUI (cursor at row 60 in a 46-row viewport) -> shows rows 18..63 with zero overflow
       const bottomAnchored = sliceAltScreenViewportRows(lines, 46, 60, existingMap);
       expect(bottomAnchored.sliceStart).toBe(18);
+      expect(bottomAnchored.maxBottomOffset).toBe(18);
       expect(bottomAnchored.lines.length).toBe(46);
       expect(bottomAnchored.lines[0]).toBe('row-18');
       expect(bottomAnchored.lines[45]).toBe('row-63');
       expect(bottomAnchored.cursorViewportRow).toBe(42);
+      expect(bottomAnchored.cursorInViewport).toBe(true);
       expect(bottomAnchored.visualRowMap?.[0]).toEqual(existingMap[18]);
       expect(bottomAnchored.visualRowMap?.[45]).toEqual(existingMap[63]);
+
+      // Scrolled up by 10 rows (bottomOffsetRows = 10) -> preserves reading position & hides off-viewport cursor
+      const scrolledUp = sliceAltScreenViewportRows(lines, 46, 60, existingMap, 10);
+      expect(scrolledUp.sliceStart).toBe(8);
+      expect(scrolledUp.maxBottomOffset).toBe(18);
+      expect(scrolledUp.lines.length).toBe(46);
+      expect(scrolledUp.lines[0]).toBe('row-8');
+      expect(scrolledUp.lines[45]).toBe('row-53');
+      expect(scrolledUp.cursorInViewport).toBe(false);
+      expect(scrolledUp.visualRowMap?.[0]).toEqual(existingMap[8]);
+      expect(scrolledUp.visualRowMap?.[45]).toEqual(existingMap[53]);
+
+      // Scrolled past top edge -> clamps cleanly to sliceStart = 0 without pulling back to bottom cursor
+      const clampedTop = sliceAltScreenViewportRows(lines, 46, 60, existingMap, 999);
+      expect(clampedTop.sliceStart).toBe(0);
+      expect(clampedTop.lines[0]).toBe('row-0');
+      expect(clampedTop.lines[45]).toBe('row-45');
+      expect(clampedTop.cursorInViewport).toBe(false);
 
       // Top-anchored cursor (e.g. vim at line 4) -> shifts window up so cursor stays visible
       const topCursor = sliceAltScreenViewportRows(lines, 46, 4, null);
@@ -625,6 +645,7 @@ describe('ANSI-aware terminal viewport reflow', () => {
       expect(topCursor.lines.length).toBe(46);
       expect(topCursor.lines[0]).toBe('row-2');
       expect(topCursor.cursorViewportRow).toBe(2);
+      expect(topCursor.cursorInViewport).toBe(true);
       // Synthesizes 1:1 logicalLine map when no horizontal reflow map existed
       expect(topCursor.visualRowMap?.[0]).toEqual({ logicalLine: 2, colOffset: 0 });
       expect(topCursor.visualRowMap?.[45]).toEqual({ logicalLine: 47, colOffset: 0 });
@@ -632,8 +653,10 @@ describe('ANSI-aware terminal viewport reflow', () => {
       // Short pane (21 rows in 46-row viewport) -> untouched
       const shortPane = sliceAltScreenViewportRows(lines.slice(0, 21), 46, 18, null);
       expect(shortPane.sliceStart).toBe(0);
+      expect(shortPane.maxBottomOffset).toBe(0);
       expect(shortPane.lines.length).toBe(21);
       expect(shortPane.cursorViewportRow).toBe(18);
+      expect(shortPane.cursorInViewport).toBe(true);
       expect(shortPane.visualRowMap).toBeNull();
     });
   });

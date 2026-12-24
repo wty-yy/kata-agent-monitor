@@ -332,22 +332,12 @@
   padding: 6px 8px;
 }
 
-/* Mobile alt-screen TUI (agy/claude/codex/vim): full pane rows rendered once so browser GPU
-   compositor handles 2D panning & vertical fling natively at 60/120fps with zero row-jump stutter
-   and without showing clunky native scrollbar bars on phone screens */
+/* Mobile alt-screen TUI (legacy fallback): full pane rows rendered cleanly */
 .am-xterm-host-native-scroll {
   overflow: auto !important;
   touch-action: pan-x pan-y;
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
-  scrollbar-width: none;
-  -ms-overflow-style: none;
-}
-
-.am-xterm-host-native-scroll::-webkit-scrollbar {
-  display: none;
-  width: 0;
-  height: 0;
 }
 
 .am-xterm-host-native-scroll .xterm {
@@ -355,7 +345,7 @@
   min-width: 100%;
   height: max-content !important;
   min-height: 100%;
-  padding: 2px 6px 12px 6px;
+  padding: 2px 6px;
   overflow: hidden;
 }
 
@@ -363,27 +353,14 @@
   overflow: hidden !important;
 }
 
-/* Mobile normal-buffer viewport also hides scrollbar chrome while keeping touch scroll */
-.am-xterm-host-mobile .xterm-viewport {
-  scrollbar-width: none !important;
-  -ms-overflow-style: none;
-}
-
-.am-xterm-host-mobile .xterm-viewport::-webkit-scrollbar {
-  display: none;
-  width: 0;
-  height: 0;
-}
-
-/* Mobile phone-width auto-wrap mode: lock vertical GPU scrolling with zero horizontal wiggle */
-.am-xterm-host-mobile-wrap.am-xterm-host-native-scroll {
-  overflow-x: hidden !important;
-  overflow-y: auto !important;
-  touch-action: pan-y;
-}
-
+/* Mobile phone-width auto-wrap mode: lock exact viewport height with zero horizontal or vertical wiggle */
 .am-xterm-host-mobile-wrap .xterm {
   width: 100%;
+  padding: 4px 6px;
+}
+
+.am-xterm-host-mobile .xterm {
+  padding: 4px 6px;
 }
 
 /* Mobile normal-buffer scrollback: let capture-phase JS touch controller own both axes without compositor fighting */
