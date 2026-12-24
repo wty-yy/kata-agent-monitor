@@ -6,6 +6,7 @@ import {
   extractReflowAwareSelection,
   getCharDisplayWidth,
   inferTerminalCursorStyle,
+  sliceAltScreenViewportRows,
   type ReflowSelectionBuffer,
   type ReflowSelectionBufferLine,
 } from '@agent-monitor/shared';
@@ -598,6 +599,42 @@ describe('ANSI-aware terminal viewport reflow', () => {
       expect(plain).not.toContain('5:199m');
       expect(plain).not.toContain('48:5:236m');
       expect(plain).not.toContain('38:2::');
+    });
+
+    it('slices oversized desktop alt-screen frames bottom-anchored (and cursor-aware) with exact visualRowMap offsets', () => {
+      const lines = Array.from({ length: 64 }, (_, i) => `row-${i}`);
+      const existingMap = lines.map((_, i) => ({
+        logicalLine: Math.floor(i / 2),
+        colOffset: i % 2 === 0 ? 0 : 120,
+        softWrapped: i % 2 === 1,
+      }));
+
+      // Bottom-anchored TUI (cursor at row 60 in a 46-row viewport) -> shows rows 18..63 with zero overflow
+      const bottomAnchored = sliceAltScreenViewportRows(lines, 46, 60, existingMap);
+      expect(bottomAnchored.sliceStart).toBe(18);
+      expect(bottomAnchored.lines.length).toBe(46);
+      expect(bottomAnchored.lines[0]).toBe('row-18');
+      expect(bottomAnchored.lines[45]).toBe('row-63');
+      expect(bottomAnchored.cursorViewportRow).toBe(42);
+      expect(bottomAnchored.visualRowMap?.[0]).toEqual(existingMap[18]);
+      expect(bottomAnchored.visualRowMap?.[45]).toEqual(existingMap[63]);
+
+      // Top-anchored cursor (e.g. vim at line 4) -> shifts window up so cursor stays visible
+      const topCursor = sliceAltScreenViewportRows(lines, 46, 4, null);
+      expect(topCursor.sliceStart).toBe(2);
+      expect(topCursor.lines.length).toBe(46);
+      expect(topCursor.lines[0]).toBe('row-2');
+      expect(topCursor.cursorViewportRow).toBe(2);
+      // Synthesizes 1:1 logicalLine map when no horizontal reflow map existed
+      expect(topCursor.visualRowMap?.[0]).toEqual({ logicalLine: 2, colOffset: 0 });
+      expect(topCursor.visualRowMap?.[45]).toEqual({ logicalLine: 47, colOffset: 0 });
+
+      // Short pane (21 rows in 46-row viewport) -> untouched
+      const shortPane = sliceAltScreenViewportRows(lines.slice(0, 21), 46, 18, null);
+      expect(shortPane.sliceStart).toBe(0);
+      expect(shortPane.lines.length).toBe(21);
+      expect(shortPane.cursorViewportRow).toBe(18);
+      expect(shortPane.visualRowMap).toBeNull();
     });
   });
 });

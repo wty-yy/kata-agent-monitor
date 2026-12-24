@@ -21,6 +21,7 @@ import {
   resolveVisualRowMappingAtBufferRow,
   sanitizePasteText,
   shouldUseAtomicPaste,
+  sliceAltScreenViewportRows,
   trimMobileTuiFooterLines,
   type ClientPaneTermMessage,
   type PaneInfo,
@@ -1600,7 +1601,7 @@ export function SinglePaneTerminalView({
               end: { x: selPos.end.x, y: selPos.end.y },
             },
             cols: term.cols,
-            totalLines: lastVisualRowsRef.current || buf.length,
+            totalLines: buf.length,
             anchorRowText,
             anchorOffset,
             mutationSeq: selectionMutationSeqRef.current,
@@ -1648,12 +1649,33 @@ export function SinglePaneTerminalView({
       }
 
       const rows = term.rows;
-      const viewportStart = totalLines > rows ? totalLines - rows : 0;
-      const cursorViewportRow = Math.max(1, Math.min(rows, cursorVisualRow - viewportStart + 1));
+      let displayLines = renderLines;
+      let displayTotalLines = totalLines;
+      let cursorViewportRow0 = cursorVisualRow - (totalLines > rows ? totalLines - rows : 0);
+
+      // On desktop alt-screen TUI panes (agy/claude/codex/vim), automatically fit vertically
+      // into the exact visible viewport height even at zoomed manual font sizes (12px/14px/16px+):
+      // slice to a cursor-aware, bottom-anchored `rows`-line window so `baseY === 0` (zero
+      // vertical scrollbar, input box + status footer always pinned cleanly at bottom, mouse
+      // wheel scrolls the TUI directly in one layer, and clicks map accurately via visualRowMap).
+      if (frame.alternateOn && !nativeAltScrollRef.current && totalLines > rows && rows >= 5) {
+        const sliced = sliceAltScreenViewportRows(
+          renderLines,
+          rows,
+          cursorVisualRow,
+          visualRowMapRef.current,
+        );
+        displayLines = sliced.lines;
+        displayTotalLines = sliced.lines.length;
+        visualRowMapRef.current = sliced.visualRowMap;
+        cursorViewportRow0 = sliced.cursorViewportRow;
+      }
+
+      const cursorViewportRow = Math.max(1, Math.min(rows, cursorViewportRow0 + 1));
       const cursorViewportCol = Math.max(1, Math.min(term.cols, cursorVisualCol + 1));
 
       // Synchronized atomic draw (DEC mode 2026) — eliminates flicker completely in xterm.js 5.5
-      const body = renderLines.join('\x1b[0m\r\n');
+      const body = displayLines.join('\x1b[0m\r\n');
       const cursorSeq = `\x1b[${cursorViewportRow};${cursorViewportCol}H${frame.cursorVisible ? '\x1b[?25h' : '\x1b[?25l'}`;
       const payload = `\x1b[?2026h\x1b[?25l\x1b[0m\x1b[3J\x1b[2J\x1b[H${body}\x1b[0m${cursorSeq}\x1b[?2026l`;
 
@@ -1729,7 +1751,7 @@ export function SinglePaneTerminalView({
               saved.anchorOffset,
               term.buffer.active,
               term.cols,
-              totalLines,
+              displayTotalLines,
             );
             if (restored) {
               term.select(restored.startCol, restored.startRow, restored.length);

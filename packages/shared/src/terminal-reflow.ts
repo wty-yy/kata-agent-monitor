@@ -1699,3 +1699,63 @@ export function computeRestoredSelectionRange(
     length,
   };
 }
+
+export interface AltScreenViewportSliceResult {
+  lines: string[];
+  visualRowMap: VisualRowMapping[] | null;
+  sliceStart: number;
+  cursorViewportRow: number;
+}
+
+/**
+ * Vertically fits an alt-screen TUI frame into an exact `viewportRows`-line desktop
+ * window so zoomed manual font sizes (`12px`, `14px`, `16px+`) never produce an extra
+ * vertical scrollbar or push the bottom input prompt / status bar off-screen.
+ *
+ * - Default anchors to the bottom `viewportRows` lines (keeping the `>` input box and
+ *   `-- INSERT --` footer pinned at the bottom of the screen).
+ * - If the live cursor sits above that bottom window (e.g. `vim` / `htop` / top menu),
+ *   shifts the slice upward just enough to keep the cursor comfortably in view.
+ * - Preserves exact `VisualRowMapping` indices (slicing an existing reflow map or
+ *   synthesizing a 1:1 offset map when not horizontally wrapped) so mouse clicks and
+ *   soft-wrap-aware copy remain pixel-accurate.
+ */
+export function sliceAltScreenViewportRows(
+  lines: readonly string[],
+  viewportRows: number,
+  cursorVisualRow: number,
+  visualRowMap: readonly VisualRowMapping[] | null,
+): AltScreenViewportSliceResult {
+  const total = lines.length;
+  const rows = Math.max(1, Math.floor(viewportRows));
+
+  if (total <= rows || rows < 5) {
+    const clampedCursor = Math.max(0, Math.min(Math.max(0, total - 1), cursorVisualRow));
+    return {
+      lines: [...lines],
+      visualRowMap: visualRowMap ? [...visualRowMap] : null,
+      sliceStart: 0,
+      cursorViewportRow: clampedCursor,
+    };
+  }
+
+  let sliceStart = total - rows;
+  if (cursorVisualRow >= 0 && cursorVisualRow < sliceStart) {
+    sliceStart = Math.max(0, Math.min(total - rows, cursorVisualRow - 2));
+  }
+
+  const slicedLines = lines.slice(sliceStart, sliceStart + rows);
+  const nextRowMap: VisualRowMapping[] = visualRowMap
+    ? visualRowMap.slice(sliceStart, sliceStart + rows)
+    : Array.from({ length: slicedLines.length }, (_, idx) => ({
+        logicalLine: sliceStart + idx,
+        colOffset: 0,
+      }));
+
+  return {
+    lines: slicedLines,
+    visualRowMap: nextRowMap,
+    sliceStart,
+    cursorViewportRow: Math.max(0, Math.min(rows - 1, cursorVisualRow - sliceStart)),
+  };
+}
