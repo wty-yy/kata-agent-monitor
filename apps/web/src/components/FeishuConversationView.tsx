@@ -398,6 +398,7 @@ export function FeishuConversationView({
   const pendingImagesRef = useRef(pendingImages);
   pendingImagesRef.current = pendingImages;
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Auto-scroll state
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -517,6 +518,14 @@ export function FeishuConversationView({
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [isRunning, loadTranscript]);
+
+  // Auto-grow composer textarea from single line up to max-h-36 (144px)
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 144)}px`;
+  }, [draft, pane.key]);
 
   // Sync draft form fields when opening session editor
   useEffect(() => {
@@ -1176,42 +1185,47 @@ export function FeishuConversationView({
           )}
 
           <div className="flex items-end gap-1.5 rounded-xl border border-[var(--border-panel)] bg-[var(--bg-inset)] p-1.5 focus-within:border-[var(--color-accent)]">
-            <input
-              ref={imageInputRef}
-              type="file"
-              accept="image/*"
-              multiple
-              aria-hidden="true"
-              tabIndex={-1}
-              data-feishu-image-input="true"
-              onChange={(e) => {
-                const files = Array.from(e.target.files ?? []);
-                e.target.value = '';
-                if (files.length > 0) {
-                  appendPendingImageFiles(files);
-                }
-              }}
-              className="sr-only"
-            />
-            <button
-              type="button"
-              disabled={Boolean(meta?.isFeishuActiveTurn) || sending || Boolean(meta?.isWebRunningTurn)}
-              onClick={() => {
-                if (imageInputRef.current) {
-                  imageInputRef.current.value = '';
-                  imageInputRef.current.click();
-                }
-              }}
-              data-feishu-upload-image="true"
-              title={t('feishu.uploadImageTitle')}
-              aria-label={t('feishu.uploadImageAria')}
-              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-transparent text-[var(--text-secondary)] transition-colors hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] active:scale-[0.95] disabled:cursor-not-allowed disabled:opacity-40"
-            >
-              <ImagePlus className="h-4 w-4" />
-            </button>
+            {isMobile && (
+              <>
+                <input
+                  ref={imageInputRef}
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  aria-hidden="true"
+                  tabIndex={-1}
+                  data-feishu-image-input="true"
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files ?? []);
+                    e.target.value = '';
+                    if (files.length > 0) {
+                      appendPendingImageFiles(files);
+                    }
+                  }}
+                  className="sr-only"
+                />
+                <button
+                  type="button"
+                  disabled={Boolean(meta?.isFeishuActiveTurn) || sending || Boolean(meta?.isWebRunningTurn)}
+                  onClick={() => {
+                    if (imageInputRef.current) {
+                      imageInputRef.current.value = '';
+                      imageInputRef.current.click();
+                    }
+                  }}
+                  data-feishu-upload-image="true"
+                  title={t('feishu.uploadImageTitle')}
+                  aria-label={t('feishu.uploadImageAria')}
+                  className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-transparent text-[var(--text-secondary)] transition-colors hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface-2)] hover:text-[var(--text-primary)] active:scale-[0.95] disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <ImagePlus className="h-4 w-4" />
+                </button>
+              </>
+            )}
 
             <textarea
-              rows={isMobile ? 1 : 2}
+              ref={textareaRef}
+              rows={1}
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               disabled={Boolean(meta?.isFeishuActiveTurn) || sending}
@@ -1243,7 +1257,10 @@ export function FeishuConversationView({
                     ? t('feishu.placeholderWithImages')
                     : t('feishu.placeholderDefault')
               }
-              className="max-h-36 min-h-[38px] flex-1 resize-none bg-transparent px-2 py-1.5 text-[13px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-50"
+              className={clsx(
+                'max-h-36 min-h-[36px] flex-1 resize-none overflow-y-auto bg-transparent py-2 text-[13px] leading-[20px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-50',
+                isMobile ? 'px-2' : 'pr-2 pl-2.5',
+              )}
             />
 
             {meta?.isWebRunningTurn ? (
