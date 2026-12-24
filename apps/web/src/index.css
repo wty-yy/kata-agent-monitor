@@ -500,8 +500,14 @@
   touch-action: manipulation;
 }
 
-/* Suppress unwanted OS callout / text highlight while holding mobile terminal canvas before long-press */
+/* Suppress unwanted OS callout / text highlight while holding mobile terminal canvas */
 .am-xterm-host-mobile,
-.am-xterm-host-native-scroll {
+.am-xterm-host-mobile .xterm-screen,
+.am-xterm-host-mobile .xterm-viewport,
+.am-xterm-host-native-scroll,
+.am-xterm-host-native-scroll .xterm-screen,
+.am-xterm-host-native-scroll .xterm-viewport {
   -webkit-touch-callout: none;
+  user-select: none;
+  -webkit-user-select: none;
 }

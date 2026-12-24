@@ -26,15 +26,15 @@ export function MobileBottomTabs({
     dot?: boolean;
   }> = [
     {
+      id: 'tree',
+      label: t('mobileTabs.tree'),
+      icon: FolderTree,
+    },
+    {
       id: 'queue',
       label: t('mobileTabs.queue'),
       icon: BellRing,
       badge: unreadAttentionCount > 0 ? unreadAttentionCount : undefined,
-    },
-    {
-      id: 'tree',
-      label: t('mobileTabs.tree'),
-      icon: FolderTree,
     },
     {
       id: 'terminal',

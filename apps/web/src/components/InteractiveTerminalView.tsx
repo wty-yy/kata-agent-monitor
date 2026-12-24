@@ -180,6 +180,7 @@ export function InteractiveTerminalView({
   });
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const sendRawInputRef = useRef<((data: string) => void) | null>(null);
+  const imeBridgeRef = useRef<TerminalImePunctuationBridge | null>(null);
   const forceReconnectRef = useRef<(() => void) | null>(null);
 
   // Sticky mobile modifier state (Ctrl / Alt / Shift) combining with mobile soft keyboard & special keys
@@ -224,7 +225,7 @@ export function InteractiveTerminalView({
     [focusTerminalKeepingKeyboard],
   );
 
-  // Direct in-place xterm.js touch selection (long-press ~360ms or "选字" keybar button; no popup overlay)
+  // Direct in-place xterm.js touch selection (explicitly enabled only via the "选字" keybar toggle)
   const [selectMode, setSelectMode] = useState(false);
   const selectModeRef = useRef(false);
   selectModeRef.current = selectMode;
@@ -415,6 +416,7 @@ export function InteractiveTerminalView({
       if (hasActiveModifiers(activeMods)) {
         resetModifiersRef.current();
       }
+      imeBridgeRef.current?.resetTextarea();
       sendRawInputRef.current?.(seq);
       focusTerminalKeepingKeyboard();
     },
@@ -671,6 +673,7 @@ export function InteractiveTerminalView({
     imeBridge = attachTerminalImePunctuationBridge(hostEl, term, (text) => {
       dispatchKeyboardInput(text);
     });
+    imeBridgeRef.current = imeBridge;
 
     const dataDisposable = term.onData((data) => {
       if (data.startsWith('\x1b[200~') && data.endsWith('\x1b[201~')) {
@@ -970,6 +973,7 @@ export function InteractiveTerminalView({
       clipboardCtrl?.dispose();
       clipboardCtrl = null;
       imeBridge?.dispose();
+      imeBridgeRef.current = null;
       imeBridge = null;
       detachPasteInterceptors();
       touchSelectCtrl?.dispose();
@@ -1304,6 +1308,7 @@ export function InteractiveTerminalView({
           }}
           className={clsx(
             'am-xterm-host min-h-0 flex-1 overflow-hidden',
+            isMobile && 'am-xterm-host-mobile',
             selectMode && 'am-xterm-host-selecting',
           )}
         />

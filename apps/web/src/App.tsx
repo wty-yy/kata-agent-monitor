@@ -10,7 +10,14 @@ import {
 import { AnimatePresence, motion } from 'framer-motion';
 import clsx from 'clsx';
 import { ChevronLeft, ChevronRight, Loader2, Search, Terminal, X } from 'lucide-react';
-import type { AppSettings, AuthStatusResponse, PaneInfo } from '@agent-monitor/shared';
+import {
+  isVirtualSessionId,
+  type AppSettings,
+  type AuthStatusResponse,
+  type NewTmuxTargetMode,
+  type NewWindowResponse,
+  type PaneInfo,
+} from '@agent-monitor/shared';
 import { useTheme } from './hooks/useTheme';
 import { useI18n } from './hooks/useI18n';
 import { useIsMobile } from './hooks/useMediaQuery';
@@ -235,6 +242,14 @@ export function App() {
   const [newWindowTarget, setNewWindowTarget] = useState<{
     hostId: string;
     sessionName: string;
+    mode: NewTmuxTargetMode;
+    windowId?: string;
+    windowIndex?: number;
+  } | null>(null);
+  const [pendingCreatedPane, setPendingCreatedPane] = useState<{
+    paneKey: string;
+    hostId: string;
+    expiresAt: number;
   } | null>(null);
 
   const [paneVisitState, setPaneVisitState] = useState<{ entries: string[]; idx: number }>(() => {
@@ -563,6 +578,39 @@ export function App() {
     }
     return map;
   }, [trees]);
+
+  // If a newly created pane is pending snapshot arrival, jump straight into it once hydrated
+  useEffect(() => {
+    if (!pendingCreatedPane) return;
+    if (Date.now() > pendingCreatedPane.expiresAt) {
+      setPendingCreatedPane(null);
+      return;
+    }
+    if (paneMap.has(pendingCreatedPane.paneKey)) {
+      const { paneKey, hostId } = pendingCreatedPane;
+      setPendingCreatedPane(null);
+      let nextHost = selectedHostId;
+      if (
+        selectedHostId !== 'all' &&
+        !(selectedHostId === 'local' && hostId === 'local') &&
+        selectedHostId !== hostId
+      ) {
+        nextHost = 'all';
+      }
+      setHeldUnreadPaneKey(null);
+      navigateRoute({
+        host: nextHost,
+        pane: paneKey,
+        tab: isMobileRef.current ? 'terminal' : routeRef.current.tab,
+        modal: null,
+      });
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void store.requestSnapshot();
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [navigateRoute, paneMap, pendingCreatedPane, selectedHostId, store]);
 
   // If currently selected pane no longer exists in snapshot (after its host has hydrated), clear cleanly via replaceState
   useEffect(() => {
@@ -1013,6 +1061,54 @@ export function App() {
     navigateRoute({ modal: null }, { replace: true });
   }, [navigateRoute]);
   const handleCloseNewWindowModal = useCallback(() => setNewWindowTarget(null), []);
+  const handleOpenNewWindowModal = useCallback(
+    (hostId: string, sessionName: string) =>
+      setNewWindowTarget({ hostId, sessionName, mode: 'window' }),
+    [],
+  );
+  const handleOpenNewPaneModal = useCallback(
+    (hostId: string, sessionName: string, windowId: string, windowIndex: number) =>
+      setNewWindowTarget({ hostId, sessionName, mode: 'pane', windowId, windowIndex }),
+    [],
+  );
+  const handleTmuxCreated = useCallback(
+    async (created: NewWindowResponse) => {
+      const targetPaneKey = created.paneKey;
+      const targetHostId =
+        targetPaneKey && targetPaneKey.includes('::')
+          ? targetPaneKey.slice(0, targetPaneKey.indexOf('::'))
+          : 'local';
+
+      await store.requestSnapshot();
+
+      if (targetPaneKey) {
+        if (paneMap.has(targetPaneKey)) {
+          let nextHost = selectedHostId;
+          if (
+            selectedHostId !== 'all' &&
+            !(selectedHostId === 'local' && targetHostId === 'local') &&
+            selectedHostId !== targetHostId
+          ) {
+            nextHost = 'all';
+          }
+          setHeldUnreadPaneKey(null);
+          navigateRoute({
+            host: nextHost,
+            pane: targetPaneKey,
+            tab: isMobileRef.current ? 'terminal' : routeRef.current.tab,
+            modal: null,
+          });
+        } else {
+          setPendingCreatedPane({
+            paneKey: targetPaneKey,
+            hostId: targetHostId,
+            expiresAt: Date.now() + 8000,
+          });
+        }
+      }
+    },
+    [navigateRoute, paneMap, selectedHostId, store],
+  );
   const handleModalFeedback = useCallback(
     (kind: 'info' | 'error', title: string, preview?: string) => {
       pushToast({ kind, title, preview });
@@ -1046,7 +1142,7 @@ export function App() {
     const localTree = trees.find((t) => t.host.isLocal || t.host.id === 'local');
     if (!localTree) return [];
     return localTree.sessions
-      .filter((s) => s.sessionId !== '$feishu-agent')
+      .filter((s) => !isVirtualSessionId(s.sessionId))
       .map((s) => s.sessionName);
   }, [trees]);
 
@@ -1187,7 +1283,7 @@ export function App() {
                 <PriorityQueueSection
                   items={scopedAttentionQueue}
                   recentCompletedPanes={scopedRecentCompletedPanes}
-                  selectedPaneKey={selectedPaneKey}
+                  selectedPaneKey={null}
                   showHostTag={selectedHostId === 'all'}
                   onSelectPane={handleSelectPane}
                   onToggleRead={handleSetPaneRead}
@@ -1235,9 +1331,8 @@ export function App() {
                   onlyAgents={onlyAgents}
                   searchQuery={searchQuery}
                   onSelectPane={handleSelectPane}
-                  onNewWindow={(hostId, sessionName) =>
-                    setNewWindowTarget({ hostId, sessionName })
-                  }
+                  onNewWindow={handleOpenNewWindowModal}
+                  onNewPane={handleOpenNewPaneModal}
                   onRenameSession={handleRenameSession}
                 />
               </div>
@@ -1342,9 +1437,8 @@ export function App() {
                   onToggleRead={handleSetPaneRead}
                   onTogglePin={handleSetPanePin}
                   onMarkAllRead={handleMarkAllRead}
-                  onNewWindow={(hostId, sessionName) =>
-                    setNewWindowTarget({ hostId, sessionName })
-                  }
+                  onNewWindow={handleOpenNewWindowModal}
+                  onNewPane={handleOpenNewPaneModal}
                   onRenameSession={handleRenameSession}
                   hasUnread={hasUnreadInScope}
                 />
@@ -1510,10 +1604,14 @@ export function App() {
       <NewWindowModal
         open={Boolean(newWindowTarget)}
         hosts={hosts}
+        trees={trees}
         initialHostId={newWindowTarget?.hostId ?? 'local'}
         initialSessionName={newWindowTarget?.sessionName ?? ''}
+        initialMode={newWindowTarget?.mode ?? 'window'}
+        initialWindowId={newWindowTarget?.windowId}
+        initialWindowIndex={newWindowTarget?.windowIndex}
         onClose={handleCloseNewWindowModal}
-        onCreated={store.requestSnapshot}
+        onCreated={handleTmuxCreated}
         onFeedback={handleModalFeedback}
       />
     </div>

@@ -1434,9 +1434,10 @@ export interface TerminalTouchSelectionController {
 
 /**
  * Direct in-place xterm touch text selection controller (no fullscreen popup/reflow!):
- * - Outside select mode: stationary ~360ms single-finger long-press highlights the word directly
- *   on xterm and lets the user keep dragging seamlessly to extend the selection.
- * - Inside select mode (via long-press or keybar "选字"): single-finger tap/drag selects
+ * - Outside select mode: touch holding/tapping NEVER enters select mode or selects text
+ *   (unless `allowLongPress: true` is explicitly passed), preventing accidental selection
+ *   when scrolling or resting a finger on mobile.
+ * - Inside select mode (explicitly toggled via keybar "选字"): single-finger tap/drag selects
  *   characters directly on the live xterm buffer while preserving 2-finger pinch-zoom.
  */
 export function attachTerminalTouchSelection(
@@ -1444,12 +1445,15 @@ export function attachTerminalTouchSelection(
   term: Terminal,
   options: {
     isSelectMode: () => boolean;
+    /** Opt-in stationary long-press activation outside select mode. Defaults to `false` (toggle-only). */
+    allowLongPress?: boolean;
     delayMs?: number;
     moveTolerancePx?: number;
     onSelectionChange: (endpoints: XtermSelectionEndpoints, enterMode: boolean) => void;
     onGestureActive?: () => void;
   },
 ): TerminalTouchSelectionController {
+  const allowLongPress = options.allowLongPress === true;
   const delayMs = options.delayMs ?? 360;
   const moveTolerancePx = options.moveTolerancePx ?? DEFAULT_LONG_PRESS_MOVE_TOLERANCE_PX;
 
@@ -1460,6 +1464,7 @@ export function attachTerminalTouchSelection(
   let dragAnchor: TerminalCellCoord | null = null;
   let dragMoved = false;
   let lastTriggeredAt = -Infinity;
+  let lastTouchAt = -Infinity;
 
   const clearTimer = () => {
     if (timer !== null) {
@@ -1473,6 +1478,7 @@ export function attachTerminalTouchSelection(
     dragActive = false;
     dragAnchor = null;
     dragMoved = false;
+    lastTouchAt = performance.now();
 
     if (ev.touches.length !== 1) return;
     const t = ev.touches[0];
@@ -1502,7 +1508,12 @@ export function attachTerminalTouchSelection(
       return;
     }
 
-    // Normal mode: start stationary long-press timer (cancels immediately if user scrolls/swipes)
+    // Normal mode: never trigger text selection on hold unless explicitly opted in
+    if (!allowLongPress) {
+      return;
+    }
+
+    // Optional long-press activation (disabled by default)
     timer = window.setTimeout(() => {
       timer = null;
       const cell = clientPointToBufferCell(hostEl, term, startX, startY);
@@ -1531,6 +1542,7 @@ export function attachTerminalTouchSelection(
   };
 
   const onTouchMove = (ev: TouchEvent) => {
+    lastTouchAt = performance.now();
     if (ev.touches.length !== 1) {
       clearTimer();
       dragActive = false;
@@ -1561,6 +1573,7 @@ export function attachTerminalTouchSelection(
 
   const onTouchEnd = (ev: TouchEvent) => {
     clearTimer();
+    lastTouchAt = performance.now();
     if (dragActive) {
       if (ev.cancelable) ev.preventDefault();
       ev.stopImmediatePropagation();
@@ -1574,11 +1587,22 @@ export function attachTerminalTouchSelection(
   };
 
   const onContextMenu = (ev: MouseEvent) => {
-    if (options.isSelectMode() || performance.now() - lastTriggeredAt < 900) {
+    const now = performance.now();
+    // Suppress mobile browser context menu / OS selection callout during select mode
+    // or right after touch holds on the terminal canvas (desktop right-click stays untouched).
+    if (options.isSelectMode() || now - lastTriggeredAt < 900 || now - lastTouchAt < 1200) {
       ev.preventDefault();
       ev.stopPropagation();
     }
   };
+
+  // Guard against mobile browsers synthesizing double-tap mouse events that cause xterm.js
+  // to highlight a word when select mode is OFF (desktop mouse never sets `lastTouchAt`).
+  const selectionGuardDisposable = term.onSelectionChange(() => {
+    if (!options.isSelectMode() && performance.now() - lastTouchAt < 900 && term.hasSelection()) {
+      term.clearSelection();
+    }
+  });
 
   hostEl.addEventListener('touchstart', onTouchStart, { passive: false, capture: true });
   hostEl.addEventListener('touchmove', onTouchMove, { passive: false, capture: true });
@@ -1593,6 +1617,7 @@ export function attachTerminalTouchSelection(
       clearTimer();
       dragActive = false;
       dragAnchor = null;
+      selectionGuardDisposable.dispose();
       hostEl.removeEventListener('touchstart', onTouchStart, true);
       hostEl.removeEventListener('touchmove', onTouchMove, true);
       hostEl.removeEventListener('touchend', onTouchEnd, true);

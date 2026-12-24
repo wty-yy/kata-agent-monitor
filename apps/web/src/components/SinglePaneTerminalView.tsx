@@ -103,7 +103,7 @@ interface SinglePaneTerminalViewProps {
   fontAutoFit?: boolean;
   onChangeFontSize: TerminalFontSizeSetter;
   onResetFontAutoFit?: () => void;
-  onSwitchToWindowPty: () => void;
+  onSwitchToWindowPty?: () => void;
   onToggleZoom?: () => void;
   zoomBusy?: boolean;
   deferConnect?: boolean;
@@ -201,7 +201,7 @@ function computeMobileVerticalFit(
 }
 
 const ANSI_STRIP_RE =
-  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
+  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9:;<=>?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
 
 function computeAutoFitFontSize(
   frameWidth: number,
@@ -401,6 +401,7 @@ export function SinglePaneTerminalView({
   const lastVisualRowsRef = useRef<number>(0);
   const activeWrapColsRef = useRef<number | null>(null);
   const clipboardCtrlRef = useRef<TerminalClipboardController | null>(null);
+  const imeBridgeRef = useRef<TerminalImePunctuationBridge | null>(null);
   const selectionMutationSeqRef = useRef<number>(0);
   const activeSavedSelectionRef = useRef<{
     pos: ReflowSelectionPosition;
@@ -559,7 +560,7 @@ export function SinglePaneTerminalView({
   const nativeAltStickToBottomRef = useRef(true);
   const nativeIgnoreScrollUntilRef = useRef(0);
 
-  // Direct in-place xterm.js touch selection (long-press ~360ms or "选字" keybar button; no popup overlay)
+  // Direct in-place xterm.js touch selection (explicitly enabled only via the "选字" keybar toggle)
   const [selectMode, setSelectMode] = useState(false);
   const selectModeRef = useRef(false);
   selectModeRef.current = selectMode;
@@ -740,6 +741,7 @@ export function SinglePaneTerminalView({
       if (hasActiveModifiers(activeMods)) {
         resetModifiersRef.current();
       }
+      imeBridgeRef.current?.resetTextarea();
       sendRawInputRef.current?.(seq);
       focusTerminalKeepingKeyboard();
     },
@@ -1918,6 +1920,7 @@ export function SinglePaneTerminalView({
     imeBridge = attachTerminalImePunctuationBridge(hostEl, term, (text) => {
       dispatchKeyboardInput(text);
     });
+    imeBridgeRef.current = imeBridge;
 
     const clientPointToPaneCell = (
       clientX: number,
@@ -2141,7 +2144,7 @@ export function SinglePaneTerminalView({
       },
     });
 
-    // Direct in-place touch selection: stationary ~360ms long-press or "选字" toggle selects right on xterm
+    // Direct in-place touch selection: explicitly enabled only via the "选字" keybar toggle
     let touchSelectCtrl: TerminalTouchSelectionController | null = attachTerminalTouchSelection(
       hostEl,
       term,
@@ -3214,6 +3217,7 @@ export function SinglePaneTerminalView({
       activeSavedSelectionRef.current = null;
       clipboardCtrl = null;
       imeBridge?.dispose();
+      imeBridgeRef.current = null;
       imeBridge = null;
       detachPasteInterceptors();
       touchSelectCtrl?.dispose();
@@ -3670,14 +3674,16 @@ export function SinglePaneTerminalView({
               <RefreshCw className="h-3 w-3" />
               <span>{t('term.reconnectNow')}</span>
             </button>
-            <button
-              type="button"
-              onClick={onSwitchToWindowPty}
-              className="inline-flex h-7 items-center gap-1 rounded bg-[var(--color-accent)] px-2.5 text-[11px] font-medium text-[var(--color-accent-fg)] hover:bg-[var(--color-accent-hover)]"
-            >
-              <TerminalSquare className="h-3 w-3" />
-              <span>{t('term.switchToFullPty')}</span>
-            </button>
+            {onSwitchToWindowPty && (
+              <button
+                type="button"
+                onClick={onSwitchToWindowPty}
+                className="inline-flex h-7 items-center gap-1 rounded bg-[var(--color-accent)] px-2.5 text-[11px] font-medium text-[var(--color-accent-fg)] hover:bg-[var(--color-accent-hover)]"
+              >
+                <TerminalSquare className="h-3 w-3" />
+                <span>{t('term.switchToFullPty')}</span>
+              </button>
+            )}
           </div>
         </div>
       )}
