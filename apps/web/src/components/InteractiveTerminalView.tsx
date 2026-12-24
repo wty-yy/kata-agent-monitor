@@ -180,6 +180,7 @@ export function InteractiveTerminalView({
   });
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const sendRawInputRef = useRef<((data: string) => void) | null>(null);
+  const sendPtyPasteRef = useRef<((text: string) => void) | null>(null);
   const imeBridgeRef = useRef<TerminalImePunctuationBridge | null>(null);
   const forceReconnectRef = useRef<(() => void) | null>(null);
 
@@ -218,11 +219,11 @@ export function InteractiveTerminalView({
       const next = toggleTerminalModifier(modifiersRef.current, mod);
       modifiersRef.current = next;
       setModifiers(next);
-      if (!selectModeRef.current) {
+      if (!selectModeRef.current && !isMobile) {
         focusTerminalKeepingKeyboard();
       }
     },
-    [focusTerminalKeepingKeyboard],
+    [focusTerminalKeepingKeyboard, isMobile],
   );
 
   // Direct in-place xterm.js touch selection (explicitly enabled only via the "选字" keybar toggle)
@@ -612,6 +613,7 @@ export function InteractiveTerminalView({
         : clean;
       sendPty({ type: 'input', data: payload });
     };
+    sendPtyPasteRef.current = sendPtyPaste;
 
     const dispatchKeyboardInput = (rawData: string) => {
       if (!rawData) return;
@@ -968,6 +970,7 @@ export function InteractiveTerminalView({
       setClipboardHudLabel(null);
       clearSocketTimers();
       sendRawInputRef.current = null;
+      sendPtyPasteRef.current = null;
       forceReconnectRef.current = null;
       ro.disconnect();
       clipboardCtrl?.dispose();
@@ -1264,7 +1267,7 @@ export function InteractiveTerminalView({
         <div
           ref={containerRef}
           onClick={() => {
-            if (selectModeRef.current) {
+            if (selectModeRef.current || isMobile) {
               return;
             }
             if (performance.now() - lastTouchGestureAtRef.current < 260) {
@@ -1273,29 +1276,7 @@ export function InteractiveTerminalView({
             const term = termRef.current;
             const ta = term?.textarea;
             if (ta) {
-              const curVvH = window.visualViewport?.height || window.innerHeight || 0;
-              const orient: 'port' | 'land' =
-                window.innerWidth > window.innerHeight ? 'land' : 'port';
-              if (maxVpHeightRef.current.orient !== orient) {
-                maxVpHeightRef.current = { orient, maxH: curVvH };
-              } else if (curVvH > maxVpHeightRef.current.maxH) {
-                maxVpHeightRef.current.maxH = curVvH;
-              }
-              const kbLikelyOpen =
-                curVvH > 0 && maxVpHeightRef.current.maxH - curVvH > 120;
-              const wasAlreadyFocused = taWasFocusedAtTouchStartRef.current;
-              taWasFocusedAtTouchStartRef.current = false;
-
-              if (isMobile && wasAlreadyFocused && document.activeElement === ta) {
-                if (!kbLikelyOpen) {
-                  ta.blur();
-                  try {
-                    ta.focus({ preventScroll: true });
-                  } catch {
-                    term?.focus();
-                  }
-                }
-              } else if (document.activeElement !== ta) {
+              if (document.activeElement !== ta) {
                 try {
                   ta.focus({ preventScroll: true });
                 } catch {
@@ -1331,8 +1312,20 @@ export function InteractiveTerminalView({
 
       {showMobileKeybar && (
         <MobileTerminalKeybar
+          paneKey={pane.key}
           modifiers={modifiers}
           onToggleModifier={handleToggleModifier}
+          onSendSequence={(seq) => sendRawInputRef.current?.(seq)}
+          onSendText={(text, submit) => {
+            if (text.length > 0) {
+              sendPtyPasteRef.current?.(text);
+              if (submit) {
+                window.setTimeout(() => sendRawInputRef.current?.('\r'), 50);
+              }
+            } else if (submit) {
+              sendRawInputRef.current?.('\r');
+            }
+          }}
           onSpecialKey={handleSpecialKey}
           selectMode={selectMode}
           onToggleSelectMode={handleToggleSelectMode}

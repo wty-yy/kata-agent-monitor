@@ -98,6 +98,56 @@ export function App() {
   const isMobileRef = useRef(isMobile);
   isMobileRef.current = isMobile;
 
+  // Dynamically track mobile visualViewport so the WeChat-style composer & terminal sit flush
+  // directly above the OS soft keyboard across Android Chrome, iOS Safari, and PWA standalone mode.
+  const [mobileViewport, setMobileViewport] = useState<{
+    top: number;
+    height: number;
+    keyboardOpen: boolean;
+  } | null>(null);
+  const mobileMaxHeightRef = useRef<{ orient: 'port' | 'land'; maxH: number }>({
+    orient: 'port',
+    maxH: 0,
+  });
+
+  useEffect(() => {
+    if (!isMobile || typeof window === 'undefined' || !window.visualViewport) {
+      setMobileViewport(null);
+      return;
+    }
+    const vv = window.visualViewport;
+    const syncViewport = () => {
+      const nextTop = Math.max(0, Math.round(vv.offsetTop));
+      const nextHeight = Math.max(180, Math.round(vv.height));
+      const orient: 'port' | 'land' = window.innerWidth > window.innerHeight ? 'land' : 'port';
+      const baseline = mobileMaxHeightRef.current;
+      if (baseline.orient !== orient) {
+        mobileMaxHeightRef.current = { orient, maxH: Math.max(nextHeight, window.innerHeight) };
+      } else if (nextHeight > baseline.maxH) {
+        baseline.maxH = nextHeight;
+      }
+      const refMax = Math.max(mobileMaxHeightRef.current.maxH, window.innerHeight);
+      const keyboardOpen = refMax - nextHeight > 110;
+      setMobileViewport((prev) =>
+        prev &&
+        prev.top === nextTop &&
+        prev.height === nextHeight &&
+        prev.keyboardOpen === keyboardOpen
+          ? prev
+          : { top: nextTop, height: nextHeight, keyboardOpen },
+      );
+    };
+    syncViewport();
+    vv.addEventListener('resize', syncViewport);
+    vv.addEventListener('scroll', syncViewport);
+    window.addEventListener('orientationchange', syncViewport);
+    return () => {
+      vv.removeEventListener('resize', syncViewport);
+      vv.removeEventListener('scroll', syncViewport);
+      window.removeEventListener('orientationchange', syncViewport);
+    };
+  }, [isMobile]);
+
   // Initial URL route state (supports direct links, refresh, and browser Back/Forward navigation)
   const initialRouteRef = useRef<AppRouteState | null>(null);
   if (initialRouteRef.current === null) {
@@ -1216,8 +1266,30 @@ export function App() {
     );
   }
 
+  const mobileKeyboardOpen = Boolean(isMobile && mobileViewport?.keyboardOpen);
+  const pinMobileViewport = Boolean(
+    isMobile &&
+      mobileViewport &&
+      (mobileViewport.keyboardOpen ||
+        mobileViewport.top > 0 ||
+        Math.abs(window.innerHeight - mobileViewport.height) > 20),
+  );
+
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+    <div
+      style={
+        pinMobileViewport && mobileViewport
+          ? {
+              top: `${mobileViewport.top}px`,
+              height: `${mobileViewport.height}px`,
+            }
+          : undefined
+      }
+      className={clsx(
+        'flex w-full flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--text-primary)]',
+        pinMobileViewport ? 'fixed inset-x-0 z-10' : 'h-full',
+      )}
+    >
       {/* Top Bar (Desktop Command Bar / Mobile Compact Header) */}
       <TopBar
         hosts={hosts}
@@ -1398,12 +1470,14 @@ export function App() {
               </div>
             ))}
 
-          <MobileBottomTabs
-            activeTab={mobileTab}
-            onSelectTab={handleSelectMobileTab}
-            unreadAttentionCount={totalUnreadAttention}
-            hasActivePane={Boolean(selectedPane)}
-          />
+          {!mobileKeyboardOpen && (
+            <MobileBottomTabs
+              activeTab={mobileTab}
+              onSelectTab={handleSelectMobileTab}
+              unreadAttentionCount={totalUnreadAttention}
+              hasActivePane={Boolean(selectedPane)}
+            />
+          )}
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 overflow-hidden bg-[var(--bg-canvas)] p-3">

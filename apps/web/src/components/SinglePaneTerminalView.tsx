@@ -565,6 +565,10 @@ export function SinglePaneTerminalView({
   const mouseDownPointRef = useRef<{ x: number; y: number; at: number } | null>(null);
   const emitRemoteClickRef = useRef<((clientX: number, clientY: number) => boolean) | null>(null);
   const sendRawInputRef = useRef<((data: string) => void) | null>(null);
+  const sendPasteRef = useRef<((text: string) => void) | null>(null);
+  const snapToBottomRef = useRef<(() => void) | null>(null);
+  const composerFocusedRef = useRef<boolean>(false);
+  const composerSnapTimersRef = useRef<number[]>([]);
   const forceReconnectRef = useRef<(() => void) | null>(null);
 
   // Sticky mobile modifier state (Ctrl / Alt / Shift) combining with mobile soft keyboard & special keys
@@ -602,7 +606,7 @@ export function SinglePaneTerminalView({
       const next = toggleTerminalModifier(modifiersRef.current, mod);
       modifiersRef.current = next;
       setModifiers(next);
-      if (!selectModeRef.current) {
+      if (!selectModeRef.current && !disableAutoShrinkRef.current) {
         focusTerminalKeepingKeyboard();
       }
     },
@@ -617,6 +621,78 @@ export function SinglePaneTerminalView({
   nativeAltScrollRef.current = nativeAltScroll;
   const nativeAltStickToBottomRef = useRef(true);
   const nativeIgnoreScrollUntilRef = useRef(0);
+
+  // Snap mobile native-scroll container cleanly to bottom once `.am-xterm-host-native-scroll` attaches
+  useEffect(() => {
+    if (!nativeAltScroll) return;
+    let cancelled = false;
+    const snap = () => {
+      if (cancelled || !containerRef.current || !nativeAltStickToBottomRef.current) return;
+      const el = containerRef.current;
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (maxTop > 0 && Math.abs(el.scrollTop - maxTop) > 1) {
+        nativeIgnoreScrollUntilRef.current = performance.now() + 140;
+        el.scrollTop = maxTop;
+      }
+    };
+    const r1 = window.requestAnimationFrame(() => {
+      snap();
+      window.requestAnimationFrame(snap);
+    });
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(r1);
+    };
+  }, [nativeAltScroll, pane.key]);
+
+  useEffect(() => {
+    return () => {
+      for (const id of composerSnapTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      composerSnapTimersRef.current = [];
+    };
+  }, []);
+
+  const handleSendComposerText = useCallback((text: string, submit: boolean) => {
+    if (selectModeRef.current) {
+      selectModeRef.current = false;
+      setSelectMode(false);
+      setSelectionHandles(null);
+      setSelectedCharCount(0);
+    }
+    snapToBottomRef.current?.();
+    if (text.length > 0) {
+      sendPasteRef.current?.(text);
+      if (submit) {
+        const timerId = window.setTimeout(() => {
+          sendRawInputRef.current?.('\r');
+          snapToBottomRef.current?.();
+        }, 60);
+        composerSnapTimersRef.current.push(timerId);
+      }
+    } else if (submit) {
+      sendRawInputRef.current?.('\r');
+    }
+  }, []);
+
+  const handleComposerFocusChange = useCallback((focused: boolean) => {
+    composerFocusedRef.current = focused;
+    for (const id of composerSnapTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    composerSnapTimersRef.current = [];
+    if (!focused) return;
+    const snapNow = () => {
+      nativeAltStickToBottomRef.current = true;
+      snapToBottomRef.current?.();
+    };
+    snapNow();
+    composerSnapTimersRef.current = [
+      window.setTimeout(snapNow, 120),
+      window.setTimeout(snapNow, 320),
+    ];
+  }, []);
 
   // Direct in-place xterm.js touch selection (explicitly enabled only via the "选字" keybar toggle)
   const [selectMode, setSelectMode] = useState(false);
@@ -801,7 +877,9 @@ export function SinglePaneTerminalView({
       }
       imeBridgeRef.current?.resetTextarea();
       sendRawInputRef.current?.(seq);
-      focusTerminalKeepingKeyboard();
+      if (!disableAutoShrinkRef.current) {
+        focusTerminalKeepingKeyboard();
+      }
     },
     [exitSelectMode, focusTerminalKeepingKeyboard],
   );
@@ -1699,7 +1777,7 @@ export function SinglePaneTerminalView({
             const hostElNow = containerRef.current;
             if (hostElNow) {
               clampHelperTextareaToScreen(term, hostElNow.querySelector('.xterm-screen'));
-              window.requestAnimationFrame(() => {
+              const alignNativeScrollBottom = () => {
                 if (disposedRef.current || !containerRef.current) {
                   return;
                 }
@@ -1709,13 +1787,18 @@ export function SinglePaneTerminalView({
                 if (maxTop <= 2) {
                   nativeAltStickToBottomRef.current = true;
                   if (el.scrollTop !== 0) {
-                    nativeIgnoreScrollUntilRef.current = performance.now() + 100;
+                    nativeIgnoreScrollUntilRef.current = performance.now() + 140;
                     el.scrollTop = 0;
                   }
                 } else if (nativeAltStickToBottomRef.current && Math.abs(el.scrollTop - maxTop) > 1) {
-                  nativeIgnoreScrollUntilRef.current = performance.now() + 100;
+                  nativeIgnoreScrollUntilRef.current = performance.now() + 140;
                   el.scrollTop = maxTop;
                 }
+              };
+              window.requestAnimationFrame(() => {
+                alignNativeScrollBottom();
+                // Double-rAF ensures `.xterm-screen` height changes after `term.resize` are committed
+                window.requestAnimationFrame(alignNativeScrollBottom);
               });
             }
           } else {
@@ -1944,9 +2027,11 @@ export function SinglePaneTerminalView({
       if (nativeAltScrollRef.current) {
         const maxTop = Math.max(0, hostEl.scrollHeight - hostEl.clientHeight);
         if (maxTop > 0) {
-          nativeIgnoreScrollUntilRef.current = performance.now() + 100;
+          nativeIgnoreScrollUntilRef.current = performance.now() + 140;
           hostEl.scrollTop = maxTop;
         }
+      } else {
+        term.scrollToBottom();
       }
       if (!stickToBottomRef.current) {
         stickToBottomRef.current = true;
@@ -1954,6 +2039,7 @@ export function SinglePaneTerminalView({
         setHasUnseenOutput(false);
       }
     };
+    snapToBottomRef.current = snapToBottomForInput;
 
     const sendInput = (data: string, options?: { snapToBottom?: boolean }) => {
       const activeWs = wsRef.current;
@@ -2003,6 +2089,7 @@ export function SinglePaneTerminalView({
         // Ignore transient error
       }
     };
+    sendPasteRef.current = sendPaste;
 
     const handlePasteImage = (blob: Blob) => {
       void pasteImageToPane(
@@ -2342,7 +2429,7 @@ export function SinglePaneTerminalView({
         return;
       }
       const maxTop = Math.max(0, hostEl.scrollHeight - hostEl.clientHeight);
-      nativeAltStickToBottomRef.current = maxTop <= 1 || maxTop - hostEl.scrollTop <= 10;
+      nativeAltStickToBottomRef.current = maxTop <= 2 || maxTop - hostEl.scrollTop <= 14;
     };
     hostEl.addEventListener('scroll', onHostNativeScroll, { passive: true });
 
@@ -2632,8 +2719,8 @@ export function SinglePaneTerminalView({
 
       if (nativeAltScrollRef.current) {
         const maxTop = Math.max(0, hostEl.scrollHeight - hostEl.clientHeight);
-        touchStartedAtTopEdge = hostEl.scrollTop <= 2;
-        touchStartedAtBottomEdge = maxTop <= 2 || hostEl.scrollTop >= maxTop - 2;
+        touchStartedAtTopEdge = hostEl.scrollTop <= 1;
+        touchStartedAtBottomEdge = maxTop <= 1 || hostEl.scrollTop >= maxTop - 1;
       } else {
         touchStartedAtTopEdge = false;
         touchStartedAtBottomEdge = false;
@@ -3263,8 +3350,15 @@ export function SinglePaneTerminalView({
       if (disposed) return;
       // Ignore browser scrollTop clamping events triggered synchronously by container height resize
       // (e.g. toggling fullscreen or opening/closing mobile keyboard) before debounced refit runs.
-      ignoreScrollUntilRef.current = performance.now() + 200;
-      nativeIgnoreScrollUntilRef.current = performance.now() + 200;
+      ignoreScrollUntilRef.current = performance.now() + 220;
+      nativeIgnoreScrollUntilRef.current = performance.now() + 220;
+      if (composerFocusedRef.current && nativeAltScrollRef.current) {
+        nativeAltStickToBottomRef.current = true;
+        const maxTop = Math.max(0, hostEl.scrollHeight - hostEl.clientHeight);
+        if (maxTop > 0) {
+          hostEl.scrollTop = maxTop;
+        }
+      }
       if (resizeTimer) window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
         if (disposed) return;
@@ -3352,6 +3446,8 @@ export function SinglePaneTerminalView({
       clearSocketTimers();
       emitRemoteClickRef.current = null;
       sendRawInputRef.current = null;
+      sendPasteRef.current = null;
+      snapToBottomRef.current = null;
       forceReconnectRef.current = null;
       ro.disconnect();
       clipboardCtrl?.dispose();
@@ -3878,8 +3974,14 @@ export function SinglePaneTerminalView({
 
         <div
           ref={containerRef}
-          onClick={(ev) => {
+          onClick={() => {
             if (selectModeRef.current) {
+              return;
+            }
+            // On mobile, typing flows through the visible WeChat-style composer above the keyboard
+            // instead of xterm's invisible hidden textarea, so tapping the terminal never pops up
+            // a stray soft keyboard that hides the bottom prompt.
+            if (disableAutoShrinkRef.current && showMobileKeybar) {
               return;
             }
             const now = performance.now();
@@ -3890,23 +3992,7 @@ export function SinglePaneTerminalView({
             const term = termRef.current;
             const ta = term?.textarea;
             if (ta) {
-              const kbLikelyOpen = isMobileKeyboardLikelyOpen();
-              const wasAlreadyFocused = taWasFocusedAtTouchStartRef.current;
-              taWasFocusedAtTouchStartRef.current = false;
-
-              if (disableAutoShrink && wasAlreadyFocused && document.activeElement === ta) {
-                // On Android Chrome, dismissing the soft keyboard via Back leaves `ta` focused;
-                // blur + focus ONLY when keyboard is currently closed guarantees re-open without
-                // disrupting a first tap or flickering an already-open keyboard.
-                if (!kbLikelyOpen) {
-                  ta.blur();
-                  try {
-                    ta.focus({ preventScroll: true });
-                  } catch {
-                    term?.focus();
-                  }
-                }
-              } else if (document.activeElement !== ta) {
+              if (document.activeElement !== ta) {
                 try {
                   ta.focus({ preventScroll: true });
                 } catch {
@@ -3967,8 +4053,12 @@ export function SinglePaneTerminalView({
 
       {showMobileKeybar && (
         <MobileTerminalKeybar
+          paneKey={pane.key}
           modifiers={modifiers}
           onToggleModifier={handleToggleModifier}
+          onSendSequence={(seq) => sendRawInputRef.current?.(seq)}
+          onSendText={handleSendComposerText}
+          onComposerFocusChange={handleComposerFocusChange}
           onSpecialKey={handleSpecialKey}
           selectMode={selectMode}
           onToggleSelectMode={handleToggleSelectMode}
