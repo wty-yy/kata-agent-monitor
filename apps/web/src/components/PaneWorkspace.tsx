@@ -266,6 +266,14 @@ export function PaneWorkspace({
   const manualUnzoomedKeyRef = useRef<string | null>(null);
   const [manualUnzoomedKey, setManualUnzoomedKey] = useState<string | null>(null);
   const [zoomReadyPaneKey, setZoomReadyPaneKey] = useState<string | null>(null);
+  // Temporary widen-resize tracking for single-pane external named-socket tmux windows (e.g. Training Pulse 78x21)
+  const widenedExternalWindowRef = useRef<{
+    paneKey: string;
+    origCols: number;
+    origRows: number;
+    origWindowSize: string;
+  } | null>(null);
+  const [widenedExternalPaneKey, setWidenedExternalPaneKey] = useState<string | null>(null);
   const isMountedRef = useRef(true);
   const currentPaneMetaRef = useRef({
     key: pane.key,
@@ -290,6 +298,33 @@ export function PaneWorkspace({
     autoZoomedWindowRef.current = null;
     void api
       .toggleZoomPane(leaving.paneKey, false, useKeepalive ? { keepalive: true } : undefined)
+      .catch(() => {});
+  }, []);
+
+  const restoreWidenedExternalWindow = useCallback((useKeepalive = false) => {
+    const widened = widenedExternalWindowRef.current;
+    if (!widened) return;
+    widenedExternalWindowRef.current = null;
+    if (isMountedRef.current) {
+      setWidenedExternalPaneKey(null);
+    }
+    const mode =
+      widened.origWindowSize === 'latest' ||
+      widened.origWindowSize === 'largest' ||
+      widened.origWindowSize === 'smallest' ||
+      widened.origWindowSize === 'manual'
+        ? widened.origWindowSize
+        : 'unset';
+    void api
+      .resizePaneWindow(
+        widened.paneKey,
+        {
+          cols: widened.origCols,
+          rows: widened.origRows,
+          restoreWindowSize: mode,
+        },
+        useKeepalive ? { keepalive: true } : undefined,
+      )
       .catch(() => {});
   }, []);
 
@@ -405,6 +440,7 @@ export function PaneWorkspace({
     isMountedRef.current = true;
     const onPageHide = () => {
       restoreAutoZoomedWindow(true);
+      restoreWidenedExternalWindow(true);
     };
     window.addEventListener('pagehide', onPageHide);
     return () => {
@@ -413,8 +449,17 @@ export function PaneWorkspace({
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
       restoreAutoZoomedWindow(false);
+      restoreWidenedExternalWindow(false);
     };
-  }, [restoreAutoZoomedWindow]);
+  }, [restoreAutoZoomedWindow, restoreWidenedExternalWindow]);
+
+  // Restore any previously widened external tmux window (e.g. Training Pulse) when switching away to another pane
+  useEffect(() => {
+    const widened = widenedExternalWindowRef.current;
+    if (widened && widened.paneKey !== pane.key) {
+      restoreWidenedExternalWindow(false);
+    }
+  }, [pane.key, restoreWidenedExternalWindow]);
 
   // Auto-zoom multi-pane windows on open by default (persisted in `am-auto-zoom-on-open-v1`, default true)
   // and cleanly restore the original split when switching windows or leaving PaneWorkspace
@@ -706,6 +751,71 @@ export function PaneWorkspace({
       setZoomBusy(false);
     }
   }, [onErrorToast, pane.active, pane.hostId, pane.key, pane.windowId, pane.windowZoomed, t]);
+
+  const isExternalWindowWidened = widenedExternalPaneKey === pane.key;
+
+  const handleToggleWidenExternalWindow = useCallback(async () => {
+    setZoomBusy(true);
+    try {
+      const existing = widenedExternalWindowRef.current;
+      if (existing && existing.paneKey === pane.key) {
+        widenedExternalWindowRef.current = null;
+        setWidenedExternalPaneKey(null);
+        const mode =
+          existing.origWindowSize === 'latest' ||
+          existing.origWindowSize === 'largest' ||
+          existing.origWindowSize === 'smallest' ||
+          existing.origWindowSize === 'manual'
+            ? existing.origWindowSize
+            : 'unset';
+        await api.resizePaneWindow(pane.key, {
+          cols: existing.origCols,
+          rows: existing.origRows,
+          restoreWindowSize: mode,
+        });
+      } else {
+        if (existing) {
+          restoreWidenedExternalWindow(false);
+        }
+        const prefFont = fontAutoFit ? getDefaultTerminalFontSize(isMobile) : fontSize;
+        const availW = Math.max(760, wellSize.width || window.innerWidth - 360);
+        const availH = Math.max(460, wellSize.height || window.innerHeight - 140);
+        const targetCols = Math.max(
+          100,
+          Math.min(220, Math.floor((availW - 56) / Math.max(5.5, prefFont * 0.62))),
+        );
+        const targetRows = Math.max(
+          28,
+          Math.min(64, Math.floor((availH - 72) / Math.max(12, prefFont * 1.18 * 1.22))),
+        );
+        const res = await api.resizePaneWindow(pane.key, {
+          cols: targetCols,
+          rows: targetRows,
+        });
+        widenedExternalWindowRef.current = {
+          paneKey: pane.key,
+          origCols: res.prevWidth,
+          origRows: res.prevHeight,
+          origWindowSize: res.prevWindowSize,
+        };
+        setWidenedExternalPaneKey(pane.key);
+      }
+    } catch (err) {
+      onErrorToast(err instanceof Error ? err.message : t('workspace.toggleZoomFailed'));
+    } finally {
+      setZoomBusy(false);
+    }
+  }, [
+    fontAutoFit,
+    fontSize,
+    isMobile,
+    onErrorToast,
+    pane.key,
+    restoreWidenedExternalWindow,
+    t,
+    wellSize.height,
+    wellSize.width,
+  ]);
 
   const defaultDisplayTitle = getPaneDisplayTitle({ ...pane, customAlias: null }, locale).trim();
 
@@ -1166,6 +1276,7 @@ export function PaneWorkspace({
                   type="button"
                   onClick={() => {
                     restoreAutoZoomedWindow(false);
+                    restoreWidenedExternalWindow(false);
                     onBackToOverview();
                   }}
                   data-back-to-overview="true"
@@ -1741,6 +1852,12 @@ export function PaneWorkspace({
                   isTmux && !isExternalTmuxSocket ? () => setMode('window') : undefined
                 }
                 onToggleZoom={isTmux && !isExternalTmuxSocket ? handleToggleZoom : undefined}
+                onToggleWidenWindow={
+                  isExternalTmuxSocket && (pane.windowPaneCount ?? 1) <= 1
+                    ? handleToggleWidenExternalWindow
+                    : undefined
+                }
+                isWindowWidened={isExternalWindowWidened}
                 zoomBusy={zoomBusy}
                 deferConnect={isPreparingZoom}
                 isMobile={isMobile}

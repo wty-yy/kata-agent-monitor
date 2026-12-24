@@ -231,6 +231,29 @@ export const api = {
     });
   },
 
+  resizePaneWindow(
+    paneKey: string,
+    body: {
+      cols: number;
+      rows: number;
+      restoreWindowSize?: 'latest' | 'largest' | 'smallest' | 'manual' | 'unset';
+    },
+    opts?: { keepalive?: boolean }
+  ): Promise<{
+    ok: boolean;
+    width: number;
+    height: number;
+    prevWidth: number;
+    prevHeight: number;
+    prevWindowSize: string;
+  }> {
+    return request(`/api/panes/${encodeURIComponent(paneKey)}/resize`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+      ...(opts?.keepalive ? { keepalive: true } : {}),
+    });
+  },
+
   killPane(paneKey: string): Promise<{ ok?: boolean }> {
     const body: KillPaneRequest = { confirm: true };
     return request(`/api/panes/${encodeURIComponent(paneKey)}/kill`, {

@@ -105,6 +105,8 @@ interface SinglePaneTerminalViewProps {
   onResetFontAutoFit?: () => void;
   onSwitchToWindowPty?: () => void;
   onToggleZoom?: () => void;
+  onToggleWidenWindow?: () => void;
+  isWindowWidened?: boolean;
   zoomBusy?: boolean;
   deferConnect?: boolean;
   isMobile?: boolean;
@@ -124,6 +126,8 @@ const DEFAULT_CELL_RATIO = 0.62;
 const MIN_CELL_RATIO = 0.52;
 const MAX_CELL_RATIO = 0.72;
 const DEFAULT_LINE_HEIGHT = 1.22;
+const DESKTOP_MIN_LINE_HEIGHT = 1.04;
+const DESKTOP_VERTICAL_CHROME_PX = 24; // 20px .xterm vertical padding + 4px subpixel safety cushion
 const MOBILE_MIN_LINE_HEIGHT = 1.0;
 const MOBILE_MAX_LINE_HEIGHT = 1.32;
 const MOBILE_VERTICAL_FIT_MIN_FONT = 6;
@@ -220,6 +224,53 @@ function computeAutoFitFontSize(
   return Math.max(AUTO_FIT_MIN_FONT_SIZE, Math.min(prefFontSize, stepped));
 }
 
+function computeDesktopAutoFit(
+  frameWidth: number,
+  frameHeight: number,
+  alternateOn: boolean,
+  prefFontSize: number,
+  hostClientWidth: number,
+  hostClientHeight: number,
+  cellRatio: number,
+  charHeightRatio: number,
+): { fontSize: number; lineHeight: number } {
+  const widthFont = computeAutoFitFontSize(frameWidth, prefFontSize, hostClientWidth, cellRatio);
+  if (!alternateOn || frameHeight <= 0 || hostClientHeight < 180) {
+    return { fontSize: widthFont, lineHeight: DEFAULT_LINE_HEIGHT };
+  }
+
+  const availH = Math.max(120, hostClientHeight - DESKTOP_VERTICAL_CHROME_PX);
+  const targetCellH = availH / frameHeight;
+  const baseLinePxAtWidthFont = widthFont * charHeightRatio;
+
+  if (baseLinePxAtWidthFont * DEFAULT_LINE_HEIGHT <= targetCellH) {
+    return { fontSize: widthFont, lineHeight: DEFAULT_LINE_HEIGHT };
+  }
+
+  // First gently tighten lineHeight (1.22 -> 1.04) so tall alt-screen panes fit vertically without shrinking font unnecessarily
+  const neededLh = targetCellH / Math.max(1, baseLinePxAtWidthFont);
+  if (neededLh >= DESKTOP_MIN_LINE_HEIGHT) {
+    const steppedLh = Math.max(
+      DESKTOP_MIN_LINE_HEIGHT,
+      Math.min(DEFAULT_LINE_HEIGHT, Math.floor(neededLh * 100) / 100),
+    );
+    return { fontSize: widthFont, lineHeight: steppedLh };
+  }
+
+  // If still taller than viewport at DESKTOP_MIN_LINE_HEIGHT, step fontSize down so all rows fit cleanly with zero vertical scrollbar
+  const rawVertFont = targetCellH / Math.max(0.5, charHeightRatio * DESKTOP_MIN_LINE_HEIGHT);
+  const steppedVertFont = Math.floor(rawVertFont * 2) / 2;
+  const clampedFont = Math.max(AUTO_FIT_MIN_FONT_SIZE, Math.min(widthFont, steppedVertFont));
+  const bestLh = Math.max(
+    DESKTOP_MIN_LINE_HEIGHT,
+    Math.min(
+      DEFAULT_LINE_HEIGHT,
+      Math.floor((targetCellH / Math.max(1, clampedFont * charHeightRatio)) * 100) / 100,
+    ),
+  );
+  return { fontSize: clampedFont, lineHeight: bestLh };
+}
+
 function computeViewportFitCols(
   hostClientWidth: number,
   fontSize: number,
@@ -293,6 +344,8 @@ export function SinglePaneTerminalView({
   onResetFontAutoFit,
   onSwitchToWindowPty,
   onToggleZoom,
+  onToggleWidenWindow,
+  isWindowWidened = false,
   zoomBusy = false,
   deferConnect = false,
   isMobile = false,
@@ -338,6 +391,7 @@ export function SinglePaneTerminalView({
   const prevIsFullscreenRef = useRef(isFullscreen);
   const fullscreenExitedAtRef = useRef<number>(-Infinity);
 
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
   const terminalWrapperRef = useRef<HTMLDivElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -387,9 +441,12 @@ export function SinglePaneTerminalView({
   } | null>(null);
   const lockedMaxFontRef = useRef<{
     frameWidth: number;
+    frameHeight: number;
     hostWidth: number;
+    hostHeight: number;
     prefFontSize: number;
     maxFontSize: number;
+    maxLineHeight: number;
   } | null>(null);
   const lockedWrapColsRef = useRef<{
     frameWidth: number;
@@ -1127,6 +1184,14 @@ export function SinglePaneTerminalView({
         contentWidthPx > maxAllowedScreenWidth + 0.5 ||
         (term.cols <= renderedCols && screenRect.width > maxAllowedScreenWidth + 0.5) ||
         (hostRect.width > 0 && screenRect.right > hostRect.right - rightMarginGuardPx + 0.5);
+      const desktopAvailScreenH = Math.max(120, hostEl.clientHeight - DESKTOP_VERTICAL_CHROME_PX);
+      const overflowsBottomDesktop =
+        !isMobileLayout &&
+        shouldAutoFitWidthRef.current &&
+        frame.alternateOn &&
+        frame.height > 0 &&
+        hostEl.clientHeight >= 180 &&
+        (term.buffer.active.baseY > 0 || screenRect.height > desktopAvailScreenH + 0.5);
       const canWrapTighten =
         (!isMobileLayout && !shouldAutoFitWidthRef.current) || isMobileWrapActive;
       const minWrapCols = isMobileLayout ? MIN_MOBILE_WRAP_COLS : MIN_DESKTOP_WRAP_COLS;
@@ -1134,32 +1199,56 @@ export function SinglePaneTerminalView({
       if (
         canNudgeLayout &&
         shouldAutoFitWidthRef.current &&
-        overflowsRight &&
-        appliedSize > AUTO_FIT_MIN_FONT_SIZE &&
+        (overflowsRight || overflowsBottomDesktop) &&
+        (appliedSize > AUTO_FIT_MIN_FONT_SIZE || appliedLh > DESKTOP_MIN_LINE_HEIGHT + 0.015) &&
         verifyPassCountRef.current < MAX_VERIFY_PASSES
       ) {
         verifyPassCountRef.current += 1;
-        const calibrated = computeAutoFitFontSize(
+        const calibrated = computeDesktopAutoFit(
           frame.width,
+          frame.height,
+          frame.alternateOn,
           targetFontSize,
           hostEl.clientWidth,
+          hostEl.clientHeight,
           cellRatioRef.current,
+          charHeightRatioRef.current,
         );
-        const nudged = Math.max(
-          AUTO_FIT_MIN_FONT_SIZE,
-          Math.min(calibrated, Math.round((appliedSize - 0.5) * 2) / 2),
-        );
-        if (nudged < appliedSize - 0.05) {
+        let nudgedFont = calibrated.fontSize;
+        let nudgedLh = calibrated.lineHeight;
+        if (overflowsRight) {
+          nudgedFont = Math.max(
+            AUTO_FIT_MIN_FONT_SIZE,
+            Math.min(nudgedFont, Math.round((appliedSize - 0.5) * 2) / 2),
+          );
+        } else if (overflowsBottomDesktop) {
+          if (nudgedFont >= appliedSize - 0.05 && nudgedLh >= appliedLh - 0.015) {
+            if (appliedLh > DESKTOP_MIN_LINE_HEIGHT + 0.02) {
+              nudgedFont = appliedSize;
+              nudgedLh = Math.max(DESKTOP_MIN_LINE_HEIGHT, Math.round((appliedLh - 0.04) * 100) / 100);
+            } else {
+              nudgedFont = Math.max(AUTO_FIT_MIN_FONT_SIZE, Math.round((appliedSize - 0.5) * 2) / 2);
+              nudgedLh = DESKTOP_MIN_LINE_HEIGHT;
+            }
+          }
+        }
+        if (nudgedFont < appliedSize - 0.05 || nudgedLh < appliedLh - 0.015) {
           lockedMaxFontRef.current = {
             frameWidth: frame.width,
+            frameHeight: frame.height,
             hostWidth: hostEl.clientWidth,
+            hostHeight: hostEl.clientHeight,
             prefFontSize: targetFontSize,
-            maxFontSize: nudged,
+            maxFontSize: nudgedFont,
+            maxLineHeight: nudgedLh,
           };
           if ((frame.alternateOn || stickToBottomRef.current) && renderFrameToXtermRef.current) {
-            renderFrameToXtermRef.current(frame, { overrideFontSize: nudged });
+            renderFrameToXtermRef.current(frame, {
+              overrideFontSize: nudgedFont,
+              overrideLineHeight: nudgedLh,
+            });
           } else {
-            applyFontAndResize(term, fitRef.current, frame, nudged);
+            applyFontAndResize(term, fitRef.current, frame, nudgedFont, nudgedLh);
             if (verifyRafRef.current !== null) {
               window.cancelAnimationFrame(verifyRafRef.current);
             }
@@ -1218,7 +1307,8 @@ export function SinglePaneTerminalView({
         widthCb(exactPrefWidthPx);
       }
 
-      // Report snug height for alt-screen TUI panes (32px toolbar + screen height + 20px .xterm padding + 2px border + 2px margin)
+      // Report exact snug height for alt-screen TUI panes using actual measured toolbar & xterm padding
+      // (+6px for outer border & subpixel safety cushion so FitAddon never floors 1 row short)
       const sizeCb = onMeasureContentSizeRef.current;
       if (sizeCb && screenRect.height > 0) {
         const cellH = term.rows > 0 ? screenRect.height / term.rows : 0;
@@ -1230,7 +1320,13 @@ export function SinglePaneTerminalView({
           frame.alternateOn && visualRowsForHeight > 0 && cellH > 4
             ? visualRowsForHeight * cellH
             : screenRect.height;
-        const snugHeightPx = 32 + Math.ceil(fullRowsHeight) + 24;
+        const toolbarH = toolbarRef.current?.offsetHeight ?? 33;
+        const xtermEl = hostEl.querySelector('.xterm') as HTMLElement | null;
+        const xtermCs = xtermEl ? window.getComputedStyle(xtermEl) : null;
+        const xtermPadY = xtermCs
+          ? (parseFloat(xtermCs.paddingTop) || 0) + (parseFloat(xtermCs.paddingBottom) || 0)
+          : 20;
+        const snugHeightPx = toolbarH + Math.ceil(fullRowsHeight) + Math.ceil(xtermPadY) + 6;
         const prev = lastReportedSizeRef.current;
         const changed =
           !prev ||
@@ -1402,20 +1498,33 @@ export function SinglePaneTerminalView({
           }
         }
       } else if (shouldAutoFitWidthRef.current) {
-        nextFontSize = computeAutoFitFontSize(
+        const fitted = computeDesktopAutoFit(
           frame.width,
+          frame.height,
+          frame.alternateOn,
           prefFontSize,
           hostWidth,
+          hostHeight,
           cellRatioRef.current,
+          charHeightRatioRef.current,
         );
+        nextFontSize = fitted.fontSize;
+        nextLineHeight = fitted.lineHeight;
         const lock = lockedMaxFontRef.current;
         if (
           lock &&
           lock.frameWidth === frame.width &&
+          lock.frameHeight === frame.height &&
           lock.prefFontSize === prefFontSize &&
-          Math.abs(lock.hostWidth - hostWidth) < 4
+          Math.abs(lock.hostWidth - hostWidth) < 4 &&
+          Math.abs(lock.hostHeight - hostHeight) < 4
         ) {
-          nextFontSize = Math.min(nextFontSize, lock.maxFontSize);
+          if (lock.maxFontSize < nextFontSize) {
+            nextFontSize = lock.maxFontSize;
+            nextLineHeight = lock.maxLineHeight;
+          } else if (Math.abs(lock.maxFontSize - nextFontSize) < 0.05) {
+            nextLineHeight = Math.min(nextLineHeight, lock.maxLineHeight);
+          }
         }
       }
 
@@ -1554,6 +1663,14 @@ export function SinglePaneTerminalView({
         if (disposedRef.current || termRef.current !== term) return;
         ignoreScrollUntilRef.current = performance.now() + 80;
         if (frame.alternateOn) {
+          const hostElToggle = containerRef.current;
+          if (hostElToggle) {
+            // Hide phantom subpixel scrollbar on desktop alt-screen panes when all rows fit cleanly (baseY === 0)
+            hostElToggle.classList.toggle(
+              'am-xterm-host-no-vscroll',
+              !nativeAltScrollRef.current && term.buffer.active.baseY === 0,
+            );
+          }
           if (nativeAltScrollRef.current) {
             altLocalViewportOffsetRef.current = 0;
             term.scrollToBottom();
@@ -1591,7 +1708,10 @@ export function SinglePaneTerminalView({
             }
           }
         } else if (stickToBottomRef.current) {
+          containerRef.current?.classList.remove('am-xterm-host-no-vscroll');
           term.scrollToBottom();
+        } else {
+          containerRef.current?.classList.remove('am-xterm-host-no-vscroll');
         }
         if (pendingWritesRef.current === 0 && activeSavedSelectionRef.current) {
           const saved = activeSavedSelectionRef.current;
@@ -3281,6 +3401,24 @@ export function SinglePaneTerminalView({
     return () => window.clearTimeout(timer);
   }, [pane.windowZoomed]);
 
+  // Trigger immediate frame refresh when external single-pane window widen state changes
+  const prevWidenedRef = useRef(isWindowWidened);
+  useEffect(() => {
+    if (prevWidenedRef.current === isWindowWidened) return;
+    prevWidenedRef.current = isWindowWidened;
+    altLocalViewportOffsetRef.current = 0;
+    stickToBottomRef.current = true;
+    setIsAtBottom(true);
+    setHasUnseenOutput(false);
+    const timer = window.setTimeout(() => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'refresh' } satisfies ClientPaneTermMessage));
+      }
+    }, 90);
+    return () => window.clearTimeout(timer);
+  }, [isWindowWidened]);
+
   // Live-sync font size + re-apply downward-only auto-fit & re-render current frame cleanly
   useEffect(() => {
     const term = termRef.current;
@@ -3467,6 +3605,7 @@ export function SinglePaneTerminalView({
     >
       {/* Crisp Single-Pane Terminal Toolbar */}
       <div
+        ref={toolbarRef}
         className={clsx(
           'shrink-0 border-b text-[11.5px]',
           isFullscreen && 'pt-safe',
@@ -3561,34 +3700,46 @@ export function SinglePaneTerminalView({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-            {/* Optional Zoom button for multi-pane windows on desktop if user wants to widen this pane in tmux */}
-            {!isMobile && isMultiPane && onToggleZoom && (
-              <button
-                type="button"
-                disabled={zoomBusy}
-                onClick={onToggleZoom}
-                className={clsx(
-                  'inline-flex h-6 items-center gap-1 rounded border px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 active:scale-[0.96] disabled:opacity-50 disabled:active:scale-100',
-                  isThisPaneZoomed
-                    ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--color-accent)]'
-                    : 'border-[var(--term-border)] opacity-85 hover:opacity-100',
-                )}
-                title={
-                  isThisPaneZoomed
-                    ? t('term.restoreSplitTitle')
-                    : t('term.widenZoomTitle')
-                }
-              >
-                {isThisPaneZoomed ? (
-                  <Minimize2 className="h-3 w-3" />
-                ) : (
-                  <Maximize2 className="h-3 w-3" />
-                )}
-                <span className="hidden md:inline">
-                  {isThisPaneZoomed ? t('term.restoreSplit') : t('term.widenZoom')}
-                </span>
-              </button>
-            )}
+            {/* Optional Zoom button for multi-pane windows OR temporary widen/restore for external named-socket tmux windows */}
+            {!isMobile &&
+              ((isMultiPane && onToggleZoom) || (!isMultiPane && onToggleWidenWindow)) && (
+                <button
+                  type="button"
+                  disabled={zoomBusy}
+                  data-widen-window-btn={isMultiPane ? 'zoom' : 'resize'}
+                  onClick={isMultiPane ? onToggleZoom : onToggleWidenWindow}
+                  className={clsx(
+                    'inline-flex h-6 items-center gap-1 rounded border px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 active:scale-[0.96] disabled:opacity-50 disabled:active:scale-100',
+                    (isMultiPane ? isThisPaneZoomed : isWindowWidened)
+                      ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--color-accent)]'
+                      : 'border-[var(--term-border)] opacity-85 hover:opacity-100',
+                  )}
+                  title={
+                    isMultiPane
+                      ? isThisPaneZoomed
+                        ? t('term.restoreSplitTitle')
+                        : t('term.widenZoomTitle')
+                      : isWindowWidened
+                        ? t('term.restoreOriginalSizeTitle')
+                        : t('term.widenWindowTitle')
+                  }
+                >
+                  {(isMultiPane ? isThisPaneZoomed : isWindowWidened) ? (
+                    <Minimize2 className="h-3 w-3" />
+                  ) : (
+                    <Maximize2 className="h-3 w-3" />
+                  )}
+                  <span className="hidden md:inline">
+                    {isMultiPane
+                      ? isThisPaneZoomed
+                        ? t('term.restoreSplit')
+                        : t('term.widenZoom')
+                      : isWindowWidened
+                        ? t('term.restoreOriginalSize')
+                        : t('term.widenZoom')}
+                  </span>
+                </button>
+              )}
 
             <TerminalThemeToggleButton
               resolvedTheme={resolvedTheme}

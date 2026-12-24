@@ -55,6 +55,8 @@ import type {
   PaneFrameResult,
   PasteImageResult,
   RawTmuxPane,
+  TmuxWindowSizeMode,
+  WindowResizeResult,
 } from '../drivers/types.js';
 import { detectAgent } from '../enrichment/agent-detector.js';
 import { AgyEnricher } from '../enrichment/agy-enricher.js';
@@ -1775,6 +1777,40 @@ export class MonitorEngine extends EventEmitter {
         return result;
       });
 
+    this.zoomChains.set(parsed.hostId, task);
+    return task;
+  }
+
+  public async resizePaneWindow(
+    paneKey: string,
+    cols: number,
+    rows: number,
+    restoreWindowSize?: TmuxWindowSizeMode
+  ): Promise<WindowResizeResult> {
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
+    if (
+      this.isLocalKittyPane(parsed.hostId, parsed.paneId) ||
+      this.isStandalonePane(parsed.paneId) ||
+      (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId))
+    ) {
+      throw new Error('仅 tmux 窗格支持临时调整窗口尺寸');
+    }
+    const driver = this.getDriver(parsed.hostId);
+    if (!driver || !driver.resizeWindow) {
+      throw new Error(`Resize window unsupported for host: ${parsed.hostId}`);
+    }
+
+    const prevChain = this.zoomChains.get(parsed.hostId) ?? Promise.resolve();
+    const task = prevChain
+      .catch(() => {})
+      .then(async (): Promise<WindowResizeResult> => {
+        const res = await driver.resizeWindow!(parsed.paneId, cols, rows, restoreWindowSize);
+        setTimeout(() => {
+          void this.pollHost(parsed.hostId);
+        }, 120);
+        return res;
+      });
     this.zoomChains.set(parsed.hostId, task);
     return task;
   }

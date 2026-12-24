@@ -73,6 +73,12 @@ const zoomPaneSchema = z
   .optional()
   .default({});
 
+const resizePaneSchema = z.object({
+  cols: z.number().int().min(30).max(400),
+  rows: z.number().int().min(10).max(160),
+  restoreWindowSize: z.enum(['latest', 'largest', 'smallest', 'manual', 'unset']).optional(),
+});
+
 const markAllReadSchema = z
   .object({
     hostId: z.string().trim().min(1).optional(),
@@ -480,6 +486,25 @@ export function registerApiRoutes(
     try {
       const result = await monitor.toggleZoomPane(request.params.paneKey, parsed.data.zoomed);
       return { ok: true, changed: result.changed, zoomed: result.zoomed };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post<{ Params: { paneKey: string } }>('/api/panes/:paneKey/resize', async (request, reply) => {
+    const parsed = resizePaneSchema.safeParse(request.body);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    try {
+      const result = await monitor.resizePaneWindow(
+        request.params.paneKey,
+        parsed.data.cols,
+        parsed.data.rows,
+        parsed.data.restoreWindowSize
+      );
+      return { ok: true, ...result };
     } catch (err) {
       return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
     }

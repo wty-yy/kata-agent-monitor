@@ -78,6 +78,16 @@ export interface PaneZoomResult {
   zoomed: boolean;
 }
 
+export type TmuxWindowSizeMode = 'latest' | 'largest' | 'smallest' | 'manual' | 'unset';
+
+export interface WindowResizeResult {
+  width: number;
+  height: number;
+  prevWidth: number;
+  prevHeight: number;
+  prevWindowSize: string;
+}
+
 export interface PasteImageResult {
   mode: 'clipboard' | 'path';
   path: string;
@@ -116,6 +126,12 @@ export interface HostDriver {
   renameSession?(oldName: string, newName: string): Promise<void>;
   toggleZoomPane?(paneId: string): Promise<void>;
   setPaneZoom?(paneId: string, zoomed: boolean): Promise<PaneZoomResult>;
+  resizeWindow?(
+    paneId: string,
+    cols: number,
+    rows: number,
+    restoreWindowSize?: TmuxWindowSizeMode
+  ): Promise<WindowResizeResult>;
   killPane(paneId: string): Promise<void>;
   killSession?(sessionName: string): Promise<void>;
   reconnect(): Promise<void>;

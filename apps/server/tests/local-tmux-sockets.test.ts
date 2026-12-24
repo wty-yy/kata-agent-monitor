@@ -304,6 +304,22 @@ describe('LocalTmuxDriver extra named socket integration (isolated -L sockets)',
     expect(frame.height).toBe(21);
     expect(frame.screenAnsi).toContain('__EXTRA_SOCKET_ALIVE__');
 
+    // Temporary widen & restore on external named socket (e.g. Training Pulse 78x21 -> 140x40 -> 78x21)
+    const widened = await driver.resizeWindow(extraPane!.paneId, 140, 40);
+    expect(widened.prevWidth).toBe(78);
+    expect(widened.prevHeight).toBe(21);
+    expect(widened.width).toBe(140);
+    expect(widened.height).toBe(40);
+
+    const restored = await driver.resizeWindow(
+      extraPane!.paneId,
+      widened.prevWidth,
+      widened.prevHeight,
+      'unset'
+    );
+    expect(restored.width).toBe(78);
+    expect(restored.height).toBe(21);
+
     // MonitorEngine must accept local scoped paneKey for single-pane terminal streaming
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'am-extra-sock-'));
     tempDirs.push(dir);

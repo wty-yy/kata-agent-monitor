@@ -49,6 +49,8 @@ import type {
   PaneZoomResult,
   PasteImageResult,
   RawTmuxPane,
+  TmuxWindowSizeMode,
+  WindowResizeResult,
 } from './types.js';
 
 const execFileAsync = promisify(execFile);
@@ -739,6 +741,66 @@ export class LocalTmuxDriver implements HostDriver {
       return { changed: true, zoomed: false };
     }
     return { changed: false, zoomed: false };
+  }
+
+  public async resizeWindow(
+    paneId: string,
+    cols: number,
+    rows: number,
+    restoreWindowSize?: TmuxWindowSizeMode
+  ): Promise<WindowResizeResult> {
+    const { socketName, rawPaneId } = this.resolvePaneTarget(paneId);
+    const safeCols = Math.max(30, Math.min(400, Math.floor(cols)));
+    const safeRows = Math.max(10, Math.min(160, Math.floor(rows)));
+
+    const metaRaw = await this.execTmux(
+      [
+        'display-message',
+        '-p',
+        '-t',
+        rawPaneId,
+        '#{window_id}\t#{window_width}\t#{window_height}\t#{window-size}',
+      ],
+      4000,
+      socketName
+    );
+    const parts = metaRaw.trim().split('\t');
+    const windowId = parts[0]?.trim() || rawPaneId;
+    const prevWidth = Number.parseInt(parts[1] ?? '', 10) || safeCols;
+    const prevHeight = Number.parseInt(parts[2] ?? '', 10) || safeRows;
+    const prevWindowSize = parts[3]?.trim() || 'latest';
+
+    await this.execTmux(
+      ['resize-window', '-t', windowId, '-x', String(safeCols), '-y', String(safeRows)],
+      5000,
+      socketName
+    );
+
+    if (restoreWindowSize === 'unset') {
+      await this.execTmux(['set-window-option', '-u', '-t', windowId, 'window-size'], 4000, socketName).catch(
+        () => {}
+      );
+    } else if (restoreWindowSize) {
+      await this.execTmux(
+        ['set-window-option', '-t', windowId, 'window-size', restoreWindowSize],
+        4000,
+        socketName
+      ).catch(() => {});
+    }
+
+    // Give TUI apps (agy/claude/vim) a brief moment to process SIGWINCH & redraw cleanly
+    await delay(110);
+
+    const afterRaw = await this.execTmux(
+      ['display-message', '-p', '-t', rawPaneId, '#{window_width}\t#{window_height}'],
+      3000,
+      socketName
+    ).catch(() => `${safeCols}\t${safeRows}`);
+    const afterParts = afterRaw.trim().split('\t');
+    const width = Number.parseInt(afterParts[0] ?? '', 10) || safeCols;
+    const height = Number.parseInt(afterParts[1] ?? '', 10) || safeRows;
+
+    return { width, height, prevWidth, prevHeight, prevWindowSize };
   }
 
   public async killPane(paneId: string): Promise<void> {

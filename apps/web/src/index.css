@@ -376,6 +376,10 @@
   scrollbar-width: thin;
 }
 
+.am-xterm-host.am-xterm-host-no-vscroll .xterm-viewport {
+  overflow-y: hidden !important;
+}
+
 .am-xterm-host .xterm-viewport::-webkit-scrollbar {
   width: 8px;
 }
