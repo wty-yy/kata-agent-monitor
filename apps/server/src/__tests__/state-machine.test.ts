@@ -1667,4 +1667,210 @@ describe('State machine & priority queue', () => {
     expect(p4.pane.latestReply?.preview).toContain('构建速度已提升 40%。');
     expect(p4.pane.currentProgress).toBeNull();
   });
+
+  it('restores unread completed status when a transient post-completion monitoring or running blip ends with the same stepCount and replyHash', () => {
+    const raw = makeRawPane({ paneId: '%159', windowName: 'portal' });
+    const convId = 'ca5f18e3-e560-4a36-8879-dad68746a72a';
+    const finalReply = {
+      format: 'markdown' as const,
+      preview: '全部实现与独立验证均已完成。',
+      fullText: '全部实现与独立验证均已完成。',
+      capturedAt: 20_000,
+    };
+
+    // Poll 1: running
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'Working...',
+      native: {
+        conversationTitle: 'Add Android app for portal',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 77,
+        isRunning: true,
+        isMonitoring: false,
+        hasReplyForLatestPrompt: false,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 10_000,
+    });
+    expect(p1.pane.status).toBe('running');
+
+    // Poll 2: completes -> unread=true, emits completed
+    const p2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '全部实现与独立验证均已完成。\n> ',
+      native: {
+        conversationTitle: 'Add Android app for portal',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 78,
+        isRunning: false,
+        isMonitoring: false,
+        hasReplyForLatestPrompt: true,
+        latestReply: finalReply,
+        source: 'hybrid',
+      },
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 20_000,
+    });
+    expect(p2.pane.status).toBe('completed');
+    expect(p2.pane.unread).toBe(true);
+    expect(p2.emittedEvent).toBe('completed');
+    expect(p2.pane.lastCompletedAt).toBe(20_000);
+
+    // Poll 3: transient post-completion monitoring blip (same stepCount=78, same reply)
+    const p3 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '全部实现与独立验证均已完成。\n> ',
+      native: {
+        conversationTitle: 'Add Android app for portal',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 78,
+        isRunning: false,
+        isMonitoring: true,
+        hasReplyForLatestPrompt: true,
+        latestReply: finalReply,
+        source: 'hybrid',
+      },
+      prev: p2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 41_000,
+    });
+    expect(p3.pane.status).toBe('monitoring');
+    expect(p3.pane.unread).toBe(false);
+
+    // Poll 4: blip ends with identical stepCount=78 & replyHash -> MUST restore completed + unread=true (no duplicate toast!)
+    const p4 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '全部实现与独立验证均已完成。\n> ',
+      native: {
+        conversationTitle: 'Add Android app for portal',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 78,
+        isRunning: false,
+        isMonitoring: false,
+        hasReplyForLatestPrompt: true,
+        latestReply: finalReply,
+        source: 'hybrid',
+      },
+      prev: p3.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 59_000,
+    });
+    expect(p4.pane.status).toBe('completed');
+    expect(p4.pane.unread).toBe(true);
+    expect(p4.pane.lastCompletedAt).toBe(20_000);
+    expect(p4.emittedEvent).toBeNull();
+    expect(p4.shouldPersist).toBe(true);
+    expect(buildAttentionQueue([p4.pane]).map((i) => [i.paneKey, i.bucket])).toEqual([
+      ['local::%159', 'unread_completed'],
+    ]);
+  });
+
+  it('alerts when a brand-new post-startup agent pane already finished a fresh reply before its first poll', () => {
+    const raw = makeRawPane({ paneId: 'feishu:newtopic123', currentCommand: 'agy' });
+    const now = 500_000;
+
+    // Brand new pane discovered after server startup with a reply completed 8 seconds ago -> MUST mark completed + emit event
+    const freshRes = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: 'aaaaaaaa-bbbb-cccc-dddd-111111111111',
+      plainCapture: null,
+      native: {
+        conversationTitle: '每日工作总结',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 5,
+        isRunning: false,
+        isMonitoring: false,
+        hasReplyForLatestPrompt: true,
+        lastModifiedMs: now - 8_000,
+        latestReply: {
+          format: 'markdown',
+          preview: '已完成每日工作总结。',
+          fullText: '已完成每日工作总结。',
+          capturedAt: now - 8_000,
+        },
+        source: 'native',
+      },
+      prev: null,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now,
+    });
+    expect(freshRes.pane.status).toBe('completed');
+    expect(freshRes.pane.unread).toBe(true);
+    expect(freshRes.pane.lastCompletedAt).toBe(now - 8_000);
+    expect(freshRes.emittedEvent).toBe('completed');
+    expect(freshRes.shouldPersist).toBe(true);
+
+    // Reopening an old historical conversation (>90s old) after startup -> MUST stay idle without false alert
+    const oldRes = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw: makeRawPane({ paneId: '%200' }),
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: 'aaaaaaaa-bbbb-cccc-dddd-222222222222',
+      plainCapture: null,
+      native: {
+        conversationTitle: 'Old Task',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 50,
+        isRunning: false,
+        isMonitoring: false,
+        hasReplyForLatestPrompt: true,
+        lastModifiedMs: now - 300_000,
+        latestReply: {
+          format: 'markdown',
+          preview: 'Old reply.',
+          fullText: 'Old reply.',
+          capturedAt: now - 300_000,
+        },
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now,
+    });
+    expect(oldRes.pane.status).toBe('idle');
+    expect(oldRes.pane.unread).toBe(false);
+    expect(oldRes.emittedEvent).toBeNull();
+  });
 });

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import type { AgentKind } from '@agent-monitor/shared';
 import type { RawTmuxPane } from '../drivers/types.js';
 
@@ -138,21 +139,54 @@ function classifyFromText(combined: string): AgentKind {
   return 'shell';
 }
 
+const REMOTE_OR_MUX_COMMANDS = new Set([
+  'ssh',
+  'slogin',
+  'mosh',
+  'mosh-client',
+  'telnet',
+  'tmux',
+]);
+
+function normalizeCommandBasename(rawCommand: string): string {
+  const firstToken = rawCommand.trim().split(/\s+/)[0] ?? '';
+  if (!firstToken) return '';
+  return path.basename(firstToken).replace(/^-+/, '').toLowerCase();
+}
+
 export function detectAgent(pane: RawTmuxPane, isLocal: boolean): AgentDetectionResult {
+  const normalizedCmd = normalizeCommandBasename(pane.currentCommand);
+  // Remote-transport / multiplexer clients (e.g. `ssh hongjun` attached to remote tmux whose
+  // title contains `agy`) must NEVER be misclassified as a local AI agent from their remote title,
+  // which otherwise causes remote tmux status-bar clock ticks to spam false "completed" alerts.
+  if (REMOTE_OR_MUX_COMMANDS.has(normalizedCmd)) {
+    return {
+      isAgent: false,
+      agentKind: 'shell',
+      conversationId: null,
+    };
+  }
+
   const sources: string[] = [pane.currentCommand, pane.paneTitle];
-  let conversationId = extractConversationId(pane.paneTitle);
+  let fallbackConvId = extractConversationId(pane.paneTitle);
+  let conversationId: string | null = null;
 
   if (isLocal && pane.pid > 0) {
     const { cmdlines, presenceConvId } = collectProcessTreeInfo(pane.pid);
     for (const cmd of cmdlines) {
       sources.push(cmd);
-      if (!conversationId) {
-        conversationId = extractConversationId(cmd);
+      if (!fallbackConvId) {
+        fallbackConvId = extractConversationId(cmd);
       }
     }
-    if (!conversationId && presenceConvId) {
+    // Prefer live /presence/<uuid>.lock fd over launch-time --conversation= argv/title,
+    // which goes stale whenever the user runs /new or /resume inside an existing agy pane.
+    if (presenceConvId) {
       conversationId = presenceConvId;
     }
+  }
+  if (!conversationId) {
+    conversationId = fallbackConvId;
   }
 
   // Trust explicit non-agy CLI binary names in currentCommand before paneTitle

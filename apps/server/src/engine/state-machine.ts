@@ -61,6 +61,13 @@ export interface PaneRuntimeState {
   status: PaneActivityStatus;
   statusReason: string | null;
   unread: boolean;
+  /**
+   * Preserves an unread completion flag across transient post-completion `running`/`monitoring`
+   * blips (e.g. a Swarm `monitor` worker waking up briefly after `[done]`). Restored only if
+   * the pane returns to idle with the exact same completed stepCount/replyHash and was not
+   * explicitly marked read or aborted by Esc.
+   */
+  savedUnreadBeforeActive?: boolean;
   pinned: boolean;
   customAlias: string | null;
   lastCompletedAt: number | null;
@@ -352,6 +359,34 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       if (persisted?.unread) shouldPersist = true;
     }
 
+    // If a brand-new agent pane (e.g. a fast Feishu topic or newly opened session) appears
+    // after initial startup and already completed a fresh reply within the last 90s before
+    // our first poll caught it running, surface it as unread completed immediately.
+    let initialEmittedEvent: 'needs_attention' | 'completed' | 'running' | null = null;
+    const freshNewPaneReplyTs = Math.max(
+      native?.latestReply?.capturedAt ?? 0,
+      native?.lastModifiedMs ?? 0,
+    );
+    if (
+      !isInitialPoll &&
+      !persisted &&
+      isAgent &&
+      status === 'idle' &&
+      !raw.dead &&
+      native !== null &&
+      native.hasReplyForLatestPrompt === true &&
+      Boolean(native.latestReply) &&
+      freshNewPaneReplyTs > 0 &&
+      now - freshNewPaneReplyTs <= 90_000
+    ) {
+      status = 'completed';
+      statusReason = 'Reply completed';
+      unread = true;
+      lastCompletedAt = Math.min(now, freshNewPaneReplyTs);
+      initialEmittedEvent = 'completed';
+      shouldPersist = true;
+    }
+
     const initialPromptProgress = resolvePromptAndProgress({
       native,
       nativeTemporarilyUnavailable: false,
@@ -385,11 +420,12 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       status,
       statusReason,
       unread,
+      savedUnreadBeforeActive: false,
       pinned,
       customAlias,
       lastCompletedAt,
       lastReadAt,
-      lastActivityAt,
+      lastActivityAt: Math.max(lastActivityAt, lastCompletedAt ?? 0),
       latestReply,
       latestPrompt: initialPromptProgress.latestPrompt,
       hasReplyForLatestPrompt: initialPromptProgress.hasReplyForLatestPrompt,
@@ -402,8 +438,9 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     return {
       pane: buildPaneInfo(paneKey, hostId, hostName, raw, isAgent, agentKind, conversationId, runtime),
       runtime,
-      // Never emit fake completion/attention notifications on initial startup!
-      emittedEvent: null,
+      // Never emit fake completion/attention notifications on initial startup; only emit for
+      // brand-new post-startup panes that finished a fresh turn before our first poll.
+      emittedEvent: initialEmittedEvent,
       shouldPersist,
     };
   }
@@ -506,6 +543,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
   let status: PaneActivityStatus = prev.status;
   let statusReason: string | null = prev.statusReason;
   let unread = prev.unread;
+  let savedUnreadBeforeActive = conversationChanged ? false : Boolean(prev.savedUnreadBeforeActive);
   let lastCompletedAt = prev.lastCompletedAt;
   let nextCompletedStepCount = prevCompletedStepCount;
   let nextCompletedReplyHash = prevCompletedReplyHash;
@@ -533,6 +571,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     status = 'error';
     statusReason = 'Pane exited';
     hadOutputChangeSinceIdle = false;
+    savedUnreadBeforeActive = false;
   } else if (effectiveAttention.waiting) {
     status = 'needs_attention';
     statusReason = effectiveAttention.hint;
@@ -545,6 +584,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     statusReason = goalProgress?.currentStep
       ? `执行中：${goalProgress.currentStep}`
       : goalProgress?.phaseLabel ?? 'Agent running';
+    savedUnreadBeforeActive = !conversationChanged && (prev.unread || savedUnreadBeforeActive);
     unread = false;
     hadOutputChangeSinceIdle = true;
     lastActivityAt = now;
@@ -556,6 +596,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     // instead of dropping to idle or spamming fake "completed" alerts between timer wakeups!
     status = 'monitoring';
     statusReason = goalProgress?.phaseLabel ?? '持续监督中';
+    savedUnreadBeforeActive = !conversationChanged && (prev.unread || savedUnreadBeforeActive);
     unread = false;
     hadOutputChangeSinceIdle = false;
     if (outputChanged || nativeTransitionedToIdle || nativeStepAdvancedWhileIdle) {
@@ -574,6 +615,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       status = 'idle';
       statusReason = null;
       unread = false;
+      savedUnreadBeforeActive = false;
       nextCompletedStepCount = currentNativeStepCount ?? prevCompletedStepCount;
       nextCompletedReplyHash = dedup.replyHash ?? prevCompletedReplyHash;
     } else if (!dedup.duplicate) {
@@ -584,6 +626,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
           : '监督任务已完成'
         : 'Reply completed';
       unread = true;
+      savedUnreadBeforeActive = false;
       lastCompletedAt = now;
       lastActivityAt = now;
       justCompleted = true;
@@ -591,12 +634,18 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       nextCompletedStepCount = currentNativeStepCount ?? prevCompletedStepCount;
       nextCompletedReplyHash = dedup.replyHash ?? prevCompletedReplyHash;
     } else {
-      status = unread && lastCompletedAt !== null ? 'completed' : 'idle';
+      // Transient running/monitoring blip ended with identical stepCount & replyHash:
+      // restore the unread completion badge if it was unread prior to the blip.
+      const shouldRestoreUnread = (unread || savedUnreadBeforeActive) && lastCompletedAt !== null;
+      unread = shouldRestoreUnread;
+      savedUnreadBeforeActive = false;
+      status = shouldRestoreUnread ? 'completed' : 'idle';
       statusReason = status === 'completed' ? prev.statusReason ?? 'Completed' : null;
     }
   } else if (outputChanged) {
     status = 'running';
     statusReason = isAgent ? 'Streaming output' : 'Active output';
+    savedUnreadBeforeActive = !conversationChanged && (prev.unread || savedUnreadBeforeActive);
     unread = false;
     if (prev.status !== 'running') {
       emittedEvent = 'running';
@@ -611,6 +660,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
           status = 'completed';
           statusReason = 'Output settled';
           unread = true;
+          savedUnreadBeforeActive = false;
           lastCompletedAt = now;
           lastActivityAt = now;
           justCompleted = true;
@@ -618,12 +668,16 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
           nextCompletedStepCount = currentNativeStepCount ?? prevCompletedStepCount;
           nextCompletedReplyHash = dedup.replyHash ?? prevCompletedReplyHash;
         } else {
-          status = unread && lastCompletedAt !== null ? 'completed' : 'idle';
+          const shouldRestoreUnread = (unread || savedUnreadBeforeActive) && lastCompletedAt !== null;
+          unread = shouldRestoreUnread;
+          savedUnreadBeforeActive = false;
+          status = shouldRestoreUnread ? 'completed' : 'idle';
           statusReason = status === 'completed' ? prev.statusReason ?? 'Completed' : null;
         }
       } else {
         status = 'idle';
         statusReason = null;
+        savedUnreadBeforeActive = false;
       }
     } else {
       status = 'running';
@@ -633,12 +687,15 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     // Attention prompt was cleared without triggering output change (e.g. prompt dismissed)
     status = unread && lastCompletedAt !== null ? 'completed' : 'idle';
     statusReason = status === 'completed' ? 'Completed' : null;
+    savedUnreadBeforeActive = false;
   } else if (unread && (prev.status === 'completed' || lastCompletedAt !== null)) {
     status = 'completed';
     statusReason = prev.statusReason ?? 'Completed';
+    savedUnreadBeforeActive = false;
   } else {
     status = 'idle';
     statusReason = null;
+    savedUnreadBeforeActive = false;
   }
 
   // Compute latestReply & enrichmentSource
@@ -708,6 +765,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     status,
     statusReason,
     unread,
+    savedUnreadBeforeActive,
     pinned: prev.pinned,
     customAlias: prev.customAlias,
     lastCompletedAt,

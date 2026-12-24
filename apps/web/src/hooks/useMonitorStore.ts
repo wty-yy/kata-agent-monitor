@@ -176,6 +176,8 @@ export function useMonitorStore({
   const heldUnreadPaneKeyRef = useRef(heldUnreadPaneKey);
   const onJumpToPaneRef = useRef(onJumpToPane);
   const recentEventDedupRef = useRef<Map<string, number>>(new Map());
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
+  const deferredToastIdsRef = useRef<Set<string>>(new Set());
   const pendingReadOverridesRef = useRef<
     Map<string, { unread: boolean; lastReadAt: number | null; expiresAt: number }>
   >(new Map());
@@ -267,22 +269,79 @@ export function useMonitorStore({
     [isActivelyViewingPane, syncAutoReadToServer],
   );
 
+  const scheduleToastDismiss = useCallback((id: string) => {
+    const existing = toastTimersRef.current.get(id);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+    }
+    const timer = window.setTimeout(() => {
+      toastTimersRef.current.delete(id);
+      deferredToastIdsRef.current.delete(id);
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    }, 7500);
+    toastTimersRef.current.set(id, timer);
+  }, []);
+
   const dismissToast = useCallback((id: string) => {
+    const existing = toastTimersRef.current.get(id);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      toastTimersRef.current.delete(id);
+    }
+    deferredToastIdsRef.current.delete(id);
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  const pushToast = useCallback((toast: Omit<ToastNotification, 'id' | 'timestamp'>) => {
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const next: ToastNotification = {
-      ...toast,
-      id,
-      timestamp: Date.now(),
+  const pushToast = useCallback(
+    (toast: Omit<ToastNotification, 'id' | 'timestamp'>) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const next: ToastNotification = {
+        ...toast,
+        id,
+        timestamp: Date.now(),
+      };
+      setToasts((prev) => {
+        const merged = [next, ...prev];
+        for (const dropped of merged.slice(4)) {
+          const timer = toastTimersRef.current.get(dropped.id);
+          if (timer !== undefined) {
+            window.clearTimeout(timer);
+            toastTimersRef.current.delete(dropped.id);
+          }
+          deferredToastIdsRef.current.delete(dropped.id);
+        }
+        return merged.slice(0, 4);
+      });
+      // Hold toast dismissal while the tab is hidden so completion alerts don't vanish
+      // before the user switches back from their terminal or another tab.
+      if (typeof document !== 'undefined' && document.hidden) {
+        deferredToastIdsRef.current.add(id);
+      } else {
+        scheduleToastDismiss(id);
+      }
+    },
+    [scheduleToastDismiss],
+  );
+
+  useEffect(() => {
+    const onVisibilityForToasts = () => {
+      if (typeof document !== 'undefined' && !document.hidden && deferredToastIdsRef.current.size > 0) {
+        for (const id of deferredToastIdsRef.current) {
+          scheduleToastDismiss(id);
+        }
+        deferredToastIdsRef.current.clear();
+      }
     };
-    setToasts((prev) => [next, ...prev].slice(0, 4));
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((item) => item.id !== id));
-    }, 7500);
-  }, []);
+    document.addEventListener('visibilitychange', onVisibilityForToasts);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityForToasts);
+      for (const timer of toastTimersRef.current.values()) {
+        window.clearTimeout(timer);
+      }
+      toastTimersRef.current.clear();
+      deferredToastIdsRef.current.clear();
+    };
+  }, [scheduleToastDismiss]);
 
   const sendWs = useCallback((msg: ClientEventMessage) => {
     const ws = wsRef.current;
@@ -316,10 +375,26 @@ export function useMonitorStore({
       }
 
       const dedupKey = `${pane.key}:${event}`;
+      const completedStampKey =
+        event === 'completed' && pane.lastCompletedAt !== null
+          ? `${pane.key}:completed:${pane.lastCompletedAt}`
+          : null;
       const now = Date.now();
       const last = recentEventDedupRef.current.get(dedupKey) ?? 0;
       if (now - last < 3500) return;
+      if (completedStampKey) {
+        const lastStamp = recentEventDedupRef.current.get(completedStampKey) ?? 0;
+        if (now - lastStamp < 60_000) return;
+      }
+      if (recentEventDedupRef.current.size > 160) {
+        for (const [k, ts] of recentEventDedupRef.current.entries()) {
+          if (now - ts > 60_000) recentEventDedupRef.current.delete(k);
+        }
+      }
       recentEventDedupRef.current.set(dedupKey, now);
+      if (completedStampKey) {
+        recentEventDedupRef.current.set(completedStampKey, now);
+      }
 
       const currentSettings = settingsRef.current;
       const paneTitle = getPaneDisplayTitle(pane);
@@ -499,6 +574,53 @@ export function useMonitorStore({
         }, 25000);
       };
 
+      const isWorkingPane = (p: PaneInfo) =>
+        p.status === 'running' || p.status === 'monitoring' || Boolean(p.goalProgress?.active);
+
+      const emitCatchupEvents = (
+        prevNorm: NormalizedSnapshot,
+        nextNorm: NormalizedSnapshot,
+        manualUnreadKeys: Set<string>,
+      ) => {
+        const now = Date.now();
+        for (const nextPane of Object.values(nextNorm.panes)) {
+          const prevPane = prevNorm.panes[nextPane.key];
+          if (prevPane === nextPane) continue;
+
+          if (nextPane.status === 'needs_attention' && prevPane?.status !== 'needs_attention') {
+            handlePaneEvent('needs_attention', nextPane);
+            continue;
+          }
+
+          if (
+            !isWorkingPane(nextPane) &&
+            nextPane.unread &&
+            (nextPane.status === 'completed' || nextPane.lastCompletedAt !== null)
+          ) {
+            if (manualUnreadKeys.has(nextPane.key)) {
+              continue;
+            }
+            const newlyUnread = !prevPane || !prevPane.unread || isWorkingPane(prevPane);
+            const completedAdvanced =
+              nextPane.lastCompletedAt !== null &&
+              nextPane.lastCompletedAt !== (prevPane?.lastCompletedAt ?? null);
+            const isRecent =
+              nextPane.lastCompletedAt !== null && now - nextPane.lastCompletedAt <= 5 * 60 * 1000;
+            if ((newlyUnread || completedAdvanced) && isRecent) {
+              handlePaneEvent('completed', nextPane);
+            }
+          }
+        }
+      };
+
+      const snapshotManualUnreadKeys = () => {
+        const keys = new Set<string>();
+        for (const [k, entry] of pendingReadOverridesRef.current.entries()) {
+          if (entry.unread === true) keys.add(k);
+        }
+        return keys;
+      };
+
       ws.onmessage = (evt) => {
         if (cancelled || wsRef.current !== ws) return;
         let msg: ServerEventMessage;
@@ -510,12 +632,18 @@ export function useMonitorStore({
 
         switch (msg.type) {
           case 'snapshot_init': {
+            const wasConnectedBefore = receivedInitialWsState;
+            const prevNorm = normalizedRef.current;
+            const manualUnreadKeys = snapshotManualUnreadKeys();
             receivedInitialWsState = true;
             cancelHttpFallback();
             syncEpochRef.current = msg.epoch;
             syncSeqRef.current = msg.seq;
             normalizedRef.current = msg.state;
             setSnapshot(applyPendingReadOverrides(materializeSnapshot(msg.state)));
+            if (wasConnectedBefore && prevNorm) {
+              emitCatchupEvents(prevNorm, msg.state, manualUnreadKeys);
+            }
             persistCacheNow();
             break;
           }
@@ -536,10 +664,12 @@ export function useMonitorStore({
               });
               break;
             }
+            const manualUnreadKeys = snapshotManualUnreadKeys();
             syncEpochRef.current = msg.epoch;
             syncSeqRef.current = applied.seq;
             normalizedRef.current = applied.state;
             setSnapshot(applyPendingReadOverrides(materializeSnapshot(applied.state)));
+            emitCatchupEvents(currentNorm, applied.state, manualUnreadKeys);
             scheduleCachePersist();
             break;
           }

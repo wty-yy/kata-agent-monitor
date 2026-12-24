@@ -338,6 +338,137 @@ describe('Native Agent Enrichers (Agy, Claude, Codex)', () => {
     }
   });
 
+  it('does NOT flip a concluded Swarm back into monitoring when monitor wakes up and briefly sets not_fully_idle=1', () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'am-agy-swarm-nfi-'));
+    dirs.push(baseDir);
+
+    const dbPath = path.join(baseDir, 'conversation_summaries.db');
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        not_fully_idle INTEGER NOT NULL DEFAULT 0,
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time TEXT NOT NULL DEFAULT '',
+        last_user_input_time TEXT NOT NULL DEFAULT ''
+      );
+    `);
+
+    const coordId = 'ca5f18e3-e560-4a36-8879-dad68746a72a';
+    const workerId = 'cd6945f2-1111-2222-3333-444444444444';
+    const monitorId = '732f3bc1-1111-2222-3333-444444444444';
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    const insert = db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    // Coordinator finished and is IDLE, but monitor woke up 20s later causing parent not_fully_idle=1
+    insert.run(coordId, 'Add Android app for portal', '全部实现与独立验证均已完成', 'CASCADE_RUN_STATUS_IDLE', 1, 78, nowIso, nowIso);
+    insert.run(workerId, '', '', 'CASCADE_RUN_STATUS_IDLE', 0, 113, nowIso, '');
+    insert.run(monitorId, '', '', 'CASCADE_RUN_STATUS_RUNNING', 1, 101, nowIso, '');
+    db.close();
+
+    const swarmDir = path.join(baseDir, 'brain', coordId, '.system_generated', 'swarm');
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Kata Portal Android',
+        members: {
+          coordinator: { conversation_id: coordId, role: 'coordinator', phase: 'RUNNING', killed: false },
+          'portal-web': { conversation_id: workerId, role: 'worker', phase: 'RUNNING', killed: false },
+          monitor: { conversation_id: monitorId, role: 'worker', phase: 'RUNNING', killed: false },
+        },
+      })
+    );
+    fs.writeFileSync(
+      path.join(swarmDir, 'board.jsonl'),
+      [
+        JSON.stringify({ seq: 14, agent: 'portal-web', text: '@coordinator [done] Final polish complete' }),
+        JSON.stringify({ seq: 15, agent: 'coordinator', text: '[done] Kata Portal Android app complete' }),
+      ].join('\n') + '\n'
+    );
+
+    const logsDir = path.join(baseDir, 'brain', coordId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 75, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: '开发 Android 客户端' }),
+        JSON.stringify({ step_index: 77, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso, content: '全部实现与独立验证均已完成。' }),
+      ].join('\n') + '\n'
+    );
+
+    const enricher = new AgyEnricher(baseDir);
+    try {
+      const res = enricher.enrich(coordId, nowMs);
+      expect(res).not.toBeNull();
+      expect(res!.isRunning).toBe(false);
+      expect(res!.isMonitoring).toBe(false);
+      expect(res!.goalProgress).toBeNull();
+    } finally {
+      enricher.close();
+    }
+  });
+
+  it('does NOT classify a clean completed non-Swarm turn with transient not_fully_idle=1 lag as monitoring', () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'am-agy-clean-nfi-'));
+    dirs.push(baseDir);
+
+    const dbPath = path.join(baseDir, 'conversation_summaries.db');
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        not_fully_idle INTEGER NOT NULL DEFAULT 0,
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time TEXT NOT NULL DEFAULT '',
+        last_user_input_time TEXT NOT NULL DEFAULT ''
+      );
+    `);
+
+    const convId = '11112222-3333-4444-5555-666677778888';
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      convId,
+      'Quick Fix',
+      'Fixed',
+      'CASCADE_RUN_STATUS_IDLE',
+      1,
+      12,
+      nowIso,
+      nowIso
+    );
+    db.close();
+
+    const logsDir = path.join(baseDir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 10, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: '修复登录报错' }),
+        JSON.stringify({ step_index: 11, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso, content: '已修复登录报错并通过测试。' }),
+      ].join('\n') + '\n'
+    );
+
+    const enricher = new AgyEnricher(baseDir);
+    try {
+      const res = enricher.enrich(convId, nowMs);
+      expect(res).not.toBeNull();
+      expect(res!.isRunning).toBe(false);
+      expect(res!.isMonitoring).toBe(false);
+      expect(res!.hasReplyForLatestPrompt).toBe(true);
+    } finally {
+      enricher.close();
+    }
+  });
+
   it('classifies a genuinely active Swarm (working worker in DB) as monitoring with accurate worker counts', () => {
     const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'am-agy-swarm-active-'));
     dirs.push(baseDir);

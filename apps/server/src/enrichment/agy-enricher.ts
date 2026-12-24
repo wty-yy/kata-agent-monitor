@@ -86,6 +86,7 @@ interface ParsedTranscriptInfo {
   } | null;
   hasRunningBackgroundTool: boolean;
   hasSwarmActivityInCurrentTurn: boolean;
+  hasCleanFinalReply: boolean;
   lastEntryAtMs: number | null;
 }
 
@@ -685,6 +686,7 @@ export class AgyEnricher {
       schedule: null,
       hasRunningBackgroundTool: false,
       hasSwarmActivityInCurrentTurn: false,
+      hasCleanFinalReply: false,
       lastEntryAtMs: null,
     };
 
@@ -956,6 +958,29 @@ export class AgyEnricher {
         }
       }
 
+      // Determine whether the transcript already ended on a clean final assistant reply
+      // with no trailing tool calls or running background tasks (prevents post-turn not_fully_idle
+      // lag or concluded-Swarm monitor wakeups from falsely triggering isMonitoring).
+      let hasCleanFinalReply = false;
+      if (hasReplyForLatestPrompt && latestReplyIdx >= 0 && !hasRunningBackgroundTool) {
+        const replyEntry = entries[latestReplyIdx];
+        const replyHasToolCalls =
+          Array.isArray(replyEntry.tool_calls) && replyEntry.tool_calls.length > 0;
+        let hasPostReplyToolOrRunning = false;
+        for (let i = latestReplyIdx + 1; i < entries.length; i++) {
+          const tail = entries[i];
+          if (Array.isArray(tail.tool_calls) && tail.tool_calls.length > 0) {
+            hasPostReplyToolOrRunning = true;
+            break;
+          }
+          if (tail.type === 'GENERIC' && String(tail.status ?? '').toUpperCase() === 'RUNNING') {
+            hasPostReplyToolOrRunning = true;
+            break;
+          }
+        }
+        hasCleanFinalReply = !replyHasToolCalls && !hasPostReplyToolOrRunning;
+      }
+
       const info: ParsedTranscriptInfo = {
         latestReply,
         latestPrompt,
@@ -969,6 +994,7 @@ export class AgyEnricher {
         schedule,
         hasRunningBackgroundTool,
         hasSwarmActivityInCurrentTurn,
+        hasCleanFinalReply,
         lastEntryAtMs,
       };
 
@@ -1100,9 +1126,20 @@ export class AgyEnricher {
           : swarm.totalWorkers
         : 0;
 
+      // A concluded Swarm's unkilled `monitor` worker briefly wakes up 5-90s after `[done]` to
+      // cancel its stall timer, temporarily setting `not_fully_idle = 1` on the parent conversation.
+      // Likewise, `agy` may lag slightly clearing `not_fully_idle` after a clean final reply.
+      // Do NOT let those post-completion `not_fully_idle` artifacts flip the pane back into
+      // `isMonitoring = true` and wipe its unread completion alert!
+      const swarmConcluded = Boolean(swarm?.concludedByCoordinator && !swarmActive);
+      const allowNotFullyIdleFallback = !swarmConcluded && !transcript.hasCleanFinalReply;
+
       const backgroundActive =
         notFullyIdle &&
-        (scheduleActive || swarmActive || (transcript.hasRunningBackgroundTool && isRecentlyUpdated) || isRecentlyUpdated);
+        (scheduleActive ||
+          swarmActive ||
+          (transcript.hasRunningBackgroundTool && isRecentlyUpdated) ||
+          (allowNotFullyIdleFallback && isRecentlyUpdated));
       const goalStepsActive =
         (transcript.isGoalTurn || Boolean(transcript.goalTitle)) &&
         hasUnfinishedSteps &&
