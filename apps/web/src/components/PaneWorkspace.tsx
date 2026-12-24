@@ -1150,10 +1150,13 @@ export function PaneWorkspace({
           )}
         </div>
       ) : (
-        <div className="shrink-0 border-b border-[var(--border-panel)] bg-[var(--bg-header-strip)] px-3 py-1.5 sm:px-4 sm:py-2.5">
-          <div className="flex flex-col items-stretch gap-1.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-2">
-            {/* Left: Back button (desktop overview) + Editable Title + Status + Breadcrumb */}
-            <div className="flex min-w-0 flex-1 items-start gap-2.5 sm:items-center">
+        <div
+          data-desktop-pane-header="true"
+          className="@container shrink-0 border-b border-[var(--border-panel)] bg-[var(--bg-header-strip)] px-3 py-1.5"
+        >
+          <div className="flex h-7 items-center justify-between gap-2">
+            {/* Left: Single-row compact Back + Title + Status + Context Metadata */}
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
               {onBackToOverview && (
                 <button
                   type="button"
@@ -1162,227 +1165,234 @@ export function PaneWorkspace({
                     onBackToOverview();
                   }}
                   data-back-to-overview="true"
-                  className="group flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--border-panel)] bg-[var(--bg-surface-1)] text-[var(--text-secondary)] transition-all duration-150 hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] hover:shadow-xs active:scale-[0.95]"
+                  className="group flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-[var(--border-panel)] bg-[var(--bg-surface-1)] text-[var(--text-secondary)] transition-all duration-150 hover:border-[var(--border-hover)] hover:text-[var(--text-primary)] hover:shadow-xs active:scale-[0.95]"
                   title={t('workspace.backOverview')}
                   aria-label={t('workspace.backOverview')}
                 >
                   <ArrowLeft
-                    className="h-4 w-4 transition-transform duration-150 group-hover:-translate-x-0.5"
-                    strokeWidth={1.85}
+                    className="h-3.5 w-3.5 transition-transform duration-150 group-hover:-translate-x-0.5"
+                    strokeWidth={1.9}
                   />
                 </button>
               )}
 
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                {editingAlias ? (
-                  <div className="flex items-center gap-1">
-                    <input
-                      ref={aliasInputRef}
-                      type="text"
-                      value={aliasDraft}
-                      onChange={(e) => setAliasDraft(e.target.value)}
-                      onBlur={commitAlias}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          commitAlias();
-                        } else if (e.key === 'Escape') {
-                          setEditingAlias(false);
-                        }
-                      }}
-                      placeholder={t('workspace.aliasPlaceholder')}
-                      className="h-7 w-52 max-w-[68vw] rounded border border-[var(--color-accent)] bg-[var(--bg-surface-1)] px-2 text-[13px] font-medium text-[var(--text-primary)] focus:outline-none sm:w-64"
-                    />
-                    <button
-                      type="button"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={commitAlias}
-                      className="flex h-7 w-7 items-center justify-center rounded bg-[var(--bg-accent-tint)] text-[var(--color-accent)]"
-                      aria-label={t('workspace.saveAlias')}
-                    >
-                      <Check className="h-3.5 w-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => setEditingAlias(false)}
-                      className="flex h-7 w-7 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
-                      aria-label={t('workspace.cancelEdit')}
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={startEditAlias}
-                    className="group flex min-w-0 max-w-full items-center gap-1.5 rounded px-1 py-0.5 text-left hover:bg-[var(--bg-hover)]"
-                    title={t('workspace.editAliasTitle')}
-                  >
-                    <h1 className="truncate text-[14px] font-semibold text-[var(--text-primary)]">
-                      {displayTitle}
-                    </h1>
-                    <Edit3 className="h-3 w-3 shrink-0 text-[var(--text-muted)] opacity-60 group-hover:opacity-100" />
-                  </button>
-                )}
-
-                <StatusLamp status={pane.status} unread={pane.unread} showLabel compact />
-
-                {autoReadSecondsLeft !== null && pane.unread && (
-                  <button
-                    type="button"
-                    onClick={cancelAutoMarkRead}
-                    className="inline-flex h-5 items-center gap-1 rounded border border-[var(--border-completed)] bg-[var(--bg-completed-tint)] px-2 text-[11px] font-medium whitespace-nowrap text-[var(--color-completed)] tabular-nums hover:opacity-90"
-                    title={t('workspace.autoReadTitle')}
-                  >
-                    <span>{t('workspace.autoReadCountdown', { seconds: autoReadSecondsLeft })}</span>
-                    <span className="opacity-65">·</span>
-                    <span className="underline underline-offset-2">{t('workspace.keepUnread')}</span>
-                  </button>
-                )}
-              </div>
-
-              {/* Compact Breadcrumb Metadata */}
-              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 pl-1 text-[11.5px] text-[var(--text-muted)] tabular-nums sm:gap-2">
-                <span className="font-medium text-[var(--text-secondary)]">{localizedHostName}</span>
-                <span>/</span>
-                {isFeishu ? (
-                  <>
-                    <span className="rounded border border-[var(--border-accent)]/40 bg-[var(--bg-accent-tint)] px-1.5 py-0.5 text-[10.5px] font-semibold text-[var(--color-accent)]">
-                      {t('common.feishuAgent')}
-                    </span>
-                    <span className="font-mono-code font-medium text-[var(--text-secondary)]">
-                      {pane.target}
-                    </span>
-                  </>
-                ) : isKitty ? (
-                  <>
-                    <span
-                      data-kitty-header-badge="true"
-                      className="inline-flex items-center gap-1 rounded border border-[var(--border-running)]/45 bg-[var(--bg-running-tint)]/80 px-1.5 py-0.5 text-[10.5px] font-semibold text-[var(--color-cyan)]"
-                    >
-                      <Terminal className="h-3 w-3 shrink-0" />
-                      <span>{t('common.kittyTag')}</span>
-                    </span>
-                    <span
-                      className="max-w-[220px] truncate font-mono-code font-medium text-[var(--text-secondary)] sm:max-w-[340px]"
-                      title={
-                        pane.kittyMeta?.tabTitle
-                          ? t('workspace.kittyTabWindow', {
-                              tab: pane.kittyMeta.tabTitle,
-                              win: pane.kittyMeta.windowId,
-                            })
-                          : pane.target
+              {editingAlias ? (
+                <div className="flex min-w-0 items-center gap-1">
+                  <input
+                    ref={aliasInputRef}
+                    type="text"
+                    value={aliasDraft}
+                    onChange={(e) => setAliasDraft(e.target.value)}
+                    onBlur={commitAlias}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitAlias();
+                      } else if (e.key === 'Escape') {
+                        setEditingAlias(false);
                       }
-                    >
-                      {pane.kittyMeta?.tabTitle
-                        ? t('workspace.kittyTabWindow', {
-                            tab: pane.kittyMeta.tabTitle,
-                            win: pane.kittyMeta.windowId,
-                          })
-                        : pane.kittyMeta
-                          ? t('workspace.kittyWindowOnly', { win: pane.kittyMeta.windowId })
-                          : pane.target}
-                    </span>
-                  </>
-                ) : isStandalone ? (
-                  <>
-                    <span
-                      data-standalone-header-badge="true"
-                      className="inline-flex items-center gap-1 rounded border border-[var(--border-hover)]/75 bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10.5px] font-semibold text-[var(--text-primary)]"
-                    >
-                      <AppWindow className="h-3 w-3 shrink-0 text-[var(--color-accent)]" />
-                      <span>{pane.standaloneMeta?.terminalLabel || t('common.standaloneTag')}</span>
-                    </span>
-                    <span className="font-mono-code font-medium text-[var(--text-secondary)]">
-                      {t('workspace.standalonePid', { pid: pane.standaloneMeta?.pid ?? pane.pid })}
-                      {pane.standaloneMeta?.tty ? ` · ${pane.standaloneMeta.tty}` : ''}
-                    </span>
-                  </>
-                ) : (
-                  <span className="font-mono-code font-medium text-[var(--text-secondary)]">
-                    {pane.sessionName}:{pane.windowIndex}.{pane.paneIndex}
-                  </span>
-                )}
-                <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
-                {isTmux && (pane.windowPaneCount ?? 1) > 1 && (
-                  <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
-                    {t('workspace.splitsCount', { count: pane.windowPaneCount ?? 1 })}
-                  </span>
-                )}
-                {pane.currentPath && (
-                  <span
-                    className="hidden min-w-0 items-center gap-1 truncate font-mono-code md:inline-flex"
-                    title={pane.currentPath}
+                    }}
+                    placeholder={t('workspace.aliasPlaceholder')}
+                    className="h-7 w-60 max-w-[40vw] rounded border border-[var(--color-accent)] bg-[var(--bg-surface-1)] px-2 text-[12.5px] font-medium text-[var(--text-primary)] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={commitAlias}
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded bg-[var(--bg-accent-tint)] text-[var(--color-accent)]"
+                    aria-label={t('workspace.saveAlias')}
                   >
-                    <Folder className="h-3 w-3 shrink-0 opacity-70" />
-                    <span className="max-w-[260px] truncate">{shortenPath(pane.currentPath)}</span>
+                    <Check className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => setEditingAlias(false)}
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)]"
+                    aria-label={t('workspace.cancelEdit')}
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={startEditAlias}
+                  className="group flex min-w-[72px] shrink items-center gap-1 rounded px-1 py-0.5 text-left hover:bg-[var(--bg-hover)]"
+                  title={`${displayTitle} · ${t('workspace.editAliasTitle')}`}
+                >
+                  <h1 className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
+                    {displayTitle}
+                  </h1>
+                  <Edit3 className="h-3 w-3 shrink-0 text-[var(--text-muted)] opacity-55 transition-opacity group-hover:opacity-100" />
+                </button>
+              )}
+
+              <span className="shrink-0">
+                <StatusLamp status={pane.status} unread={pane.unread} showLabel compact />
+              </span>
+
+              {autoReadSecondsLeft !== null && pane.unread && (
+                <button
+                  type="button"
+                  onClick={cancelAutoMarkRead}
+                  className="inline-flex h-5 shrink-0 items-center gap-1 rounded border border-[var(--border-completed)] bg-[var(--bg-completed-tint)] px-1.5 text-[10.5px] font-medium whitespace-nowrap text-[var(--color-completed)] tabular-nums hover:opacity-90"
+                  title={t('workspace.autoReadTitle')}
+                >
+                  <span>{t('workspace.autoReadCountdown', { seconds: autoReadSecondsLeft })}</span>
+                  <span className="opacity-65">·</span>
+                  <span className="underline underline-offset-2">{t('workspace.keepUnread')}</span>
+                </button>
+              )}
+
+              {!editingAlias && (
+                <>
+                  <span
+                    className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--border-subtle)]"
+                    aria-hidden="true"
+                  />
+
+                  <span
+                    className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--text-muted)] tabular-nums"
+                    title={
+                      pane.currentPath
+                        ? `${mobileMetaTooltip} · ${pane.currentPath}`
+                        : mobileMetaTooltip
+                    }
+                  >
+                    <span className="font-medium text-[var(--text-secondary)]">
+                      {localizedHostName}
+                    </span>
+                    <span className="opacity-60">/</span>
+                    {isFeishu ? (
+                      <>
+                        <span className="rounded border border-[var(--border-accent)]/40 bg-[var(--bg-accent-tint)] px-1.5 py-0.5 text-[10px] leading-none font-semibold text-[var(--color-accent)]">
+                          {t('common.feishuAgent')}
+                        </span>
+                        <span className="max-w-[130px] truncate font-mono-code font-medium text-[var(--text-secondary)] @[1280px]:max-w-[200px]">
+                          {pane.target}
+                        </span>
+                      </>
+                    ) : isKitty ? (
+                      <>
+                        <span
+                          data-kitty-header-badge="true"
+                          className="inline-flex items-center gap-1 rounded border border-[var(--border-running)]/45 bg-[var(--bg-running-tint)]/80 px-1.5 py-0.5 text-[10px] leading-none font-semibold text-[var(--color-cyan)]"
+                        >
+                          <Terminal className="h-2.5 w-2.5 shrink-0" />
+                          <span>{t('common.kittyTag')}</span>
+                        </span>
+                        <span className="max-w-[140px] truncate font-mono-code font-medium text-[var(--text-secondary)] @[1280px]:max-w-[240px]">
+                          {pane.kittyMeta?.tabTitle
+                            ? t('workspace.kittyTabWindow', {
+                                tab: pane.kittyMeta.tabTitle,
+                                win: pane.kittyMeta.windowId,
+                              })
+                            : pane.kittyMeta
+                              ? t('workspace.kittyWindowOnly', { win: pane.kittyMeta.windowId })
+                              : pane.target}
+                        </span>
+                      </>
+                    ) : isStandalone ? (
+                      <>
+                        <span
+                          data-standalone-header-badge="true"
+                          className="inline-flex items-center gap-1 rounded border border-[var(--border-hover)]/75 bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] leading-none font-semibold text-[var(--text-primary)]"
+                        >
+                          <AppWindow className="h-2.5 w-2.5 shrink-0 text-[var(--color-accent)]" />
+                          <span>{pane.standaloneMeta?.terminalLabel || t('common.standaloneTag')}</span>
+                        </span>
+                        <span className="font-mono-code font-medium text-[var(--text-secondary)]">
+                          {t('workspace.standalonePid', { pid: pane.standaloneMeta?.pid ?? pane.pid })}
+                          {pane.standaloneMeta?.tty ? ` · ${pane.standaloneMeta.tty}` : ''}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="font-mono-code font-medium text-[var(--text-secondary)]">
+                        {pane.sessionName}:{pane.windowIndex}.{pane.paneIndex}
+                      </span>
+                    )}
                   </span>
-                )}
-              </div>
+
+                  <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+
+                  {isTmux && (pane.windowPaneCount ?? 1) > 1 && (
+                    <span className="hidden shrink-0 rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] leading-none text-[var(--text-muted)] tabular-nums @[880px]:inline-flex">
+                      {t('workspace.splitsCount', { count: pane.windowPaneCount ?? 1 })}
+                    </span>
+                  )}
+
+                  {pane.currentPath && (
+                    <span
+                      className="hidden min-w-0 max-w-[220px] shrink-[4] items-center gap-1 truncate font-mono-code text-[11px] text-[var(--text-muted)] @[1040px]:inline-flex @[1320px]:max-w-[300px]"
+                      title={pane.currentPath}
+                    >
+                      <Folder className="h-3 w-3 shrink-0 opacity-70" />
+                      <span className="truncate">{shortenPath(pane.currentPath)}</span>
+                    </span>
+                  )}
+                </>
+              )}
             </div>
-          </div>
 
-          {/* Right Action Cluster */}
-          <div className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 sm:justify-end sm:gap-2">
-            {/* Dual Mode Switch: Single-Pane xterm.js (Default) vs Full-Window PTY (tmux panes only; hidden for Kitty, Feishu, Standalone) */}
-            {isTmux && (
-              <div
-                className="flex h-7 items-center rounded-lg border border-[var(--border-panel)] bg-[var(--bg-inset)] p-0.5 sm:h-8"
-                role="group"
-                aria-label={t('workspace.modeGroupAria')}
-              >
-                <button
-                  type="button"
-                  onClick={() => setMode('pane')}
-                  className={clsx(
-                    'relative inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 active:scale-[0.97] sm:h-7 sm:px-2.5 sm:text-[11.5px]',
-                    effectiveMode === 'pane'
-                      ? 'text-[var(--text-primary)]'
-                      : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]',
-                  )}
-                  title={t('workspace.modePaneTitle')}
+            {/* Right Action Cluster (compact single-row h-7 controls) */}
+            <div className="flex shrink-0 items-center gap-1.5">
+              {/* Dual Mode Switch: Single-Pane xterm.js (Default) vs Full-Window PTY (tmux panes only; hidden for Kitty, Feishu, Standalone) */}
+              {isTmux && (
+                <div
+                  className="flex h-7 items-center rounded-lg border border-[var(--border-panel)] bg-[var(--bg-inset)] p-0.5"
+                  role="group"
+                  aria-label={t('workspace.modeGroupAria')}
                 >
-                  {effectiveMode === 'pane' && (
-                    <motion.span
-                      layoutId="am-pane-mode-pill"
-                      transition={{ type: 'spring', stiffness: 520, damping: 38 }}
-                      className="absolute inset-0 rounded-md bg-[var(--bg-surface-1)] shadow-xs"
-                    />
-                  )}
-                  <span className="relative z-10 inline-flex items-center gap-1.5">
-                    <TerminalSquare className="h-3.5 w-3.5" />
-                    <span>{t('workspace.modePane')}</span>
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setMode('window')}
-                  className={clsx(
-                    'relative inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 active:scale-[0.97] sm:h-7 sm:px-2.5 sm:text-[11.5px]',
-                    effectiveMode === 'window'
-                      ? 'text-[var(--text-primary)]'
-                      : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]',
-                  )}
-                  title={t('workspace.modeWindowTitle')}
-                >
-                  {effectiveMode === 'window' && (
-                    <motion.span
-                      layoutId="am-pane-mode-pill"
-                      transition={{ type: 'spring', stiffness: 520, damping: 38 }}
-                      className="absolute inset-0 rounded-md bg-[var(--bg-surface-1)] shadow-xs"
-                    />
-                  )}
-                  <span className="relative z-10 inline-flex items-center gap-1.5">
-                    <Radio className="h-3.5 w-3.5" />
-                    <span>{t('workspace.modeWindow')}</span>
-                  </span>
-                </button>
-              </div>
-            )}
+                  <button
+                    type="button"
+                    onClick={() => setMode('pane')}
+                    className={clsx(
+                      'relative inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 active:scale-[0.97]',
+                      effectiveMode === 'pane'
+                        ? 'text-[var(--text-primary)]'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]',
+                    )}
+                    title={t('workspace.modePaneTitle')}
+                  >
+                    {effectiveMode === 'pane' && (
+                      <motion.span
+                        layoutId="am-pane-mode-pill"
+                        transition={{ type: 'spring', stiffness: 520, damping: 38 }}
+                        className="absolute inset-0 rounded-md bg-[var(--bg-surface-1)] shadow-xs"
+                      />
+                    )}
+                    <span className="relative z-10 inline-flex items-center gap-1">
+                      <TerminalSquare className="h-3.5 w-3.5" />
+                      <span>{t('workspace.modePane')}</span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMode('window')}
+                    className={clsx(
+                      'relative inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 active:scale-[0.97]',
+                      effectiveMode === 'window'
+                        ? 'text-[var(--text-primary)]'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]',
+                    )}
+                    title={t('workspace.modeWindowTitle')}
+                  >
+                    {effectiveMode === 'window' && (
+                      <motion.span
+                        layoutId="am-pane-mode-pill"
+                        transition={{ type: 'spring', stiffness: 520, damping: 38 }}
+                        className="absolute inset-0 rounded-md bg-[var(--bg-surface-1)] shadow-xs"
+                      />
+                    )}
+                    <span className="relative z-10 inline-flex items-center gap-1">
+                      <Radio className="h-3.5 w-3.5" />
+                      <span>{t('workspace.modeWindow')}</span>
+                    </span>
+                  </button>
+                </div>
+              )}
 
-            <div className="flex items-center gap-1.5">
               {/* Adaptive Companion Split Toggle (narrow panes) vs Top Latest Reply Drawer Toggle (tmux & Kitty panes) */}
               {!isConversationView &&
                 (canDockSideReader ? (
@@ -1391,7 +1401,7 @@ export function PaneWorkspace({
                     onClick={toggleSideReader}
                     data-toggle-side-reader="true"
                     className={clsx(
-                      'inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11.5px] font-medium whitespace-nowrap transition-all duration-150 hover:shadow-xs active:scale-[0.96]',
+                      'inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 hover:shadow-xs active:scale-[0.96]',
                       showSideReader
                         ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--color-accent)]'
                         : pane.unread
@@ -1409,7 +1419,9 @@ export function PaneWorkspace({
                     ) : (
                       <PanelRightOpen className="h-3.5 w-3.5" strokeWidth={1.8} />
                     )}
-                    <span>{showSideReader ? t('workspace.sideReaderCollapse') : t('workspace.sideReaderExpand')}</span>
+                    <span className="hidden @[760px]:inline">
+                      {showSideReader ? t('workspace.sideReaderCollapse') : t('workspace.sideReaderExpand')}
+                    </span>
                   </button>
                 ) : (
                   hasReply && (
@@ -1417,7 +1429,7 @@ export function PaneWorkspace({
                       type="button"
                       onClick={() => setReplyOpen((v) => !v)}
                       className={clsx(
-                        'inline-flex h-7 items-center gap-1.5 rounded-lg border px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 hover:shadow-xs active:scale-[0.96] sm:h-8 sm:px-2.5 sm:text-[11.5px]',
+                        'inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 hover:shadow-xs active:scale-[0.96]',
                         replyOpen
                           ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--color-accent)]'
                           : pane.unread
@@ -1427,7 +1439,7 @@ export function PaneWorkspace({
                       title={replyOpen ? t('workspace.replyCollapseTitle') : t('workspace.replyExpandTitle')}
                     >
                       <Sparkles className="h-3.5 w-3.5" strokeWidth={1.8} />
-                      <span>{t('workspace.latestReply')}</span>
+                      <span className="hidden @[760px]:inline">{t('workspace.latestReply')}</span>
                     </button>
                   )
                 ))}
@@ -1437,7 +1449,7 @@ export function PaneWorkspace({
                 type="button"
                 onClick={handleToggleRead}
                 className={clsx(
-                  'inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 hover:shadow-xs active:scale-[0.96] sm:h-8 sm:px-2.5 sm:text-[11.5px]',
+                  'inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium whitespace-nowrap transition-all duration-150 hover:shadow-xs active:scale-[0.96]',
                   pane.unread
                     ? 'border-[var(--border-completed)] bg-[var(--bg-completed-tint)] text-[var(--color-completed)]'
                     : 'border-[var(--border-panel)] bg-[var(--bg-surface-1)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]',
@@ -1445,7 +1457,9 @@ export function PaneWorkspace({
                 title={pane.unread ? t('queue.markRead') : t('queue.markUnread')}
               >
                 {pane.unread ? <Check className="h-3.5 w-3.5" /> : <CircleDot className="h-3 w-3" />}
-                <span className="hidden sm:inline">{pane.unread ? t('workspace.markReadShort') : t('workspace.markUnreadShort')}</span>
+                <span className="hidden @[840px]:inline">
+                  {pane.unread ? t('workspace.markReadShort') : t('workspace.markUnreadShort')}
+                </span>
               </button>
 
               {/* Pin */}
@@ -1453,7 +1467,7 @@ export function PaneWorkspace({
                 type="button"
                 onClick={() => onSetPin(pane.key, !pane.pinned)}
                 className={clsx(
-                  'inline-flex h-7 w-7 items-center justify-center rounded-lg border transition-all duration-150 hover:shadow-xs active:scale-[0.96] sm:h-8 sm:w-8',
+                  'inline-flex h-7 w-7 items-center justify-center rounded-lg border transition-all duration-150 hover:shadow-xs active:scale-[0.96]',
                   pane.pinned
                     ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--color-accent)]'
                     : 'border-[var(--border-panel)] bg-[var(--bg-surface-1)] text-[var(--text-secondary)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]',
@@ -1470,7 +1484,7 @@ export function PaneWorkspace({
                   type="button"
                   onClick={() => setKillConfirmOpen(true)}
                   data-kill-pane-trigger="true"
-                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-panel)] bg-[var(--bg-surface-1)] text-[var(--text-muted)] transition-all duration-150 hover:border-[var(--border-error)] hover:bg-[var(--bg-error-tint)] hover:text-[var(--color-error)] active:scale-[0.96] sm:h-8 sm:w-8"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-panel)] bg-[var(--bg-surface-1)] text-[var(--text-muted)] transition-all duration-150 hover:border-[var(--border-error)] hover:bg-[var(--bg-error-tint)] hover:text-[var(--color-error)] active:scale-[0.96]"
                   title={isKitty ? t('workspace.killKittyTitle') : t('workspace.killTitle')}
                   aria-label={isKitty ? t('workspace.killKittyTitle') : t('workspace.killTitle')}
                 >
@@ -1480,7 +1494,6 @@ export function PaneWorkspace({
             </div>
           </div>
         </div>
-      </div>
       )}
 
       {/* Live Slim Goal / Supervisory Progress Ribbon (hidden for Feishu/Standalone & when already rendered in dock/side reader) */}
