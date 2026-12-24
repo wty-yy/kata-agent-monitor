@@ -1950,6 +1950,11 @@ export class MonitorEngine extends EventEmitter {
 
     await this.refreshHostNow(req.hostId);
     const paneKey = makePaneKey(req.hostId, created.paneId);
+    if (!this.paneByKey.has(paneKey)) {
+      throw new Error(
+        `新创建的 tmux ${mode === 'pane' ? '窗格' : '窗口'} (${created.sessionName}:${created.windowIndex} ${created.paneId}) 未保持存活，请检查目标目录或 Shell 配置`
+      );
+    }
     return {
       ok: true,
       mode,

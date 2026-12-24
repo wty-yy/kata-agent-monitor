@@ -200,11 +200,17 @@ describe('pane-layout pure planner', () => {
     });
     expect(winCmd).toContain('"$HOME/"\'dir with spaces/`id`\'');
     expect(winCmd).toContain("'win $(id)'");
-    expect(winCmd).toContain("'agy --model \"foo\"'");
+    // Startup command must NOT be passed directly to tmux new-window (non-interactive shell lacks ~/.local/bin)
+    expect(winCmd).not.toContain("-- 'agy --model \"foo\"';");
+    expect(winCmd).toContain("tmux send-keys -t \"$_am_pid\" -l -- 'agy --model \"foo\"' && tmux send-keys -t \"$_am_pid\" C-m");
+
+    const winCmdShellOnly = buildRemoteCreateWindowCommand('work', { cwd: '~/' });
+    expect(winCmdShellOnly).not.toContain('send-keys');
+    expect(winCmdShellOnly).toContain('"$HOME"');
 
     const inspectCmd = buildRemoteInspectAndUnzoomWindowCommand('@7');
-    expect(inspectCmd).toContain("tmux resize-pane -Z -t \"$wid\"");
-    expect(inspectCmd).toContain("tmux list-panes -t \"$wid\"");
+    expect(inspectCmd).toContain('tmux resize-pane -Z -t "$_am_wid"');
+    expect(inspectCmd).toContain('tmux list-panes -t "$_am_wid"');
 
     const splitCmd = buildRemoteSplitPaneCommand(
       {
@@ -224,6 +230,11 @@ describe('pane-layout pure planner', () => {
     expect(splitCmd).toContain('"$HOME/"\'proj/$(touch /tmp/pwn)\'');
     expect(splitCmd).toContain("tmux resize-pane -t '%1' -y 16");
     expect(splitCmd).toContain("tmux resize-pane -t '%3' -y 15");
+    expect(splitCmd).toContain("tmux send-keys -t \"$_am_pid\" -l -- 'claude' && tmux send-keys -t \"$_am_pid\" C-m");
+    // Rebalancing must happen before send-keys launches the TUI command
+    expect(splitCmd.indexOf("resize-pane -t '%3' -y 15")).toBeLessThan(
+      splitCmd.indexOf("send-keys -t \"$_am_pid\" -l -- 'claude'")
+    );
 
     expect(parsePaneGeometries('%1\t0\t0\t80\t48\n%2\t81\t0\t79\t48\n')).toEqual([
       { paneId: '%1', left: 0, top: 0, width: 80, height: 48 },
@@ -546,7 +557,37 @@ describe('isolated -L disposable tmux socket layout & API integration', () => {
       expect(aliasPane.ok).toBe(true);
       expect(aliasPane.mode).toBe('pane');
       expect(aliasPane.windowId).toBe(createdWin.windowId);
+      expect(aliasPane.paneId).not.toBe(createdWin.paneId);
       expect(monitor.getPane(aliasPane.paneKey)).not.toBeNull();
+
+      // Creating a pane with a startup command (even a missing command) runs inside an interactive
+      // shell via send-keys so the pane never vanishes immediately with exit status 127.
+      const cmdPaneRes = await app.inject({
+        method: 'POST',
+        url: '/api/tmux/new-pane',
+        headers: { cookie: cookieHeader },
+        payload: {
+          hostId: 'local',
+          sessionName: 'fresh',
+          windowId: createdWin.windowId,
+          command: 'am_nonexistent_cmd_regression_check_12345',
+        },
+      });
+      expect(cmdPaneRes.statusCode).toBe(200);
+      const cmdPane = cmdPaneRes.json() as typeof createdWin;
+      expect(cmdPane.ok).toBe(true);
+      expect(monitor.getPane(cmdPane.paneKey)).not.toBeNull();
+
+      // Give the interactive shell a moment to process the failing command and verify pane survives
+      await new Promise((r) => setTimeout(r, 400));
+      const aliveCheck = await runRawTmux(socketName, [
+        'list-panes',
+        '-t',
+        createdWin.windowId,
+        '-F',
+        '#{pane_id}',
+      ]);
+      expect(aliveCheck.split(/\r?\n/).map((l) => l.trim())).toContain(cmdPane.paneId);
     } finally {
       await cleanupWs();
       await app.close();

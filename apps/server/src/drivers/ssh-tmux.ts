@@ -117,6 +117,9 @@ export function buildRemotePasteCommand(paneId: string, bufferName: string): str
 /**
  * Builds the safely quoted single-RTT remote command to create a new window
  * (or new detached session if the target session does not yet exist).
+ * Always starts the user's interactive login shell and launches any startup
+ * command via `tmux send-keys` so `~/.zshrc` / `~/.bashrc` PATH, nvm, conda,
+ * and aliases are loaded and the pane stays alive even if the command exits.
  */
 export function buildRemoteCreateWindowCommand(
   sessionName: string,
@@ -134,16 +137,26 @@ export function buildRemoteCreateWindowCommand(
   const extra: string[] = [];
   if (cleanWinName) extra.push('-n', shellQuote(cleanWinName));
   if (cleanCwd) extra.push('-c', shellQuoteRemotePath(cleanCwd));
-  if (cleanCmd) extra.push('--', shellQuote(cleanCmd));
   const extraStr = extra.length > 0 ? ` ${extra.join(' ')}` : '';
   const qFmt = shellQuote(TMUX_CREATED_PANE_FORMAT);
   const qExact = shellQuote(`=${cleanSession}`);
   const qSess = shellQuote(cleanSession);
 
-  return (
+  const createBlock =
     `if tmux has-session -t ${qExact} 2>/dev/null; then ` +
     `tmux new-window -P -F ${qFmt} -t ${qExact}${extraStr}; ` +
-    `else tmux new-session -d -P -F ${qFmt} -s ${qSess}${extraStr}; fi`
+    `else tmux new-session -d -P -F ${qFmt} -s ${qSess}${extraStr}; fi`;
+
+  if (!cleanCmd) {
+    return createBlock;
+  }
+
+  return (
+    `_am_out=$(${createBlock}) && { ` +
+    `_am_pid=$(printf '%s\\n' "$_am_out" | head -n1 | cut -f1); ` +
+    `tmux send-keys -t "$_am_pid" -l -- ${shellQuote(cleanCmd)} && ` +
+    `tmux send-keys -t "$_am_pid" C-m; ` +
+    `printf '%s\\n' "$_am_out"; }`
   );
 }
 
@@ -157,18 +170,19 @@ export function buildRemoteInspectAndUnzoomWindowCommand(windowTarget: string): 
   const qMetaFmt = shellQuote(TMUX_WINDOW_META_FORMAT);
   const qLayoutFmt = shellQuote(TMUX_WINDOW_PANES_LAYOUT_FORMAT);
   return (
-    `meta=$(tmux display-message -p -t ${qTarget} ${qMetaFmt}) && ` +
-    `wid=$(printf '%s' "$meta" | cut -f1) && ` +
-    `z=$(printf '%s' "$meta" | cut -f4) && ` +
-    `if [ "$z" = "1" ]; then tmux resize-pane -Z -t "$wid"; fi && ` +
-    `tmux list-panes -t "$wid" -F ${qLayoutFmt}`
+    `_am_meta=$(tmux display-message -p -t ${qTarget} ${qMetaFmt}) && ` +
+    `_am_wid=$(printf '%s\\n' "$_am_meta" | head -n1 | cut -f1) && ` +
+    `_am_z=$(printf '%s\\n' "$_am_meta" | head -n1 | cut -f4) && ` +
+    `if [ "$_am_z" = "1" ]; then tmux resize-pane -Z -t "$_am_wid"; fi && ` +
+    `tmux list-panes -t "$_am_wid" -F ${qLayoutFmt}`
   );
 }
 
 /**
  * Builds the safely quoted remote command that runs optional pre-split resizes,
- * executes `tmux split-window`, applies best-effort vertical rebalancing, and
- * prints the created pane metadata line to stdout.
+ * executes `tmux split-window` with the user's default interactive login shell,
+ * applies best-effort vertical rebalancing, sends any startup command via
+ * `tmux send-keys`, and prints the created pane metadata line to stdout.
  */
 export function buildRemoteSplitPaneCommand(plan: PaneSplitPlan, opts?: NewPaneOptions): string {
   validateTmuxPaneId(plan.targetPaneId);
@@ -193,7 +207,6 @@ export function buildRemoteSplitPaneCommand(plan: PaneSplitPlan, opts?: NewPaneO
     shellQuote(plan.targetPaneId)
   );
   if (cleanCwd) splitParts.push('-c', shellQuoteRemotePath(cleanCwd));
-  if (cleanCmd) splitParts.push('--', shellQuote(cleanCmd));
 
   const rebalParts = plan.rebalance.map((step) => {
     validateTmuxPaneId(step.paneId);
@@ -201,9 +214,15 @@ export function buildRemoteSplitPaneCommand(plan: PaneSplitPlan, opts?: NewPaneO
     return `tmux resize-pane -t ${shellQuote(step.paneId)} -y ${h} >/dev/null 2>&1 || true`;
   });
 
+  const launchPart = cleanCmd
+    ? `_am_pid=$(printf '%s\\n' "$_am_out" | head -n1 | cut -f1); ` +
+      `tmux send-keys -t "$_am_pid" -l -- ${shellQuote(cleanCmd)} && ` +
+      `tmux send-keys -t "$_am_pid" C-m; `
+    : '';
+
   const prePrefix = preParts.length > 0 ? `{ ${preParts.join('; ')}; }; ` : '';
   const rebalPrefix = rebalParts.length > 0 ? `${rebalParts.join('; ')}; ` : '';
-  return `${prePrefix}out=$(${splitParts.join(' ')}) && { ${rebalPrefix}printf '%s\\n' "$out"; }`;
+  return `${prePrefix}_am_out=$(${splitParts.join(' ')}) && { ${rebalPrefix}${launchPart}printf '%s\\n' "$_am_out"; }`;
 }
 
 export class SshTmuxDriver implements HostDriver {

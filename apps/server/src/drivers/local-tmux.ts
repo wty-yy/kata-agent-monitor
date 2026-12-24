@@ -483,12 +483,18 @@ export class LocalTmuxDriver implements HostDriver {
     if (cleanCwd) {
       args.push('-c', cleanCwd);
     }
-    if (cleanCmd) {
-      args.push('--', cleanCmd);
-    }
 
     const raw = await this.execTmux(args, 8000);
-    return parseCreatedPaneOutput(raw);
+    const created = parseCreatedPaneOutput(raw);
+
+    // Run startup command inside the interactive login shell so user PATH/nvm/conda/aliases
+    // load cleanly and the pane stays alive even after the command exits.
+    if (cleanCmd) {
+      await this.execTmux(['send-keys', '-t', created.paneId, '-l', '--', cleanCmd], 5000);
+      await this.execTmux(['send-keys', '-t', created.paneId, 'C-m'], 5000);
+    }
+
+    return created;
   }
 
   public async createPaneInWindow(
@@ -553,9 +559,6 @@ export class LocalTmuxDriver implements HostDriver {
     if (cleanCwd) {
       splitArgs.push('-c', cleanCwd);
     }
-    if (cleanCmd) {
-      splitArgs.push('--', cleanCmd);
-    }
 
     const createdRaw = await this.execTmux(splitArgs, 8000);
     const created = parseCreatedPaneOutput(createdRaw);
@@ -565,6 +568,13 @@ export class LocalTmuxDriver implements HostDriver {
         ['resize-pane', '-t', step.paneId, '-y', String(step.targetHeight)],
         4000
       ).catch(() => {});
+    }
+
+    // Launch startup command inside the interactive login shell after rebalancing so
+    // TUI tools inherit final pane dimensions plus full shell PATH/nvm/conda/aliases.
+    if (cleanCmd) {
+      await this.execTmux(['send-keys', '-t', created.paneId, '-l', '--', cleanCmd], 5000);
+      await this.execTmux(['send-keys', '-t', created.paneId, 'C-m'], 5000);
     }
 
     return created;
