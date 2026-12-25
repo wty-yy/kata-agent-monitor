@@ -236,4 +236,43 @@ describe('terminal IME punctuation & Android textarea hygiene bridge', () => {
 
     bridge.dispose();
   });
+
+  it('prevents RustDesk X11/Fcitx5 keydown(229)+keyup+input and post-compositionend input double commits', async () => {
+    const { hostEl, term, textarea } = createFakeHostAndTerm();
+    const committed: string[] = [];
+    const bridge = attachTerminalImePunctuationBridge(hostEl, term, (text) => committed.push(text));
+
+    // 1. keydown(229) -> keyup -> input(insertText, '，'): bridge commits once, clears textarea & stops propagation
+    expect(bridge.handleCustomKeyEvent(makeKeyEvent('Process', { keyCode: 229 }))).toBe(true);
+    expect(bridge.handleCustomKeyEvent(makeKeyEvent(',', { type: 'keyup', keyCode: 188 }))).toBe(true);
+    textarea.value = '，';
+    const inp1 = hostEl.dispatch('input', { inputType: 'insertText', isComposing: false, data: '，' });
+    expect(inp1.stopped).toBe(true);
+    expect(committed).toEqual(['，']);
+    expect(textarea.value).toBe('');
+
+    // 2. compositionend -> same-tick redundant input(insertText, '，'): stopped so xterm._inputEvent cannot double-emit
+    hostEl.dispatch('compositionstart');
+    textarea.value = '，';
+    hostEl.dispatch('compositionend', { data: '，' });
+    const inp2 = hostEl.dispatch('input', { inputType: 'insertText', isComposing: false, data: '，' });
+    expect(inp2.stopped).toBe(true);
+    expect(committed).toEqual(['，']);
+    // Emulate xterm._finalizeComposition reading textarea.value on next tick
+    term.emitData(textarea.value);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(textarea.value).toBe('');
+
+    // 3. keydown(229) + keypress(44) emitting synchronously via xterm + same-tick input(',') -> deduped
+    expect(bridge.handleCustomKeyEvent(makeKeyEvent('Process', { keyCode: 229 }))).toBe(true);
+    expect(bridge.handleCustomKeyEvent(makeKeyEvent(',', { type: 'keypress', keyCode: 44 }))).toBe(true);
+    term.emitData(',');
+    textarea.value = ',';
+    const inp3 = hostEl.dispatch('input', { inputType: 'insertText', isComposing: false, data: ',' });
+    expect(inp3.stopped).toBe(true);
+    expect(textarea.value).toBe('');
+    expect(committed).toEqual(['，']);
+
+    bridge.dispose();
+  });
 });
