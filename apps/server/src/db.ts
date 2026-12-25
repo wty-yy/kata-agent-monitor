@@ -25,6 +25,8 @@ export interface StoredHost {
 export interface PersistedPaneState {
   paneKey: string;
   unread: boolean;
+  monitoringReplyUnread?: boolean;
+  savedUnreadBeforeActive?: boolean;
   pinned: boolean;
   customAlias: string | null;
   lastCompletedAt: number | null;
@@ -50,6 +52,8 @@ interface HostRow {
 interface PaneStateRow {
   pane_key: string;
   unread: number;
+  monitoring_reply_unread: number;
+  saved_unread: number;
   pinned: number;
   custom_alias: string | null;
   last_completed_at: number | null;
@@ -112,6 +116,8 @@ export class AppDatabase {
       CREATE TABLE IF NOT EXISTS pane_state (
         pane_key TEXT PRIMARY KEY,
         unread INTEGER NOT NULL DEFAULT 0,
+        monitoring_reply_unread INTEGER NOT NULL DEFAULT 0,
+        saved_unread INTEGER NOT NULL DEFAULT 0,
         pinned INTEGER NOT NULL DEFAULT 0,
         custom_alias TEXT,
         last_completed_at INTEGER,
@@ -130,6 +136,12 @@ export class AppDatabase {
     `);
 
     const cols = this.db.prepare('PRAGMA table_info(pane_state)').all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === 'monitoring_reply_unread')) {
+      this.db.exec('ALTER TABLE pane_state ADD COLUMN monitoring_reply_unread INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!cols.some((c) => c.name === 'saved_unread')) {
+      this.db.exec('ALTER TABLE pane_state ADD COLUMN saved_unread INTEGER NOT NULL DEFAULT 0');
+    }
     if (!cols.some((c) => c.name === 'last_prompt_at')) {
       this.db.exec('ALTER TABLE pane_state ADD COLUMN last_prompt_at INTEGER');
     }
@@ -166,6 +178,8 @@ export class AppDatabase {
     return {
       paneKey: row.pane_key,
       unread: row.unread !== 0,
+      monitoringReplyUnread: row.monitoring_reply_unread !== 0,
+      savedUnreadBeforeActive: row.saved_unread !== 0,
       pinned: row.pinned !== 0,
       customAlias: row.custom_alias,
       lastCompletedAt: row.last_completed_at,
@@ -293,6 +307,14 @@ export class AppDatabase {
     const next: PersistedPaneState = {
       paneKey,
       unread: patch.unread !== undefined ? patch.unread : (existing?.unread ?? false),
+      monitoringReplyUnread:
+        patch.monitoringReplyUnread !== undefined
+          ? patch.monitoringReplyUnread
+          : (existing?.monitoringReplyUnread ?? false),
+      savedUnreadBeforeActive:
+        patch.savedUnreadBeforeActive !== undefined
+          ? patch.savedUnreadBeforeActive
+          : (existing?.savedUnreadBeforeActive ?? false),
       pinned: patch.pinned !== undefined ? patch.pinned : (existing?.pinned ?? false),
       customAlias:
         patch.customAlias !== undefined ? patch.customAlias : (existing?.customAlias ?? null),
@@ -317,11 +339,13 @@ export class AppDatabase {
     this.db
       .prepare(
         `INSERT INTO pane_state (
-           pane_key, unread, pinned, custom_alias, last_completed_at, last_read_at, last_prompt_at, last_reply_json, archived_at, unarchived_at, updated_at
+           pane_key, unread, monitoring_reply_unread, saved_unread, pinned, custom_alias, last_completed_at, last_read_at, last_prompt_at, last_reply_json, archived_at, unarchived_at, updated_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(pane_key) DO UPDATE SET
            unread = excluded.unread,
+           monitoring_reply_unread = excluded.monitoring_reply_unread,
+           saved_unread = excluded.saved_unread,
            pinned = excluded.pinned,
            custom_alias = excluded.custom_alias,
            last_completed_at = excluded.last_completed_at,
@@ -335,6 +359,8 @@ export class AppDatabase {
       .run(
         next.paneKey,
         next.unread ? 1 : 0,
+        next.monitoringReplyUnread ? 1 : 0,
+        next.savedUnreadBeforeActive ? 1 : 0,
         next.pinned ? 1 : 0,
         next.customAlias,
         next.lastCompletedAt,
@@ -373,6 +399,8 @@ export class AppDatabase {
           unarchivedAt: null,
           pinned: false,
           unread: false,
+          monitoringReplyUnread: false,
+          savedUnreadBeforeActive: false,
           lastReadAt: now,
         },
         now
@@ -421,6 +449,8 @@ export class AppDatabase {
             unarchivedAt: null,
             pinned: false,
             unread: false,
+            monitoringReplyUnread: false,
+            savedUnreadBeforeActive: false,
             lastReadAt: now,
           },
           now
@@ -437,13 +467,15 @@ export class AppDatabase {
     if (hostId) {
       const res = this.db
         .prepare(
-          'UPDATE pane_state SET unread = 0, last_read_at = ?, updated_at = ? WHERE unread = 1 AND pane_key LIKE ?'
+          'UPDATE pane_state SET unread = 0, monitoring_reply_unread = 0, saved_unread = 0, last_read_at = ?, updated_at = ? WHERE (unread = 1 OR monitoring_reply_unread = 1 OR saved_unread = 1) AND pane_key LIKE ?'
         )
         .run(now, now, `${hostId}::%`);
       return res.changes;
     }
     const res = this.db
-      .prepare('UPDATE pane_state SET unread = 0, last_read_at = ?, updated_at = ? WHERE unread = 1')
+      .prepare(
+        'UPDATE pane_state SET unread = 0, monitoring_reply_unread = 0, saved_unread = 0, last_read_at = ?, updated_at = ? WHERE unread = 1 OR monitoring_reply_unread = 1 OR saved_unread = 1'
+      )
       .run(now, now);
     return res.changes;
   }

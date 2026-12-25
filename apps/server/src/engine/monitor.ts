@@ -99,6 +99,7 @@ import {
 import { WebhookDispatcher } from '../webhook.js';
 import {
   assembleSnapshot,
+  buildPersistedPanePatch,
   buildSessionTrees,
   computeHostStats,
   evaluatePaneTransition,
@@ -680,15 +681,7 @@ export class MonitorEngine extends EventEmitter {
         nextPanes.push(finalPane);
 
         if (evaluated.shouldPersist) {
-          this.db.upsertPaneState(paneKey, {
-            unread: evaluated.runtime.unread,
-            pinned: evaluated.runtime.pinned,
-            customAlias: evaluated.runtime.customAlias,
-            lastCompletedAt: evaluated.runtime.lastCompletedAt,
-            lastReadAt: evaluated.runtime.lastReadAt,
-            lastPromptAt: evaluated.runtime.lastPromptAt,
-            latestReply: evaluated.runtime.latestReply,
-          });
+          this.db.upsertPaneState(paneKey, buildPersistedPanePatch(evaluated.runtime));
         }
 
         if (evaluated.emittedEvent && !finalPane.archived) {
@@ -841,15 +834,7 @@ export class MonitorEngine extends EventEmitter {
             nextPanes.push(enrichedPane);
 
             if (evaluated.shouldPersist) {
-              this.db.upsertPaneState(paneKey, {
-                unread: evaluated.runtime.unread,
-                pinned: evaluated.runtime.pinned,
-                customAlias: evaluated.runtime.customAlias,
-                lastCompletedAt: evaluated.runtime.lastCompletedAt,
-                lastReadAt: evaluated.runtime.lastReadAt,
-                lastPromptAt: evaluated.runtime.lastPromptAt,
-                latestReply: evaluated.runtime.latestReply,
-              });
+              this.db.upsertPaneState(paneKey, buildPersistedPanePatch(evaluated.runtime));
             }
 
             if (evaluated.emittedEvent) {
@@ -1065,15 +1050,7 @@ export class MonitorEngine extends EventEmitter {
             nextPanes.push(finalPane);
 
             if (evaluated.shouldPersist) {
-              this.db.upsertPaneState(paneKey, {
-                unread: evaluated.runtime.unread,
-                pinned: evaluated.runtime.pinned,
-                customAlias: evaluated.runtime.customAlias,
-                lastCompletedAt: evaluated.runtime.lastCompletedAt,
-                lastReadAt: evaluated.runtime.lastReadAt,
-                lastPromptAt: evaluated.runtime.lastPromptAt,
-                latestReply: evaluated.runtime.latestReply,
-              });
+              this.db.upsertPaneState(paneKey, buildPersistedPanePatch(evaluated.runtime));
             }
             if (shouldClearPersistedArchive) {
               this.db.clearPaneArchivedOnWake(paneKey, now);
@@ -1242,15 +1219,7 @@ export class MonitorEngine extends EventEmitter {
               nextPanes.push(enrichedPane);
 
               if (evaluated.shouldPersist) {
-                this.db.upsertPaneState(paneKey, {
-                  unread: evaluated.runtime.unread,
-                  pinned: evaluated.runtime.pinned,
-                  customAlias: evaluated.runtime.customAlias,
-                  lastCompletedAt: evaluated.runtime.lastCompletedAt,
-                  lastReadAt: evaluated.runtime.lastReadAt,
-                  lastPromptAt: evaluated.runtime.lastPromptAt,
-                  latestReply: evaluated.runtime.latestReply,
-                });
+                this.db.upsertPaneState(paneKey, buildPersistedPanePatch(evaluated.runtime));
               }
 
               if (evaluated.emittedEvent) {
@@ -1492,15 +1461,10 @@ export class MonitorEngine extends EventEmitter {
               nextPanes.push(finalPane);
 
               if (entry.evaluated.shouldPersist) {
-                this.db.upsertPaneState(entry.paneKey, {
-                  unread: entry.evaluated.runtime.unread,
-                  pinned: entry.evaluated.runtime.pinned,
-                  customAlias: entry.evaluated.runtime.customAlias,
-                  lastCompletedAt: entry.evaluated.runtime.lastCompletedAt,
-                  lastReadAt: entry.evaluated.runtime.lastReadAt,
-                  lastPromptAt: entry.evaluated.runtime.lastPromptAt,
-                  latestReply: entry.evaluated.runtime.latestReply,
-                });
+                this.db.upsertPaneState(
+                  entry.paneKey,
+                  buildPersistedPanePatch(entry.evaluated.runtime)
+                );
               }
               if (entry.shouldClearPersistedArchive) {
                 this.db.clearPaneArchivedOnWake(entry.paneKey, now);
@@ -2384,9 +2348,15 @@ export class MonitorEngine extends EventEmitter {
     const now = Date.now();
     const lastReadAt = unread ? (runtime?.lastReadAt ?? null) : now;
 
-    this.db.upsertPaneState(paneKey, { unread, lastReadAt });
-
-    if (!pane || !runtime) return null;
+    if (!pane || !runtime) {
+      this.db.upsertPaneState(paneKey, {
+        unread,
+        monitoringReplyUnread: false,
+        savedUnreadBeforeActive: false,
+        lastReadAt,
+      });
+      return null;
+    }
 
     runtime.unread = unread;
     runtime.savedUnreadBeforeActive = false;
@@ -2405,6 +2375,13 @@ export class MonitorEngine extends EventEmitter {
     } else if (runtime.status === 'idle' && runtime.lastCompletedAt !== null) {
       runtime.status = 'completed';
     }
+
+    this.db.upsertPaneState(paneKey, {
+      unread: runtime.unread,
+      monitoringReplyUnread: Boolean(runtime.monitoringReplyUnread),
+      savedUnreadBeforeActive: false,
+      lastReadAt: runtime.lastReadAt,
+    });
 
     const { monitoringReplyUnread: _prevMru, ...paneBase } = pane;
     const updatedPane: PaneInfo = {

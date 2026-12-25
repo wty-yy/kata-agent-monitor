@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { HostInfo, HostTree, PaneInfo } from '@agent-monitor/shared';
 import {
@@ -6,10 +9,12 @@ import {
   materializeSnapshot,
   normalizeSnapshot,
 } from '@agent-monitor/shared';
+import { AppDatabase } from '../db.js';
 import type { RawTmuxPane } from '../drivers/types.js';
 import {
   assembleSnapshot,
   buildAttentionQueue,
+  buildPersistedPanePatch,
   buildSessionTrees,
   computeHostStats,
   evaluatePaneTransition,
@@ -3940,5 +3945,576 @@ describe('State machine & priority queue', () => {
     });
     expect(alreadyRead.pane.status).toBe('idle');
     expect(alreadyRead.pane.unread).toBe(false);
+  });
+
+  it('reproduces hongjun %291 and 4090_133 %924: never stamps bogus lastCompletedAt on mid-handoff / stale already-read monitoring drops', () => {
+    const now = 1_798_210_207_000;
+
+    // 1. hongjun::%291 (Colab L4 GPU Holomotion Training):
+    // New /goal prompt arrived (hasReplyForLatestPrompt=false; last reply is 22m old from prior turn).
+    // During Swarm handoff between verifier (#123) and coordinator (#124), isMonitoring dips for 1 tick
+    // while stepCount advanced on internal read_board/swarm tool calls -> MUST NOT stamp bogus completed!
+    const raw291 = makeRawPane({ paneId: '%291', sessionName: 'holomotion', windowIndex: 1, paneIndex: 2 });
+    const conv291 = '789af74f-ff46-4a83-818e-10c767ae8157';
+    const oldReply291 = {
+      format: 'markdown' as const,
+      preview: '收到！已立即通知 colab-ops 向号 1 L4 发送停止指令。',
+      fullText: '收到！已立即通知 colab-ops 向号 1 L4 发送停止指令。',
+      capturedAt: now - 22 * 60_000,
+    };
+    const activeSwarm291 = {
+      mode: 'swarm' as const,
+      active: true,
+      goalTitle: 'Colab L4 GPU Holomotion Training',
+      phaseLabel: 'Swarm 协作中 · 2/4 成员',
+      steps: [
+        { title: 'Stage 0', status: 'done' as const },
+        { title: 'Launch Stage 1', status: 'in_progress' as const },
+      ],
+      doneSteps: 1,
+      totalSteps: 2,
+      percent: 50,
+      currentStep: 'Launch Stage 1',
+      scheduleInfo: null,
+      swarmInfo: { title: 'Colab GPU', activeWorkers: 2, totalWorkers: 4, postCount: 123 },
+      updatedAt: now - 5_000,
+    };
+
+    const p291Monitoring = evaluatePaneTransition({
+      hostId: 'hongjun-2546c5',
+      hostName: 'hongjun',
+      raw: raw291,
+      isAgent: true,
+      agentKind: 'agy2',
+      conversationId: conv291,
+      plainCapture: 'Swarm running...',
+      native: {
+        conversationTitle: 'Colab L4 GPU Holomotion Training',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 717,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '/goal 跑通 gen2 v4 tiny',
+        lastPromptAtMs: now - 13 * 60_000,
+        hasReplyForLatestPrompt: false,
+        latestReply: oldReply291,
+        goalProgress: activeSwarm291,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: {
+        paneKey: 'hongjun-2546c5::%291',
+        unread: false,
+        pinned: false,
+        customAlias: null,
+        lastCompletedAt: now - 22 * 60_000,
+        lastReadAt: now - 160 * 60_000,
+        lastPromptAt: now - 13 * 60_000,
+        latestReply: oldReply291,
+        updatedAt: now - 10 * 60_000,
+      },
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: now - 5_000,
+    });
+    expect(p291Monitoring.pane.status).toBe('monitoring');
+
+    const p291Dip = evaluatePaneTransition({
+      hostId: 'hongjun-2546c5',
+      hostName: 'hongjun',
+      raw: raw291,
+      isAgent: true,
+      agentKind: 'agy2',
+      conversationId: conv291,
+      plainCapture: 'Waiting for coordinator...',
+      native: {
+        conversationTitle: 'Colab L4 GPU Holomotion Training',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 724,
+        isRunning: false,
+        isMonitoring: false,
+        latestPrompt: '/goal 跑通 gen2 v4 tiny',
+        lastPromptAtMs: now - 13 * 60_000,
+        hasReplyForLatestPrompt: false,
+        latestReply: oldReply291,
+        goalProgress: { ...activeSwarm291, active: false },
+        source: 'hybrid',
+      },
+      prev: p291Monitoring.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now,
+    });
+    expect(p291Dip.pane.status).toBe('idle');
+    expect(p291Dip.pane.unread).toBe(false);
+    expect(p291Dip.pane.lastCompletedAt).toBe(now - 22 * 60_000);
+    expect(p291Dip.emittedEvent).toBeNull();
+
+    // 2. 4090_133::%924 (Go2 Ablation):
+    // Already-read background supervisor (reply at 20:47:50, read at 20:48:45).
+    // At 22:50:07 a background task finishes and appends SYSTEM_MESSAGE (bumping stepCount 122->128)
+    // with the exact same already-read reply, causing a 1-tick monitoring drop before RUNNING ->
+    // MUST NOT stamp bogus lastCompletedAt=22:50:07 or emit fake completed!
+    const raw924 = makeRawPane({ paneId: '%924', sessionName: 'go2', windowIndex: 1, paneIndex: 4 });
+    const conv924 = 'd1b31e29-09b3-4d05-9c62-a4011330312b';
+    const readReply924 = {
+      format: 'markdown' as const,
+      preview: '已完成更新并热重启 go2_collision_supervisor:1.1',
+      fullText: '已完成更新并热重启 go2_collision_supervisor:1.1',
+      capturedAt: now - 122 * 60_000,
+    };
+    const bgGoal924 = {
+      mode: 'background' as const,
+      active: true,
+      goalTitle: null,
+      phaseLabel: '后台任务持续监控中',
+      steps: [],
+      doneSteps: 0,
+      totalSteps: 0,
+      percent: null,
+      currentStep: null,
+      scheduleInfo: null,
+      swarmInfo: null,
+      updatedAt: now - 5_000,
+    };
+
+    const p924Monitoring = evaluatePaneTransition({
+      hostId: '4090-133-97dd5d',
+      hostName: '4090_133',
+      raw: raw924,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: conv924,
+      plainCapture: '1 task(s)',
+      native: {
+        conversationTitle: 'Implement Go2 collision 5-expert supervisor',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 122,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '补充更新：允许盯守 CUDA 1',
+        lastPromptAtMs: now - 125 * 60_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: readReply924,
+        goalProgress: bgGoal924,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: {
+        paneKey: '4090-133-97dd5d::%924',
+        unread: false,
+        pinned: false,
+        customAlias: 'Go2 Ablation',
+        lastCompletedAt: now - 122 * 60_000,
+        lastReadAt: now - 121 * 60_000,
+        lastPromptAt: now - 125 * 60_000,
+        latestReply: readReply924,
+        updatedAt: now - 121 * 60_000,
+      },
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: now - 5_000,
+    });
+    expect(p924Monitoring.pane.status).toBe('monitoring');
+
+    const p924Drop = evaluatePaneTransition({
+      hostId: '4090-133-97dd5d',
+      hostName: '4090_133',
+      raw: raw924,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: conv924,
+      plainCapture: 'System wakeup...',
+      native: {
+        conversationTitle: 'Implement Go2 collision 5-expert supervisor',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 128,
+        isRunning: false,
+        isMonitoring: false,
+        latestPrompt: '补充更新：允许盯守 CUDA 1',
+        lastPromptAtMs: now - 125 * 60_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: readReply924,
+        goalProgress: null,
+        source: 'hybrid',
+      },
+      prev: p924Monitoring.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now,
+    });
+    expect(p924Drop.pane.status).toBe('idle');
+    expect(p924Drop.pane.unread).toBe(false);
+    expect(p924Drop.pane.lastCompletedAt).toBe(now - 122 * 60_000);
+    expect(p924Drop.emittedEvent).toBeNull();
+  });
+
+  it('persists monitoringReplyUnread and savedUnreadBeforeActive in SQLite so unread survives mid-blip and mid-wakeup agent-monitor.service restarts', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'am-unread-persist-'));
+    const db = new AppDatabase({
+      dataDir: tmpDir,
+      defaultPollIntervalMs: 1500,
+      defaultSilenceThresholdMs: 4500,
+    });
+
+    try {
+      // Scenario A: local::%159 (portal) completes -> unread=true -> transient monitor blip ->
+      // service restarts DURING blip -> blip ends after restart -> MUST restore completed + unread=true!
+      const raw159 = makeRawPane({ paneId: '%159', sessionName: 'host', windowIndex: 7, paneIndex: 2 });
+      const conv159 = 'ca5f18e3-e560-4a36-8879-dad68746a72a';
+      const reply159 = {
+        format: 'markdown' as const,
+        preview: '网页版工作台底栏已更新并完成验收。',
+        fullText: '网页版工作台底栏已更新并完成验收。',
+        capturedAt: 20_000,
+      };
+
+      const s1 = evaluatePaneTransition({
+        hostId: 'local',
+        hostName: '本机',
+        raw: raw159,
+        isAgent: true,
+        agentKind: 'agy',
+        conversationId: conv159,
+        plainCapture: 'Working...',
+        native: {
+          conversationTitle: 'Add Android app for portal',
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          stepCount: 494,
+          isRunning: true,
+          isMonitoring: false,
+          latestPrompt: '优先显示打开过的',
+          lastPromptAtMs: 10_000,
+          hasReplyForLatestPrompt: false,
+          source: 'hybrid',
+        },
+        prev: null,
+        persisted: null,
+        isInitialPoll: true,
+        silenceThresholdMs: 4000,
+        now: 15_000,
+      });
+
+      const s2Complete = evaluatePaneTransition({
+        hostId: 'local',
+        hostName: '本机',
+        raw: raw159,
+        isAgent: true,
+        agentKind: 'agy',
+        conversationId: conv159,
+        plainCapture: '网页版工作台底栏已更新并完成验收。\n> ',
+        native: {
+          conversationTitle: 'Add Android app for portal',
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          stepCount: 496,
+          isRunning: false,
+          isMonitoring: false,
+          latestPrompt: '优先显示打开过的',
+          lastPromptAtMs: 10_000,
+          hasReplyForLatestPrompt: true,
+          latestReply: reply159,
+          source: 'hybrid',
+        },
+        prev: s1.runtime,
+        persisted: null,
+        isInitialPoll: false,
+        silenceThresholdMs: 4000,
+        now: 25_000,
+      });
+      expect(s2Complete.pane.unread).toBe(true);
+      db.upsertPaneState('local::%159', buildPersistedPanePatch(s2Complete.runtime), 25_000);
+
+      // Transient post-completion monitor blip -> persists saved_unread=1 even while runtime unread=false
+      const s3Blip = evaluatePaneTransition({
+        hostId: 'local',
+        hostName: '本机',
+        raw: raw159,
+        isAgent: true,
+        agentKind: 'agy',
+        conversationId: conv159,
+        plainCapture: 'Monitor checking board...',
+        native: {
+          conversationTitle: 'Add Android app for portal',
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          stepCount: 496,
+          isRunning: false,
+          isMonitoring: true,
+          latestPrompt: '优先显示打开过的',
+          lastPromptAtMs: 10_000,
+          hasReplyForLatestPrompt: true,
+          latestReply: reply159,
+          source: 'hybrid',
+        },
+        prev: s2Complete.runtime,
+        persisted: null,
+        isInitialPoll: false,
+        silenceThresholdMs: 4000,
+        now: 55_000,
+      });
+      expect(s3Blip.pane.status).toBe('monitoring');
+      expect(s3Blip.runtime.savedUnreadBeforeActive).toBe(true);
+      expect(s3Blip.shouldPersist).toBe(true);
+      db.upsertPaneState('local::%159', buildPersistedPanePatch(s3Blip.runtime), 55_000);
+
+      const persistedDuringBlip = db.getPaneState('local::%159');
+      expect(persistedDuringBlip?.unread).toBe(false);
+      expect(persistedDuringBlip?.savedUnreadBeforeActive).toBe(true);
+
+      // Service restarts DURING the monitor blip -> hydrates savedUnreadBeforeActive=true!
+      const s4RestartDuringBlip = evaluatePaneTransition({
+        hostId: 'local',
+        hostName: '本机',
+        raw: raw159,
+        isAgent: true,
+        agentKind: 'agy',
+        conversationId: conv159,
+        plainCapture: 'Monitor checking board...',
+        native: {
+          conversationTitle: 'Add Android app for portal',
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          stepCount: 496,
+          isRunning: false,
+          isMonitoring: true,
+          latestPrompt: '优先显示打开过的',
+          lastPromptAtMs: 10_000,
+          hasReplyForLatestPrompt: true,
+          latestReply: reply159,
+          source: 'hybrid',
+        },
+        prev: null,
+        persisted: persistedDuringBlip,
+        isInitialPoll: true,
+        silenceThresholdMs: 4000,
+        now: 60_000,
+      });
+      expect(s4RestartDuringBlip.pane.status).toBe('monitoring');
+      expect(s4RestartDuringBlip.runtime.savedUnreadBeforeActive).toBe(true);
+
+      // Blip ends after restart -> restores completed + unread=true cleanly with NO duplicate toast!
+      const s5AfterBlip = evaluatePaneTransition({
+        hostId: 'local',
+        hostName: '本机',
+        raw: raw159,
+        isAgent: true,
+        agentKind: 'agy',
+        conversationId: conv159,
+        plainCapture: '网页版工作台底栏已更新并完成验收。\n> ',
+        native: {
+          conversationTitle: 'Add Android app for portal',
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          stepCount: 496,
+          isRunning: false,
+          isMonitoring: false,
+          latestPrompt: '优先显示打开过的',
+          lastPromptAtMs: 10_000,
+          hasReplyForLatestPrompt: true,
+          latestReply: reply159,
+          source: 'hybrid',
+        },
+        prev: s4RestartDuringBlip.runtime,
+        persisted: null,
+        isInitialPoll: false,
+        silenceThresholdMs: 4000,
+        now: 70_000,
+      });
+      expect(s5AfterBlip.pane.status).toBe('completed');
+      expect(s5AfterBlip.pane.unread).toBe(true);
+      expect(s5AfterBlip.pane.lastCompletedAt).toBe(25_000);
+      expect(s5AfterBlip.emittedEvent).toBeNull();
+
+      // Also verify: if the blip ALREADY ended during the restart gap (status='idle' on first poll),
+      // hydration immediately restores completed + unread=true from persisted savedUnreadBeforeActive!
+      const s4RestartAfterBlipEnded = evaluatePaneTransition({
+        hostId: 'local',
+        hostName: '本机',
+        raw: raw159,
+        isAgent: true,
+        agentKind: 'agy',
+        conversationId: conv159,
+        plainCapture: '网页版工作台底栏已更新并完成验收。\n> ',
+        native: {
+          conversationTitle: 'Add Android app for portal',
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          stepCount: 496,
+          isRunning: false,
+          isMonitoring: false,
+          latestPrompt: '优先显示打开过的',
+          lastPromptAtMs: 10_000,
+          hasReplyForLatestPrompt: true,
+          latestReply: reply159,
+          source: 'hybrid',
+        },
+        prev: null,
+        persisted: persistedDuringBlip,
+        isInitialPoll: true,
+        silenceThresholdMs: 4000,
+        now: 75_000,
+      });
+      expect(s4RestartAfterBlipEnded.pane.status).toBe('completed');
+      expect(s4RestartAfterBlipEnded.pane.unread).toBe(true);
+      expect(s4RestartAfterBlipEnded.emittedEvent).toBeNull();
+
+      // Scenario B: monitoringReplyUnread on a /goal + Swarm concluded pane with an active 3h timer
+      // survives BOTH direct restart AND restart during a routine cron wakeup (running + schedule dispatch)!
+      const rawGoal = makeRawPane({ paneId: '%32', sessionName: 'go2', windowIndex: 1, paneIndex: 2 });
+      const convGoal = '85f1004a-dac2-415c-8336-9a23ca9a949c';
+      const timerGoal = {
+        mode: 'schedule' as const,
+        active: true,
+        goalTitle: null,
+        phaseLabel: '定时监督中 · 每 3 小时',
+        steps: [],
+        doneSteps: 0,
+        totalSteps: 0,
+        percent: null,
+        currentStep: null,
+        scheduleInfo: { kind: 'timer' as const, intervalText: '每 3 小时', prompt: 'check', nextWakeAt: 999_999 },
+        swarmInfo: null,
+        updatedAt: 100_000,
+      };
+      const goalReply = {
+        format: 'markdown' as const,
+        preview: 'Swarm 目标已全部完成，继续定时监督训练。',
+        fullText: 'Swarm 目标已全部完成，继续定时监督训练。',
+        capturedAt: 100_000,
+      };
+
+      db.upsertPaneState(
+        '4090-133-97dd5d::%32',
+        {
+          unread: true,
+          monitoringReplyUnread: true,
+          savedUnreadBeforeActive: false,
+          pinned: false,
+          customAlias: 'go2 skill moe',
+          lastCompletedAt: 100_000,
+          lastReadAt: 50_000,
+          lastPromptAt: 80_000,
+          latestReply: goalReply,
+        },
+        100_000
+      );
+
+      const persistedGoalUnread = db.getPaneState('4090-133-97dd5d::%32');
+      expect(persistedGoalUnread?.monitoringReplyUnread).toBe(true);
+
+      // Restart directly into monitoring even with a `/goal` prompt AND dispatchedWorkInCurrentTurn=true (from schedule)!
+      const hydratedGoalMon = evaluatePaneTransition({
+        hostId: '4090-133-97dd5d',
+        hostName: '4090_133',
+        raw: rawGoal,
+        isAgent: true,
+        agentKind: 'agy',
+        conversationId: convGoal,
+        plainCapture: '3h timer running',
+        native: {
+          conversationTitle: 'go2 skill moe',
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          stepCount: 200,
+          isRunning: false,
+          isMonitoring: true,
+          latestPrompt: '/goal 监督并交付',
+          lastPromptAtMs: 80_000,
+          hasReplyForLatestPrompt: true,
+          dispatchedWorkInCurrentTurn: true,
+          latestReply: goalReply,
+          goalProgress: timerGoal,
+          source: 'hybrid',
+        },
+        prev: null,
+        persisted: persistedGoalUnread,
+        isInitialPoll: true,
+        silenceThresholdMs: 4000,
+        now: 120_000,
+      });
+      expect(hydratedGoalMon.pane.status).toBe('monitoring');
+      expect(hydratedGoalMon.pane.unread).toBe(true);
+      expect(hydratedGoalMon.pane.monitoringReplyUnread).toBe(true);
+      expect(buildAttentionQueue([hydratedGoalMon.pane]).map((i) => [i.paneKey, i.bucket])).toEqual([
+        ['4090-133-97dd5d::%32', 'unread_completed'],
+      ]);
+
+      // Restart mid-routine-wakeup (status=running) -> hydrates savedMonitoringReplyUnread=true,
+      // then returning to monitoring restores unread=true + monitoringReplyUnread=true!
+      const hydratedGoalRunning = evaluatePaneTransition({
+        hostId: '4090-133-97dd5d',
+        hostName: '4090_133',
+        raw: rawGoal,
+        isAgent: true,
+        agentKind: 'agy',
+        conversationId: convGoal,
+        plainCapture: '巡检中...',
+        native: {
+          conversationTitle: 'go2 skill moe',
+          status: 'CASCADE_RUN_STATUS_RUNNING',
+          stepCount: 202,
+          isRunning: true,
+          isMonitoring: false,
+          latestPrompt: '/goal 监督并交付',
+          lastPromptAtMs: 80_000,
+          hasReplyForLatestPrompt: true,
+          dispatchedWorkInCurrentTurn: true,
+          latestReply: goalReply,
+          goalProgress: timerGoal,
+          source: 'hybrid',
+        },
+        prev: null,
+        persisted: persistedGoalUnread,
+        isInitialPoll: true,
+        silenceThresholdMs: 4000,
+        now: 125_000,
+      });
+      expect(hydratedGoalRunning.pane.status).toBe('running');
+      expect(hydratedGoalRunning.pane.unread).toBe(false);
+      expect(hydratedGoalRunning.runtime.savedMonitoringReplyUnread).toBe(true);
+
+      const resumedGoalMon = evaluatePaneTransition({
+        hostId: '4090-133-97dd5d',
+        hostName: '4090_133',
+        raw: rawGoal,
+        isAgent: true,
+        agentKind: 'agy',
+        conversationId: convGoal,
+        plainCapture: '定时巡检正常。\n> ',
+        native: {
+          conversationTitle: 'go2 skill moe',
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          stepCount: 205,
+          isRunning: false,
+          isMonitoring: true,
+          latestPrompt: '/goal 监督并交付',
+          lastPromptAtMs: 80_000,
+          hasReplyForLatestPrompt: true,
+          dispatchedWorkInCurrentTurn: true,
+          latestReply: { ...goalReply, preview: '定时巡检正常', fullText: '定时巡检正常', capturedAt: 129_000 },
+          goalProgress: timerGoal,
+          source: 'hybrid',
+        },
+        prev: hydratedGoalRunning.runtime,
+        persisted: null,
+        isInitialPoll: false,
+        silenceThresholdMs: 4000,
+        now: 130_000,
+      });
+      expect(resumedGoalMon.pane.status).toBe('monitoring');
+      expect(resumedGoalMon.pane.unread).toBe(true);
+      expect(resumedGoalMon.pane.monitoringReplyUnread).toBe(true);
+      expect(resumedGoalMon.emittedEvent).toBeNull();
+
+      // markAllRead clears unread, monitoring_reply_unread, and saved_unread in SQLite
+      const cleared = db.markAllRead();
+      expect(cleared).toBeGreaterThanOrEqual(2);
+      const afterClear159 = db.getPaneState('local::%159');
+      const afterClear32 = db.getPaneState('4090-133-97dd5d::%32');
+      expect(afterClear159?.unread).toBe(false);
+      expect(afterClear159?.savedUnreadBeforeActive).toBe(false);
+      expect(afterClear32?.unread).toBe(false);
+      expect(afterClear32?.monitoringReplyUnread).toBe(false);
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

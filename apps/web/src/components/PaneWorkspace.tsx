@@ -42,6 +42,12 @@ import {
   paneZoomController,
   type AutoZoomRecoveryState,
 } from '../utils/pane-zoom-controller';
+import {
+  AWAY_RETURN_AUTO_READ_GRACE_MS,
+  evaluateAutoMarkReadDecision,
+  userActivityTracker,
+  useUserRecentlyActive,
+} from '../utils/user-activity';
 import { formatRelativeTime, getGoalModeLabel, getPaneDisplayTitle, shortenPath } from '../utils/format';
 import { localizeHostName, localizeServerText } from '../i18n';
 import { useI18n } from '../hooks/useI18n';
@@ -286,13 +292,14 @@ export function PaneWorkspace({
   const [aliasDraft, setAliasDraft] = useState('');
   const aliasInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Auto-mark-read countdown state (strictly gated on visible + focused browser window)
+  // Auto-mark-read countdown state (strictly gated on visible + focused window AND recent user activity)
   const [autoReadSecondsLeft, setAutoReadSecondsLeft] = useState<number | null>(null);
   const [isPageActive, setIsPageActive] = useState<boolean>(() =>
     typeof document === 'undefined'
       ? true
       : !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus()),
   );
+  const isUserRecentlyActive = useUserRecentlyActive();
   const holdUnreadPaneRef = useRef<string | null>(null);
   const unreadArrivedWhileAwayRef = useRef<string | null>(null);
   const onSetReadRef = useRef(onSetRead);
@@ -990,39 +997,41 @@ export function PaneWorkspace({
     }
   }, [editingAlias]);
 
-  // Auto-Mark-Read ONLY while viewing an unread pane in a visible & focused window.
-  // Never clear `unread` from a hidden background tab or unfocused browser window.
-  // If a completion arrived while the user was away on another tab/app, give a 3s visible
-  // countdown on focus return so the user sees it in `待看` and can click to keep it unread.
+  // Auto-Mark-Read ONLY while viewing an unread pane in a visible & focused window with
+  // recent real user interaction (<=30s). Never let an unattended desktop tab silently clear
+  // `unread` globally and wipe completed panes from `待看` on phone/other tabs!
+  // If a completion arrived while the user was hidden, unfocused, or idle (>30s), keep it
+  // unread until they actually interact again, then run a visible 2.5s grace countdown.
   useEffect(() => {
-    if (!pane.unread) {
-      if (unreadArrivedWhileAwayRef.current === pane.key) {
-        unreadArrivedWhileAwayRef.current = null;
-      }
-      setAutoReadSecondsLeft(null);
-      return;
-    }
-    if (holdUnread || holdUnreadPaneRef.current === pane.key) {
-      setAutoReadSecondsLeft(null);
-      return;
-    }
-    if (!isPageActive) {
+    const recentlyActiveNow = isUserRecentlyActive && userActivityTracker.isRecentlyActive();
+    const decision = evaluateAutoMarkReadDecision({
+      paneUnread: pane.unread,
+      holdUnread: holdUnread || holdUnreadPaneRef.current === pane.key,
+      isPageActive,
+      isUserRecentlyActive: recentlyActiveNow,
+      arrivedWhileAway: unreadArrivedWhileAwayRef.current === pane.key,
+      autoMarkReadDelayMs,
+      awayReturnGraceMs: AWAY_RETURN_AUTO_READ_GRACE_MS,
+    });
+
+    if (decision.markArrivedWhileAway) {
       unreadArrivedWhileAwayRef.current = pane.key;
+    } else if (!pane.unread && unreadArrivedWhileAwayRef.current === pane.key) {
+      unreadArrivedWhileAwayRef.current = null;
+    }
+
+    if (decision.action === 'noop' || decision.action === 'defer_away') {
       setAutoReadSecondsLeft(null);
       return;
     }
 
-    const effectiveDelayMs =
-      unreadArrivedWhileAwayRef.current === pane.key
-        ? Math.max(autoMarkReadDelayMs, 3000)
-        : autoMarkReadDelayMs;
-
-    if (effectiveDelayMs <= 0) {
+    if (decision.action === 'mark_now') {
       setAutoReadSecondsLeft(null);
       onSetReadRef.current(pane.key, false);
       return;
     }
 
+    const effectiveDelayMs = decision.delayMs;
     const totalSec = Math.max(1, Math.ceil(effectiveDelayMs / 1000));
     setAutoReadSecondsLeft(totalSec);
 
@@ -1048,7 +1057,7 @@ export function PaneWorkspace({
       window.clearInterval(tick);
       setAutoReadSecondsLeft(null);
     };
-  }, [pane.key, pane.unread, autoMarkReadDelayMs, holdUnread, isPageActive]);
+  }, [pane.key, pane.unread, autoMarkReadDelayMs, holdUnread, isPageActive, isUserRecentlyActive]);
 
   const cancelAutoMarkRead = useCallback(() => {
     holdUnreadPaneRef.current = pane.key;

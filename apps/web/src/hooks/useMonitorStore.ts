@@ -18,6 +18,7 @@ import { api, buildWsUrl } from '../utils/api';
 import { getPaneDisplayTitle } from '../utils/format';
 import { localizeHostName, localizeServerText, tGlobal } from '../i18n';
 import { playAttentionChime, playCompletedChime } from '../utils/sound';
+import { userActivityTracker } from '../utils/user-activity';
 
 const WS_SYNC_CACHE_KEY = 'am-ws-sync-cache-v1';
 
@@ -220,14 +221,18 @@ export function useMonitorStore({
     return true;
   }, []);
 
+  const isUserActivelyPresent = useCallback((): boolean => {
+    return isDocumentActivelyFocused() && userActivityTracker.isRecentlyActive();
+  }, [isDocumentActivelyFocused]);
+
   const isActivelyViewingPane = useCallback((paneKey: string): boolean => {
     if (!paneKey) return false;
     if (!isViewingSelectedPaneRef.current) return false;
     if (selectedPaneKeyRef.current !== paneKey) return false;
     if (heldUnreadPaneKeyRef.current === paneKey) return false;
-    if (!isDocumentActivelyFocused()) return false;
+    if (!isUserActivelyPresent()) return false;
     return true;
-  }, [isDocumentActivelyFocused]);
+  }, [isUserActivelyPresent]);
 
   const syncAutoReadToServer = useCallback((paneKey: string) => {
     const now = Date.now();
@@ -254,7 +259,7 @@ export function useMonitorStore({
       if (activeKey) {
         const activePane = findPaneInSnapshot(incoming, activeKey);
         if (activePane?.unread) {
-          if (!isDocumentActivelyFocused()) {
+          if (!isUserActivelyPresent()) {
             awayUnreadPanesRef.current.add(activeKey);
           } else if (
             settingsRef.current.autoMarkReadDelayMs <= 0 &&
@@ -305,7 +310,7 @@ export function useMonitorStore({
       }
       return result;
     },
-    [isActivelyViewingPane, syncAutoReadToServer],
+    [isActivelyViewingPane, isUserActivelyPresent, syncAutoReadToServer],
   );
 
   const scheduleToastDismiss = useCallback((id: string) => {
@@ -351,29 +356,32 @@ export function useMonitorStore({
         }
         return merged.slice(0, 4);
       });
-      // Hold toast dismissal while the tab is hidden or window is unfocused so completion alerts
-      // don't vanish before the user switches back from their terminal or another app/tab.
-      if (!isDocumentActivelyFocused()) {
+      // Hold toast dismissal while the tab is hidden, unfocused, or idle so completion alerts
+      // don't vanish before the user returns and interacts with the page.
+      if (!isUserActivelyPresent()) {
         deferredToastIdsRef.current.add(id);
       } else {
         scheduleToastDismiss(id);
       }
     },
-    [isDocumentActivelyFocused, scheduleToastDismiss],
+    [isUserActivelyPresent, scheduleToastDismiss],
   );
 
   useEffect(() => {
+    userActivityTracker.ensureBrowserListeners();
     const onActiveForToasts = () => {
-      if (isDocumentActivelyFocused() && deferredToastIdsRef.current.size > 0) {
+      if (isUserActivelyPresent() && deferredToastIdsRef.current.size > 0) {
         for (const id of deferredToastIdsRef.current) {
           scheduleToastDismiss(id);
         }
         deferredToastIdsRef.current.clear();
       }
     };
+    const unsubActivity = userActivityTracker.subscribe(onActiveForToasts);
     document.addEventListener('visibilitychange', onActiveForToasts);
     window.addEventListener('focus', onActiveForToasts);
     return () => {
+      unsubActivity();
       document.removeEventListener('visibilitychange', onActiveForToasts);
       window.removeEventListener('focus', onActiveForToasts);
       for (const timer of toastTimersRef.current.values()) {
@@ -382,7 +390,7 @@ export function useMonitorStore({
       toastTimersRef.current.clear();
       deferredToastIdsRef.current.clear();
     };
-  }, [isDocumentActivelyFocused, scheduleToastDismiss]);
+  }, [isUserActivelyPresent, scheduleToastDismiss]);
 
   const sendWs = useCallback((msg: ClientEventMessage) => {
     const ws = wsRef.current;
@@ -403,13 +411,13 @@ export function useMonitorStore({
       if (
         event === 'completed' &&
         selectedPaneKeyRef.current === pane.key &&
-        !isDocumentActivelyFocused()
+        !isUserActivelyPresent()
       ) {
         awayUnreadPanesRef.current.add(pane.key);
       }
 
       // Never nag the user with duplicate toasts/chimes or unread badges for the pane
-      // they are already actively viewing in a focused window right when it finishes.
+      // they are already actively viewing in a focused window with recent user activity.
       if (isActivelyViewingPane(pane.key) && !awayUnreadPanesRef.current.has(pane.key)) {
         if (event === 'completed' && settingsRef.current.autoMarkReadDelayMs <= 0) {
           const readAt = Date.now();
@@ -475,7 +483,7 @@ export function useMonitorStore({
         currentSettings.browserNotificationsEnabled &&
         typeof Notification !== 'undefined' &&
         Notification.permission === 'granted' &&
-        (!isDocumentActivelyFocused() || selectedPaneKeyRef.current !== pane.key)
+        (!isUserActivelyPresent() || selectedPaneKeyRef.current !== pane.key)
       ) {
         try {
           const notif = new Notification(
@@ -498,7 +506,7 @@ export function useMonitorStore({
         }
       }
     },
-    [isActivelyViewingPane, isDocumentActivelyFocused, pushToast, syncAutoReadToServer],
+    [isActivelyViewingPane, isUserActivelyPresent, pushToast, syncAutoReadToServer],
   );
 
   // Main WebSocket lifecycle with protocol v2 incremental delta sync, visibility throttling, and reconnect catch-up
