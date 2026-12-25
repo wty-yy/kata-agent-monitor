@@ -1,9 +1,11 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type DragEvent as ReactDragEvent,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from 'react';
@@ -26,9 +28,11 @@ import {
   History,
   LayoutGrid,
   MessageSquare,
+  MessagesSquare,
   MoreVertical,
   Pin,
   Plus,
+  Radar,
   Search,
   Server,
   Settings,
@@ -38,6 +42,7 @@ import {
 } from 'lucide-react';
 import {
   ANTIGRAVITY_APP_SESSION_ID,
+  ANTIGRAVITY_APP_SESSION_NAME,
   DEFAULT_CONVERSATION_RETENTION_DAYS,
   KITTY_SESSION_ID,
   STANDALONE_SESSION_ID,
@@ -51,10 +56,12 @@ import {
   type AttentionBucket,
   type AttentionItem,
   type HostTree,
+  type MovePaneRequest,
   type PaneInfo,
   type PaneSourceKind,
   type SessionDropPosition,
   type SessionOrderMap,
+  type TmuxSessionTree,
 } from '@agent-monitor/shared';
 import {
   formatRelativeTime,
@@ -91,6 +98,165 @@ type QueueTabKey = 'attention' | 'recent';
 export type ArchiveViewFilter = 'active' | 'all' | 'archived';
 
 type VirtualGroupKind = 'feishu' | 'kitty' | 'standalone' | 'antigravity_app';
+type SpecialConversationGroupKind = 'antigravity-app' | 'feishu-agent';
+
+const PANE_MOVE_DRAG_MIME = 'application/x-am-pane-move';
+
+interface PaneMoveDragPayload {
+  paneKey: string;
+  hostId: string;
+  sessionName: string;
+  windowId: string;
+  tmuxSocket?: string;
+}
+
+interface ActivePaneDropTarget {
+  kind: 'window' | 'session';
+  key: string;
+  hostId: string;
+  sessionName: string;
+  windowId?: string;
+}
+
+const NON_TMUX_DROP_SESSION_NAMES: ReadonlySet<string> = new Set([
+  ANTIGRAVITY_APP_SESSION_NAME,
+  'feishu-agent',
+  'kitty',
+  'kitty-native',
+  'standalone',
+  'standalone-agents',
+]);
+
+function isDualMonitoringUnread(pane: PaneInfo): boolean {
+  return (
+    pane.status !== 'running' &&
+    pane.status !== 'needs_attention' &&
+    Boolean(pane.unread) &&
+    Boolean(pane.monitoringReplyUnread) &&
+    (pane.status === 'monitoring' || Boolean(pane.goalProgress?.active))
+  );
+}
+
+function getSpecialConversationGroupKind(
+  session: Pick<TmuxSessionTree, 'sessionId' | 'sessionName' | 'windows'> & {
+    drawerArchivedPanes?: PaneInfo[];
+  },
+): SpecialConversationGroupKind | null {
+  if (
+    session.sessionName === ANTIGRAVITY_APP_SESSION_NAME ||
+    session.sessionId === ANTIGRAVITY_APP_SESSION_ID
+  ) {
+    return 'antigravity-app';
+  }
+  if (session.sessionName === 'feishu-agent' || session.sessionId === '$feishu-agent') {
+    return 'feishu-agent';
+  }
+  const panes = [
+    ...session.windows.flatMap((w) => w.panes),
+    ...(session.drawerArchivedPanes ?? []),
+  ];
+  if (
+    panes.length > 0 &&
+    panes.every((p) => p.sourceKind === 'antigravity_app' || p.sourceKind === 'feishu')
+  ) {
+    if (panes.every((p) => p.sourceKind === 'antigravity_app')) return 'antigravity-app';
+    if (panes.every((p) => p.sourceKind === 'feishu')) return 'feishu-agent';
+    return panes[0].sourceKind === 'antigravity_app' ? 'antigravity-app' : 'feishu-agent';
+  }
+  return null;
+}
+
+function isConversationGroupSession(
+  session: Pick<TmuxSessionTree, 'sessionId' | 'sessionName' | 'windows'> & {
+    drawerArchivedPanes?: PaneInfo[];
+  },
+): boolean {
+  return getSpecialConversationGroupKind(session) !== null;
+}
+
+function getPinnedConversationRank(
+  session: Pick<TmuxSessionTree, 'sessionId' | 'sessionName' | 'windows'>,
+): number | null {
+  const kind = getSpecialConversationGroupKind(session);
+  if (kind === 'antigravity-app') return 0;
+  if (kind === 'feishu-agent') return 1;
+  return null;
+}
+
+function isMovableTmuxPane(pane: PaneInfo): boolean {
+  if (pane.archived) return false;
+  if ((pane.sourceKind ?? 'tmux') !== 'tmux') return false;
+  if (isVirtualSessionId(pane.sessionId)) return false;
+  if (NON_TMUX_DROP_SESSION_NAMES.has(pane.sessionName)) return false;
+  if (
+    pane.paneId.startsWith('feishu:') ||
+    pane.paneId.startsWith('agyapp:') ||
+    pane.paneId.startsWith('kitty:') ||
+    pane.paneId.startsWith('standalone:')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isValidTmuxDropSession(
+  session: Pick<TmuxSessionTree, 'sessionId' | 'sessionName' | 'windows'>,
+): boolean {
+  if (isVirtualSessionId(session.sessionId)) return false;
+  if (isConversationGroupSession(session)) return false;
+  if (NON_TMUX_DROP_SESSION_NAMES.has(session.sessionName)) return false;
+  const panes = session.windows.flatMap((w) => w.panes);
+  if (panes.length > 0 && panes.some((p) => (p.sourceKind ?? 'tmux') !== 'tmux')) {
+    return false;
+  }
+  return true;
+}
+
+function sameTmuxSocket(a?: string, b?: string): boolean {
+  return (a ?? '') === (b ?? '');
+}
+
+function readPaneDragPayload(dt: DataTransfer | null | undefined): PaneMoveDragPayload | null {
+  if (!dt) return null;
+  try {
+    const raw = dt.getData(PANE_MOVE_DRAG_MIME);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PaneMoveDragPayload>;
+    if (
+      parsed &&
+      typeof parsed.paneKey === 'string' &&
+      parsed.paneKey.length > 0 &&
+      typeof parsed.hostId === 'string' &&
+      parsed.hostId.length > 0 &&
+      typeof parsed.sessionName === 'string' &&
+      parsed.sessionName.length > 0 &&
+      typeof parsed.windowId === 'string' &&
+      parsed.windowId.length > 0
+    ) {
+      return {
+        paneKey: parsed.paneKey,
+        hostId: parsed.hostId,
+        sessionName: parsed.sessionName,
+        windowId: parsed.windowId,
+        ...(typeof parsed.tmuxSocket === 'string' && parsed.tmuxSocket
+          ? { tmuxSocket: parsed.tmuxSocket }
+          : {}),
+      };
+    }
+  } catch {
+    // ignore malformed drag payloads
+  }
+  return null;
+}
+
+function isPaneMoveDragEvent(
+  dt: DataTransfer | null | undefined,
+  activePayload: PaneMoveDragPayload | null,
+): boolean {
+  if (activePayload) return true;
+  if (!dt?.types) return false;
+  return Array.from(dt.types).includes(PANE_MOVE_DRAG_MIME);
+}
 
 function getVirtualGroupKind(sessionId: string): VirtualGroupKind | null {
   if (sessionId === '$feishu-agent') return 'feishu';
@@ -564,6 +730,7 @@ export function PriorityQueueSection({
                   {items.map((item) => {
                     const { pane, bucket } = item;
                     const isSelected = selectedPaneKey === pane.key;
+                    const isDualUnread = isDualMonitoringUnread(pane);
                     const title = getPaneDisplayTitle(pane, locale);
                     const timeVal =
                       pane.lastPromptAt ??
@@ -589,22 +756,35 @@ export function PriorityQueueSection({
                           }
                         }}
                         className={clsx(
-                          'group relative cursor-pointer overflow-hidden border-l-[3px] px-3.5 text-left transition-colors',
+                          'group relative cursor-pointer overflow-hidden text-left transition-colors',
+                          isDualUnread ? 'border-l-0 pr-3.5 pl-[17px]' : 'border-l-[3px] px-3.5',
                           compact ? 'py-2.5' : 'py-3',
-                          bucket === 'needs_attention'
-                            ? 'border-l-[var(--color-attention)]'
-                            : bucket === 'unread_completed'
-                              ? 'border-l-[var(--color-completed)]'
-                              : bucket === 'running'
-                                ? 'border-l-[var(--color-running)]'
-                                : bucket === 'monitoring'
-                                  ? 'border-l-[var(--color-monitoring)]'
-                                  : 'border-l-[var(--color-accent)]',
+                          !isDualUnread &&
+                            (bucket === 'needs_attention'
+                              ? 'border-l-[var(--color-attention)]'
+                              : bucket === 'unread_completed'
+                                ? 'border-l-[var(--color-completed)]'
+                                : bucket === 'running'
+                                  ? 'border-l-[var(--color-running)]'
+                                  : bucket === 'monitoring'
+                                    ? 'border-l-[var(--color-monitoring)]'
+                                    : 'border-l-[var(--color-accent)]'),
                           isSelected
                             ? 'bg-[var(--bg-accent-tint)]'
                             : 'hover:bg-[var(--bg-hover)]',
                         )}
                       >
+                        {isDualUnread && (
+                          <span
+                            data-dual-stripe="monitoring-completed"
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-y-0 left-0 w-[3px]"
+                            style={{
+                              background:
+                                'linear-gradient(to bottom, var(--color-completed) 0%, var(--color-completed) 50%, var(--color-monitoring) 50%, var(--color-monitoring) 100%)',
+                            }}
+                          />
+                        )}
                         {pane.status === 'running' && (
                           <div
                             className="pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px] overflow-hidden"
@@ -621,6 +801,7 @@ export function PriorityQueueSection({
                               unread={pane.unread}
                               pinned={pane.pinned}
                               bucket={bucket}
+                              monitoringReplyUnread={pane.monitoringReplyUnread}
                             />
                             <span
                               className={clsx(
@@ -633,6 +814,14 @@ export function PriorityQueueSection({
                             >
                               {title}
                             </span>
+                            {isDualUnread && (
+                              <span
+                                data-monitoring-replied-badge="true"
+                                className="shrink-0 rounded border border-[var(--border-completed)] bg-[var(--bg-completed-tint)] px-1 py-[1px] text-[10px] font-semibold leading-none text-[var(--color-completed)]"
+                              >
+                                {t('queue.repliedBadge')}
+                              </span>
+                            )}
                           </div>
                           <span className="shrink-0 text-[11px] whitespace-nowrap text-[var(--text-muted)] tabular-nums">
                             {formatRelativeTime(timeVal, now, locale)}
@@ -725,6 +914,11 @@ export function PriorityQueueSection({
                 <AnimatePresence initial={false}>
                   {recentCompletedPanes.map((pane) => {
                     const isSelected = selectedPaneKey === pane.key;
+                    const isDualUnread = isDualMonitoringUnread(pane);
+                    const isMonitoringCompleted =
+                      isDualUnread ||
+                      pane.status === 'monitoring' ||
+                      Boolean(pane.goalProgress?.active);
                     const title = getPaneDisplayTitle(pane, locale);
                     const completedAt =
                       pane.lastCompletedAt ?? pane.latestReply?.capturedAt ?? pane.lastActivityAt;
@@ -747,20 +941,58 @@ export function PriorityQueueSection({
                           }
                         }}
                         className={clsx(
-                          'group relative cursor-pointer overflow-hidden border-l-[3px] px-3.5 text-left transition-colors',
+                          'group relative cursor-pointer overflow-hidden text-left transition-colors',
+                          isMonitoringCompleted
+                            ? 'border-l-0 pr-3.5 pl-[17px]'
+                            : 'border-l-[3px] px-3.5',
                           compact ? 'py-2.5' : 'py-3',
-                          pane.unread
-                            ? 'border-l-[var(--color-completed)]'
-                            : 'border-l-transparent',
+                          !isMonitoringCompleted &&
+                            (pane.unread
+                              ? 'border-l-[var(--color-completed)]'
+                              : 'border-l-transparent'),
                           isSelected
                             ? 'bg-[var(--bg-accent-tint)]'
                             : 'hover:bg-[var(--bg-hover)]',
                         )}
                       >
+                        {isMonitoringCompleted && (
+                          <span
+                            data-dual-stripe="monitoring-completed"
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-y-0 left-0 w-[3px]"
+                            style={{
+                              background:
+                                'linear-gradient(to bottom, var(--color-completed) 0%, var(--color-completed) 50%, var(--color-monitoring) 50%, var(--color-monitoring) 100%)',
+                            }}
+                          />
+                        )}
                         {/* Line 1: Completion status indicator + truncated title + relative completion time */}
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-2">
-                            {pane.unread ? (
+                            {isDualUnread ? (
+                              <StatusLamp
+                                status={pane.status}
+                                unread={pane.unread}
+                                pinned={pane.pinned}
+                                bucket="unread_completed"
+                                monitoringReplyUnread={pane.monitoringReplyUnread}
+                              />
+                            ) : isMonitoringCompleted ? (
+                              <span
+                                data-dual-status="monitoring-completed"
+                                className="inline-flex shrink-0 items-center gap-0.5"
+                                title={t('status.monitoringUnread')}
+                              >
+                                <CheckCircle2
+                                  className="h-3.5 w-3.5 text-[var(--color-completed)]/80"
+                                  strokeWidth={1.85}
+                                />
+                                <Radar
+                                  className="h-3 w-3 text-[var(--color-monitoring)] am-pulse-attention"
+                                  strokeWidth={2}
+                                />
+                              </span>
+                            ) : pane.unread ? (
                               <span
                                 className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
                                 title={t('queue.unreadReplyTitle')}
@@ -789,11 +1021,26 @@ export function PriorityQueueSection({
                             >
                               {title}
                             </span>
+                            {isDualUnread && (
+                              <span
+                                data-monitoring-replied-badge="true"
+                                className="shrink-0 rounded border border-[var(--border-completed)] bg-[var(--bg-completed-tint)] px-1 py-[1px] text-[10px] font-semibold leading-none text-[var(--color-completed)]"
+                              >
+                                {t('queue.repliedBadge')}
+                              </span>
+                            )}
                           </div>
                           <span className="shrink-0 text-[11px] whitespace-nowrap text-[var(--text-muted)] tabular-nums">
                             {formatRelativeTime(completedAt, now, locale)}
                           </span>
                         </div>
+
+                        {pane.goalProgress &&
+                          (pane.goalProgress.active || pane.goalProgress.totalSteps > 0) && (
+                            <div className="mt-1.5 pl-[22px]">
+                              <GoalProgressCompact progress={pane.goalProgress} />
+                            </div>
+                          )}
 
                         {/* 1-line prompt + 2-line reply/progress */}
                         <QueuePaneContext pane={pane} indentClass="pl-[22px]" />
@@ -1051,6 +1298,7 @@ export interface HostTreeSectionProps {
     windowIndex: number,
   ) => void;
   onRenameSession?: (hostId: string, sessionName: string, newSessionName: string) => Promise<void>;
+  onMovePane?: (req: MovePaneRequest) => Promise<boolean | void> | void;
   collapsedSessions?: Record<string, boolean>;
   onToggleSession?: (sessionKey: string) => void;
 }
@@ -1080,6 +1328,7 @@ export function HostTreeSection({
   onNewWindow,
   onNewPane,
   onRenameSession,
+  onMovePane,
   collapsedSessions: controlledCollapsedSessions,
   onToggleSession: controlledOnToggleSession,
 }: HostTreeSectionProps) {
@@ -1103,11 +1352,16 @@ export function HostTreeSection({
   const [renameDraft, setRenameDraft] = useState('');
   const [renamingBusy, setRenamingBusy] = useState(false);
   const [activeDrag, setActiveDrag] = useState<ActiveSessionDrag | null>(null);
+  const [draggingPane, setDraggingPane] = useState<PaneMoveDragPayload | null>(null);
+  const [paneDropTarget, setPaneDropTarget] = useState<ActivePaneDropTarget | null>(null);
 
   const sectionRef = useRef<HTMLElement | null>(null);
   const batchMenuRef = useRef<HTMLDivElement | null>(null);
   const sessionCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const activeDragRef = useRef<ActiveSessionDrag | null>(null);
+  const draggingPaneRef = useRef<PaneMoveDragPayload | null>(null);
+  const suppressPaneClickRef = useRef(false);
+  const movingPaneBusyRef = useRef(false);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const suppressSessionClickRef = useRef(false);
   const fullOrderedNamesByHostRef = useRef<Record<string, string[]>>({});
@@ -1118,6 +1372,100 @@ export function HostTreeSection({
       dragCleanupRef.current?.();
     };
   }, []);
+
+  const clearPaneDragState = useCallback(() => {
+    draggingPaneRef.current = null;
+    setDraggingPane(null);
+    setPaneDropTarget(null);
+    window.setTimeout(() => {
+      suppressPaneClickRef.current = false;
+    }, 0);
+  }, []);
+
+  useEffect(() => {
+    if (!draggingPane) return;
+    const handleGlobalDragEnd = () => {
+      clearPaneDragState();
+    };
+    window.addEventListener('dragend', handleGlobalDragEnd);
+    return () => {
+      window.removeEventListener('dragend', handleGlobalDragEnd);
+    };
+  }, [clearPaneDragState, draggingPane]);
+
+  const handlePaneDragStart = useCallback(
+    (e: ReactDragEvent<HTMLDivElement>, pane: PaneInfo) => {
+      if (!onMovePane || !isMovableTmuxPane(pane) || activeDragRef.current) {
+        e.preventDefault();
+        return;
+      }
+      const payload: PaneMoveDragPayload = {
+        paneKey: pane.key,
+        hostId: pane.hostId,
+        sessionName: pane.sessionName,
+        windowId: pane.windowId,
+        ...(pane.tmuxSocket ? { tmuxSocket: pane.tmuxSocket } : {}),
+      };
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData(PANE_MOVE_DRAG_MIME, JSON.stringify(payload));
+      e.dataTransfer.setData('text/plain', pane.target || pane.key);
+      suppressPaneClickRef.current = true;
+      draggingPaneRef.current = payload;
+      setDraggingPane(payload);
+      setPaneDropTarget(null);
+    },
+    [onMovePane],
+  );
+
+  const handlePaneDragEnd = useCallback(() => {
+    clearPaneDragState();
+  }, [clearPaneDragState]);
+
+  const shouldSuppressPaneClick = useCallback(() => suppressPaneClickRef.current, []);
+
+  const executeMovePane = useCallback(
+    (req: MovePaneRequest) => {
+      if (!onMovePane || movingPaneBusyRef.current) return;
+      movingPaneBusyRef.current = true;
+      Promise.resolve(onMovePane(req)).finally(() => {
+        movingPaneBusyRef.current = false;
+      });
+    },
+    [onMovePane],
+  );
+
+  const isValidSessionPaneDrop = useCallback(
+    (
+      source: PaneMoveDragPayload | null,
+      hostId: string,
+      session: Pick<TmuxSessionTree, 'sessionId' | 'sessionName' | 'tmuxSocket' | 'windows'>,
+    ): boolean => {
+      if (!onMovePane || !source) return false;
+      if (!isValidTmuxDropSession(session)) return false;
+      if (source.hostId !== hostId) return false;
+      if (!sameTmuxSocket(source.tmuxSocket, session.tmuxSocket)) return false;
+      if (source.sessionName === session.sessionName) return false;
+      return true;
+    },
+    [onMovePane],
+  );
+
+  const isValidWindowPaneDrop = useCallback(
+    (
+      source: PaneMoveDragPayload | null,
+      hostId: string,
+      session: Pick<TmuxSessionTree, 'sessionId' | 'sessionName' | 'tmuxSocket' | 'windows'>,
+      windowId: string,
+    ): boolean => {
+      if (!onMovePane || !source) return false;
+      if (!isValidTmuxDropSession(session)) return false;
+      if (source.hostId !== hostId) return false;
+      if (!sameTmuxSocket(source.tmuxSocket, session.tmuxSocket)) return false;
+      if (source.windowId === windowId) return false;
+      return true;
+    },
+    [onMovePane],
+  );
 
   useEffect(() => {
     if (!openBatchMenu) return;
@@ -1178,10 +1526,31 @@ export function HostTreeSection({
   const activeCollapsedWindows = searching ? searchCollapsedWindows : collapsedWindows;
 
   const sortedTrees = useMemo(() => {
-    return trees.map((hostTree) => ({
-      ...hostTree,
-      sessions: sortSessionsByOrder(hostTree.sessions, sessionOrderMap[hostTree.host.id]),
-    }));
+    return trees.map((hostTree) => {
+      const pinnedConversations: TmuxSessionTree[] = [];
+      const regularSessions: TmuxSessionTree[] = [];
+      for (const session of hostTree.sessions) {
+        if (isConversationGroupSession(session)) {
+          pinnedConversations.push(session);
+        } else {
+          regularSessions.push(session);
+        }
+      }
+      pinnedConversations.sort((a, b) => {
+        const ra = getPinnedConversationRank(a) ?? 99;
+        const rb = getPinnedConversationRank(b) ?? 99;
+        if (ra !== rb) return ra - rb;
+        return a.sessionName.localeCompare(b.sessionName);
+      });
+      const orderedRegular = sortSessionsByOrder(
+        regularSessions,
+        sessionOrderMap[hostTree.host.id],
+      );
+      return {
+        ...hostTree,
+        sessions: [...pinnedConversations, ...orderedRegular],
+      };
+    });
   }, [sessionOrderMap, trees]);
 
   const filteredTrees = useMemo(() => {
@@ -1246,7 +1615,9 @@ export function HostTreeSection({
   fullOrderedNamesByHostRef.current = useMemo(() => {
     const map: Record<string, string[]> = {};
     for (const hostTree of sortedTrees) {
-      map[hostTree.host.id] = hostTree.sessions.map((s) => s.sessionName);
+      map[hostTree.host.id] = hostTree.sessions
+        .filter((s) => !isConversationGroupSession(s))
+        .map((s) => s.sessionName);
     }
     return map;
   }, [sortedTrees]);
@@ -1254,7 +1625,9 @@ export function HostTreeSection({
   visibleNamesByHostRef.current = useMemo(() => {
     const map: Record<string, string[]> = {};
     for (const hostTree of filteredTrees) {
-      map[hostTree.host.id] = hostTree.sessions.map((s) => s.sessionName);
+      map[hostTree.host.id] = hostTree.sessions
+        .filter((s) => !isConversationGroupSession(s))
+        .map((s) => s.sessionName);
     }
     return map;
   }, [filteredTrees]);
@@ -1270,7 +1643,7 @@ export function HostTreeSection({
         canReorder: boolean;
       },
     ) => {
-      if (!meta.canReorder || renamingBusy) return;
+      if (!meta.canReorder || renamingBusy || draggingPaneRef.current) return;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
 
       const targetEl = e.target as HTMLElement | null;
@@ -1539,7 +1912,7 @@ export function HostTreeSection({
                 </div>
               ) : (
                 <div className="space-y-2">
-                  {hostTree.sessions.map((session) => {
+                  {hostTree.sessions.map((session, sessionIdx) => {
                     const sessionKey = getSidebarSessionKey(
                       hostTree.host.id,
                       session.sessionName,
@@ -1550,9 +1923,16 @@ export function HostTreeSection({
                     const isSessionCollapsed = Boolean(collapsedSessions[sessionKey]);
                     const virtualGroupKind = getVirtualGroupKind(session.sessionId);
                     const persistentSourceKind = getPersistentGroupSourceKind(session.sessionId);
+                    const specialConversationGroup = getSpecialConversationGroupKind(session);
+                    const isSpecialConversationGroup = specialConversationGroup !== null;
+                    const showTerminalSessionsDivider =
+                      !isSpecialConversationGroup &&
+                      sessionIdx > 0 &&
+                      isConversationGroupSession(hostTree.sessions[sessionIdx - 1]);
                     const isVirtualGroup = isVirtualSessionId(session.sessionId);
                     const isExternalSocketSession = Boolean(session.tmuxSocket);
-                    const canMutateSession = !isVirtualGroup && !isExternalSocketSession;
+                    const canMutateSession =
+                      !isVirtualGroup && !isSpecialConversationGroup && !isExternalSocketSession;
                     const drawerArchivedCount = session.drawerArchivedPanes.length;
                     const hasZeroActiveOnlyArchived =
                       !searching &&
@@ -1561,7 +1941,15 @@ export function HostTreeSection({
                       drawerArchivedCount > 0;
                     const isDrawerExpanded = Boolean(expandedArchivedDrawers[sessionKey]);
                     const isRenamingThis = renamingSessionKey === sessionKey;
-                    const canReorder = hostTree.sessions.length > 1 && !isRenamingThis;
+                    const reorderableCount = hostTree.sessions.filter(
+                      (s) => !isConversationGroupSession(s),
+                    ).length;
+                    const canReorder =
+                      !isSpecialConversationGroup && reorderableCount > 1 && !isRenamingThis;
+                    const isSessionDropTarget =
+                      paneDropTarget?.kind === 'session' && paneDropTarget.key === sessionKey;
+                    const canAcceptTmuxPaneDrop =
+                      Boolean(onMovePane) && isValidTmuxDropSession(session);
                     const isBeingDragged =
                       activeDrag?.hostId === hostTree.host.id &&
                       activeDrag.sessionName === session.sessionName;
@@ -1576,20 +1964,48 @@ export function HostTreeSection({
                     const sMonitoring = session.monitoringCount ?? 0;
 
                     return (
-                      <div
-                        key={sessionKey}
-                        ref={(el) => {
-                          if (el) {
-                            sessionCardRefs.current.set(cardRefKey, el);
-                          } else {
-                            sessionCardRefs.current.delete(cardRefKey);
+                      <Fragment key={sessionKey}>
+                        {showTerminalSessionsDivider && (
+                          <div
+                            data-terminal-sessions-divider="true"
+                            className="flex items-center gap-2 px-1 pt-1.5 pb-0.5 select-none"
+                          >
+                            <span className="h-px flex-1 bg-[var(--border-subtle)]" />
+                            <span className="inline-flex items-center gap-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+                              <Terminal className="h-2.5 w-2.5 opacity-75" />
+                              <span>{t('tree.terminalSessionsSection')}</span>
+                            </span>
+                            <span className="h-px flex-1 bg-[var(--border-subtle)]" />
+                          </div>
+                        )}
+                        <div
+                          ref={(el) => {
+                            if (el) {
+                              sessionCardRefs.current.set(cardRefKey, el);
+                            } else {
+                              sessionCardRefs.current.delete(cardRefKey);
+                            }
+                          }}
+                          data-session-card={session.sessionName}
+                          data-session-id={session.sessionId}
+                          data-virtual-group={virtualGroupKind ?? undefined}
+                          data-special-conversation-group={specialConversationGroup ?? undefined}
+                          onDragOver={
+                            !canAcceptTmuxPaneDrop
+                              ? (e) => {
+                                  if (
+                                    activeDragRef.current ||
+                                    !isPaneMoveDragEvent(e.dataTransfer, draggingPaneRef.current)
+                                  ) {
+                                    return;
+                                  }
+                                  e.dataTransfer.dropEffect = 'none';
+                                  setPaneDropTarget((prev) => (prev ? null : prev));
+                                }
+                              : undefined
                           }
-                        }}
-                        data-session-card={session.sessionName}
-                        data-session-id={session.sessionId}
-                        data-virtual-group={virtualGroupKind ?? undefined}
-                        className="relative"
-                      >
+                          className="relative"
+                        >
                         {dropIndicator === 'before' && (
                           <div
                             data-session-drop-indicator="before"
@@ -1606,12 +2022,15 @@ export function HostTreeSection({
                             'overflow-clip rounded-lg border bg-[var(--bg-inset)]/45 transition-opacity',
                             isBeingDragged
                               ? 'border-[var(--border-accent)] opacity-45'
-                              : 'border-[var(--border-subtle)]',
+                              : isSessionDropTarget
+                                ? 'border-[var(--color-accent)]'
+                                : 'border-[var(--border-subtle)]',
                           )}
                         >
                           {/* Sticky Session Header Band */}
                           <div
                             data-session-header={session.sessionName}
+                            data-pane-drop-active={isSessionDropTarget ? 'session' : undefined}
                             onPointerDown={(e) =>
                               handleSessionHeaderPointerDown(e, {
                                 hostId: hostTree.host.id,
@@ -1621,12 +2040,67 @@ export function HostTreeSection({
                                 canReorder,
                               })
                             }
+                            onDragOver={(e) => {
+                              if (
+                                activeDragRef.current ||
+                                !isPaneMoveDragEvent(e.dataTransfer, draggingPaneRef.current)
+                              ) {
+                                return;
+                              }
+                              const source =
+                                draggingPaneRef.current ?? readPaneDragPayload(e.dataTransfer);
+                              if (!isValidSessionPaneDrop(source, hostTree.host.id, session)) {
+                                e.dataTransfer.dropEffect = 'none';
+                                setPaneDropTarget((prev) => (prev ? null : prev));
+                                return;
+                              }
+                              e.preventDefault();
+                              e.stopPropagation();
+                              e.dataTransfer.dropEffect = 'move';
+                              setPaneDropTarget((prev) =>
+                                prev?.kind === 'session' && prev.key === sessionKey
+                                  ? prev
+                                  : {
+                                      kind: 'session',
+                                      key: sessionKey,
+                                      hostId: hostTree.host.id,
+                                      sessionName: session.sessionName,
+                                    },
+                              );
+                            }}
+                            onDragLeave={(e) => {
+                              if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                              setPaneDropTarget((prev) =>
+                                prev?.kind === 'session' && prev.key === sessionKey ? null : prev,
+                              );
+                            }}
+                            onDrop={(e) => {
+                              if (activeDragRef.current) return;
+                              const source =
+                                readPaneDragPayload(e.dataTransfer) ?? draggingPaneRef.current;
+                              if (!source) return;
+                              clearPaneDragState();
+                              if (!isValidSessionPaneDrop(source, hostTree.host.id, session)) {
+                                return;
+                              }
+                              e.preventDefault();
+                              e.stopPropagation();
+                              executeMovePane({
+                                sourcePaneKey: source.paneKey,
+                                targetHostId: hostTree.host.id,
+                                targetSessionName: session.sessionName,
+                              });
+                            }}
                             className={clsx(
-                              'group sticky z-10 flex h-8 items-center justify-between gap-1 bg-[var(--bg-surface-2)] px-1.5 select-none transition-colors duration-150 hover:bg-[var(--bg-elevated)]',
+                              'group sticky z-10 flex h-8 items-center justify-between gap-1 px-1.5 select-none transition-colors duration-150',
                               showHostHeaders ? 'top-[33px]' : 'top-0',
                               !isSessionCollapsed &&
                                 'border-b border-[var(--border-subtle)] shadow-[var(--shadow-card)]',
-                              isBeingDragged && 'bg-[var(--bg-accent-tint)]',
+                              isSessionDropTarget
+                                ? 'bg-[var(--bg-accent-tint)] ring-1 ring-[var(--color-accent)] ring-inset'
+                                : isBeingDragged
+                                  ? 'bg-[var(--bg-accent-tint)]'
+                                  : 'bg-[var(--bg-surface-2)] hover:bg-[var(--bg-elevated)]',
                             )}
                           >
                             {isRenamingThis ? (
@@ -1682,9 +2156,11 @@ export function HostTreeSection({
                                   }}
                                   className="flex min-w-0 flex-1 items-center gap-1.5 pl-0.5 text-left"
                                   title={
-                                    canReorder
-                                      ? t('tree.sessionReorderTitle', { name: session.sessionName })
-                                      : session.sessionName
+                                    isSpecialConversationGroup
+                                      ? t('tree.conversationGroupTooltip')
+                                      : canReorder
+                                        ? t('tree.sessionReorderTitle', { name: session.sessionName })
+                                        : session.sessionName
                                   }
                                 >
                                   <ChevronRight
@@ -1695,26 +2171,33 @@ export function HostTreeSection({
                                         : 'rotate-90 text-[var(--text-secondary)]',
                                     )}
                                   />
-                                  {virtualGroupKind === 'feishu' && (
-                                    <MessageSquare className="h-3 w-3 shrink-0 text-[var(--color-accent)]" />
-                                  )}
-                                  {virtualGroupKind === 'kitty' && (
+                                  {specialConversationGroup === 'antigravity-app' ? (
+                                    <MessagesSquare
+                                      data-conversation-group-icon="antigravity-app"
+                                      className="h-3.5 w-3.5 shrink-0 text-[var(--color-monitoring)]"
+                                      strokeWidth={1.9}
+                                    />
+                                  ) : specialConversationGroup === 'feishu-agent' ? (
+                                    <MessagesSquare
+                                      data-conversation-group-icon="feishu-agent"
+                                      className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]"
+                                      strokeWidth={1.9}
+                                    />
+                                  ) : virtualGroupKind === 'kitty' ? (
                                     <Terminal className="h-3 w-3 shrink-0 text-[var(--color-cyan)]" />
-                                  )}
-                                  {virtualGroupKind === 'standalone' && (
+                                  ) : virtualGroupKind === 'standalone' ? (
                                     <AppWindow className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" />
-                                  )}
-                                  {virtualGroupKind === 'antigravity_app' && (
-                                    <Sparkles className="h-3 w-3 shrink-0 text-[var(--color-monitoring)]" />
-                                  )}
+                                  ) : null}
                                   <span className="truncate font-mono-code text-[12px] font-semibold text-[var(--text-primary)]">
                                     {session.sessionName}
                                   </span>
-                                  {virtualGroupKind === 'feishu' ? (
+                                  {specialConversationGroup === 'feishu-agent' ||
+                                  virtualGroupKind === 'feishu' ? (
                                     <span className="shrink-0 rounded border border-[var(--border-accent)]/35 bg-[var(--bg-accent-tint)] px-1 py-[1px] text-[9.5px] font-semibold leading-none text-[var(--color-accent)]">
                                       {t('common.feishuTag')}
                                     </span>
-                                  ) : virtualGroupKind === 'antigravity_app' ? (
+                                  ) : specialConversationGroup === 'antigravity-app' ||
+                                    virtualGroupKind === 'antigravity_app' ? (
                                     <span
                                       data-virtual-badge="antigravity_app"
                                       className="shrink-0 rounded border border-[var(--border-monitoring)]/45 bg-[var(--bg-monitoring-tint)]/80 px-1 py-[1px] text-[9.5px] font-semibold leading-none text-[var(--color-monitoring)]"
@@ -1766,6 +2249,14 @@ export function HostTreeSection({
                             )}
 
                             <div className="flex shrink-0 items-center gap-1 tabular-nums">
+                              {isSessionDropTarget && (
+                                <span
+                                  data-pane-drop-hint="session"
+                                  className="shrink-0 rounded border border-[var(--border-accent)] bg-[var(--color-accent)]/15 px-1.5 py-[2px] text-[10px] font-semibold leading-none text-[var(--color-accent)]"
+                                >
+                                  {t('tree.dropIntoSession')}
+                                </span>
+                              )}
                               {hasZeroActiveOnlyArchived && (
                                 <span
                                   data-zero-active-summary="true"
@@ -1899,8 +2390,102 @@ export function HostTreeSection({
                                     const winKey = `${sessionKey}::${win.windowId}`;
                                     const isWinCollapsed = Boolean(activeCollapsedWindows[winKey]);
                                     const windowDisplay = `${win.windowIndex}: ${localizeWindowName(win.windowName, locale)}`;
+                                    const isWindowDropTarget =
+                                      paneDropTarget?.kind === 'window' &&
+                                      paneDropTarget.key === winKey;
                                     return (
-                                      <div key={winKey}>
+                                      <div
+                                        key={winKey}
+                                        data-window-drop-target={`${session.sessionName}:${win.windowIndex}`}
+                                        data-window-id={win.windowId}
+                                        data-pane-drop-active={
+                                          isWindowDropTarget ? 'window' : undefined
+                                        }
+                                        onDragOver={(e) => {
+                                          if (
+                                            activeDragRef.current ||
+                                            !isPaneMoveDragEvent(
+                                              e.dataTransfer,
+                                              draggingPaneRef.current,
+                                            )
+                                          ) {
+                                            return;
+                                          }
+                                          const source =
+                                            draggingPaneRef.current ??
+                                            readPaneDragPayload(e.dataTransfer);
+                                          if (
+                                            !isValidWindowPaneDrop(
+                                              source,
+                                              hostTree.host.id,
+                                              session,
+                                              win.windowId,
+                                            )
+                                          ) {
+                                            e.stopPropagation();
+                                            e.dataTransfer.dropEffect = 'none';
+                                            setPaneDropTarget((prev) => (prev ? null : prev));
+                                            return;
+                                          }
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          e.dataTransfer.dropEffect = 'move';
+                                          setPaneDropTarget((prev) =>
+                                            prev?.kind === 'window' && prev.key === winKey
+                                              ? prev
+                                              : {
+                                                  kind: 'window',
+                                                  key: winKey,
+                                                  hostId: hostTree.host.id,
+                                                  sessionName: session.sessionName,
+                                                  windowId: win.windowId,
+                                                },
+                                          );
+                                        }}
+                                        onDragLeave={(e) => {
+                                          if (
+                                            e.currentTarget.contains(e.relatedTarget as Node | null)
+                                          ) {
+                                            return;
+                                          }
+                                          setPaneDropTarget((prev) =>
+                                            prev?.kind === 'window' && prev.key === winKey
+                                              ? null
+                                              : prev,
+                                          );
+                                        }}
+                                        onDrop={(e) => {
+                                          if (activeDragRef.current) return;
+                                          const source =
+                                            readPaneDragPayload(e.dataTransfer) ??
+                                            draggingPaneRef.current;
+                                          if (!source) return;
+                                          clearPaneDragState();
+                                          if (
+                                            !isValidWindowPaneDrop(
+                                              source,
+                                              hostTree.host.id,
+                                              session,
+                                              win.windowId,
+                                            )
+                                          ) {
+                                            return;
+                                          }
+                                          e.preventDefault();
+                                          e.stopPropagation();
+                                          executeMovePane({
+                                            sourcePaneKey: source.paneKey,
+                                            targetHostId: hostTree.host.id,
+                                            targetSessionName: session.sessionName,
+                                            targetWindowId: win.windowId,
+                                          });
+                                        }}
+                                        className={clsx(
+                                          'rounded-md transition-colors',
+                                          isWindowDropTarget &&
+                                            'bg-[var(--bg-accent-tint)] ring-1 ring-[var(--color-accent)]',
+                                        )}
+                                      >
                                         <div className="group/win flex min-h-[30px] items-center justify-between gap-1 rounded-md px-1 transition-colors duration-150 hover:bg-[var(--bg-hover)] sm:min-h-[28px]">
                                           <button
                                             type="button"
@@ -1926,6 +2511,14 @@ export function HostTreeSection({
                                             </span>
 
                                             <span className="flex shrink-0 items-center gap-1 text-[10px] text-[var(--text-muted)] tabular-nums">
+                                              {isWindowDropTarget && (
+                                                <span
+                                                  data-pane-drop-hint="window"
+                                                  className="shrink-0 rounded border border-[var(--border-accent)] bg-[var(--color-accent)]/15 px-1.5 py-[2px] text-[10px] font-semibold leading-none text-[var(--color-accent)]"
+                                                >
+                                                  {t('tree.dropIntoWindow')}
+                                                </span>
+                                              )}
                                               {win.attentionCount > 0 && (
                                                 <span className="h-1.5 w-1.5 rounded-full bg-[var(--color-attention)]" />
                                               )}
@@ -1984,16 +2577,27 @@ export function HostTreeSection({
                                                 transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
                                                 className="ml-3 mt-0.5 space-y-0.5 border-l border-[var(--border-subtle)] pl-2"
                                               >
-                                                {win.panes.map((pane) => (
-                                                  <TreePaneRow
-                                                    key={pane.key}
-                                                    pane={pane}
-                                                    selected={selectedPaneKey === pane.key}
-                                                    onSelect={() => onSelectPane(pane.key)}
-                                                    onTogglePin={onTogglePin}
-                                                    onSetPaneArchived={onSetPaneArchived}
-                                                  />
-                                                ))}
+                                                {win.panes.map((pane) => {
+                                                  const canMovePane =
+                                                    Boolean(onMovePane) && isMovableTmuxPane(pane);
+                                                  return (
+                                                    <TreePaneRow
+                                                      key={pane.key}
+                                                      pane={pane}
+                                                      selected={selectedPaneKey === pane.key}
+                                                      onSelect={() => onSelectPane(pane.key)}
+                                                      onTogglePin={onTogglePin}
+                                                      onSetPaneArchived={onSetPaneArchived}
+                                                      canMovePane={canMovePane}
+                                                      isDraggingPane={
+                                                        draggingPane?.paneKey === pane.key
+                                                      }
+                                                      onPaneDragStart={handlePaneDragStart}
+                                                      onPaneDragEnd={handlePaneDragEnd}
+                                                      shouldSuppressClick={shouldSuppressPaneClick}
+                                                    />
+                                                  );
+                                                })}
                                               </motion.div>
                                             </motion.div>
                                           )}
@@ -2078,7 +2682,8 @@ export function HostTreeSection({
                             <span className="h-[2px] flex-1 rounded-full bg-[var(--color-accent)]" />
                           </div>
                         )}
-                      </div>
+                        </div>
+                      </Fragment>
                     );
                   })}
                 </div>
@@ -2228,21 +2833,38 @@ function TreePaneRow({
   onSelect,
   onTogglePin,
   onSetPaneArchived,
+  canMovePane = false,
+  isDraggingPane = false,
+  onPaneDragStart,
+  onPaneDragEnd,
+  shouldSuppressClick,
 }: {
   pane: PaneInfo;
   selected: boolean;
   onSelect: () => void;
   onTogglePin?: (paneKey: string, pinned: boolean) => void;
   onSetPaneArchived?: (paneKey: string, archived: boolean) => void;
+  canMovePane?: boolean;
+  isDraggingPane?: boolean;
+  onPaneDragStart?: (e: ReactDragEvent<HTMLDivElement>, pane: PaneInfo) => void;
+  onPaneDragEnd?: () => void;
+  shouldSuppressClick?: () => boolean;
 }) {
   const { locale, t } = useI18n();
   const title = getPaneDisplayTitle(pane, locale);
   const isArchived = Boolean(pane.archived);
   const isPersistent = isPersistentConversationSource(pane.sourceKind);
   const isLive = isLiveConversationPane(pane);
+  const isDualUnread = isDualMonitoringUnread(pane);
   const isActive =
     pane.status === 'running' || pane.status === 'monitoring' || Boolean(pane.goalProgress?.active);
-  const effectiveUnread = isActive || isArchived ? false : pane.unread;
+  const effectiveUnread = isArchived
+    ? false
+    : isDualUnread
+      ? true
+      : isActive
+        ? false
+        : pane.unread;
   const isOpenInApp =
     pane.sourceKind === 'antigravity_app' && Boolean(pane.antigravityAppMeta?.isOpenInApp);
   const showQuickActions =
@@ -2253,9 +2875,26 @@ function TreePaneRow({
     <div
       role="button"
       tabIndex={0}
+      draggable={canMovePane}
       data-tree-pane-row={pane.key}
+      data-draggable-pane={canMovePane ? pane.key : undefined}
       data-archived={isArchived ? 'true' : undefined}
-      onClick={onSelect}
+      onDragStart={
+        canMovePane
+          ? (e) => {
+              if ((e.target as HTMLElement | null)?.closest('button')) {
+                e.preventDefault();
+                return;
+              }
+              onPaneDragStart?.(e, pane);
+            }
+          : undefined
+      }
+      onDragEnd={canMovePane ? () => onPaneDragEnd?.() : undefined}
+      onClick={() => {
+        if (shouldSuppressClick?.()) return;
+        onSelect();
+      }}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
@@ -2264,6 +2903,7 @@ function TreePaneRow({
       }}
       className={clsx(
         'group/row flex min-h-[34px] w-full cursor-pointer items-center justify-between gap-1.5 rounded-md border px-2 py-1.5 text-left transition-colors',
+        isDraggingPane && 'opacity-45 ring-1 ring-[var(--border-accent)] ring-dashed',
         selected
           ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--text-primary)]'
           : isArchived
@@ -2276,6 +2916,7 @@ function TreePaneRow({
           ? pane.antigravityAppMeta?.projectName || t('common.antigravityApp')
           : pane.currentCommand,
         pane.currentPath,
+        canMovePane ? t('tree.dragPaneHint') : null,
       ]
         .filter(Boolean)
         .join(' · ')}
@@ -2284,7 +2925,13 @@ function TreePaneRow({
         {isArchived ? (
           <Archive className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
         ) : (
-          <StatusLamp status={pane.status} unread={effectiveUnread} pinned={pane.pinned} />
+          <StatusLamp
+            status={pane.status}
+            unread={effectiveUnread}
+            pinned={pane.pinned}
+            bucket={isDualUnread ? 'unread_completed' : undefined}
+            monitoringReplyUnread={pane.monitoringReplyUnread}
+          />
         )}
         <span
           className={clsx(
@@ -2440,6 +3087,7 @@ interface SidebarProps {
     windowIndex: number,
   ) => void;
   onRenameSession?: (hostId: string, sessionName: string, newSessionName: string) => Promise<void>;
+  onMovePane?: (req: MovePaneRequest) => Promise<boolean | void> | void;
   hasUnread: boolean;
 }
 
@@ -2468,6 +3116,7 @@ export function Sidebar({
   onNewWindow,
   onNewPane,
   onRenameSession,
+  onMovePane,
   hasUnread,
 }: SidebarProps) {
   const { t } = useI18n();
@@ -2801,6 +3450,7 @@ export function Sidebar({
             onNewWindow={onNewWindow}
             onNewPane={onNewPane}
             onRenameSession={onRenameSession}
+            onMovePane={onMovePane}
             collapsedSessions={activeCollapsedSessions}
             onToggleSession={handleToggleSession}
           />

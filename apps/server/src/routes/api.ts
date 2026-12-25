@@ -3,7 +3,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
-import { ALLOWED_TMUX_KEYS, type MonitorSnapshot, type PaneReplyResponse } from '@agent-monitor/shared';
+import {
+  ALLOWED_TMUX_KEYS,
+  parseScopedTmuxWindowId,
+  type MonitorSnapshot,
+  type PaneReplyResponse,
+} from '@agent-monitor/shared';
 import type { AuthService } from '../auth.js';
 import { checkAndSetEtag, weakEtagFromText } from '../compression.js';
 import type { MonitorEngine } from '../engine/monitor.js';
@@ -136,6 +141,39 @@ const renameSessionSchema = z.object({
   sessionName: z.string().trim().min(1).max(128),
   newSessionName: z.string().trim().min(1).max(128),
 });
+
+const movePaneSchema = z
+  .object({
+    sourcePaneKey: z.string().trim().min(1, 'sourcePaneKey is required').max(256),
+    targetHostId: z.string().trim().min(1, 'targetHostId is required').max(128),
+    targetSessionName: z.string().trim().min(1, 'targetSessionName is required').max(128),
+    targetWindowId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .refine(
+        (val) => /^@\d+$/.test(val) || parseScopedTmuxWindowId(val) !== null,
+        'Invalid tmux window id'
+      )
+      .optional(),
+  })
+  .superRefine((data, ctx) => {
+    for (const [field, val] of [
+      ['sourcePaneKey', data.sourcePaneKey],
+      ['targetHostId', data.targetHostId],
+      ['targetSessionName', data.targetSessionName],
+      ['targetWindowId', data.targetWindowId],
+    ] as const) {
+      if (val && /[\0\r\n]/.test(val)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [field],
+          message: `${field} contains invalid control characters`,
+        });
+      }
+    }
+  });
 
 const updateFeishuSessionSchema = z.object({
   workspaceName: z.string().trim().min(1).max(120).optional(),
@@ -601,6 +639,19 @@ export function registerApiRoutes(
     try {
       await monitor.renameSession(parsed.data);
       return { ok: true };
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/tmux/move-pane', async (request, reply) => {
+    const parsed = movePaneSchema.safeParse(request.body);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    try {
+      return await monitor.movePane(parsed.data);
     } catch (err) {
       return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
     }

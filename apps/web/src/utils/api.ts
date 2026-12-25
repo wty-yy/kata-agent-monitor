@@ -12,6 +12,8 @@ import type {
   LoginRequest,
   MarkAllReadRequest,
   MonitorSnapshot,
+  MovePaneRequest,
+  MovePaneResponse,
   NewWindowRequest,
   NewWindowResponse,
   OpenFeishuInTmuxRequest,
@@ -308,6 +310,13 @@ export const api = {
 
   renameSession(body: RenameSessionRequest): Promise<{ ok?: boolean }> {
     return request('/api/tmux/rename-session', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+
+  movePane(body: MovePaneRequest): Promise<MovePaneResponse> {
+    return request<MovePaneResponse>('/api/tmux/move-pane', {
       method: 'POST',
       body: JSON.stringify(body),
     });

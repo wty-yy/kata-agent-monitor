@@ -127,6 +127,22 @@ export interface RenameSessionRequest {
   newSessionName: string;
 }
 
+export interface MovePaneRequest {
+  sourcePaneKey: string;
+  targetHostId: string;
+  targetSessionName: string;
+  /** Target tmux windowId (e.g. '@12'). When provided, joins the pane into that window; when omitted, moves the pane into a new window inside `targetSessionName`. */
+  targetWindowId?: string;
+}
+
+export interface MovePaneResponse {
+  ok: true;
+  paneKey: string;
+  sessionName: string;
+  windowId: string;
+  windowIndex: number;
+}
+
 export interface UpdateFeishuSessionRequest {
   workspaceName?: string;
   modelOverride?: string | null;

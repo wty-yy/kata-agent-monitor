@@ -1,7 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { shellQuote, validateTmuxPaneId, validateTmuxSessionName } from './tmux-parser.js';
-import type { CreatedTmuxPane } from './types.js';
+import type { CreatedTmuxPane, MovedTmuxPane } from './types.js';
 
 export const TMUX_WINDOW_PANES_LAYOUT_FORMAT =
   '#{pane_id}\t#{pane_left}\t#{pane_top}\t#{pane_width}\t#{pane_height}';
@@ -11,6 +11,28 @@ export const TMUX_WINDOW_META_FORMAT =
 
 export const TMUX_CREATED_PANE_FORMAT =
   '#{pane_id}\t#{window_id}\t#{window_index}\t#{session_name}';
+
+export const TMUX_MOVE_SOURCE_META_FORMAT =
+  '#{pane_id}\t#{window_id}\t#{window_index}\t#{window_panes}\t#{window_zoomed_flag}\t#{session_name}';
+
+export const TMUX_MOVE_TARGET_WINDOW_META_FORMAT =
+  '#{window_id}\t#{window_index}\t#{window_zoomed_flag}\t#{session_name}';
+
+export interface TmuxMoveSourceMeta {
+  paneId: string;
+  windowId: string;
+  windowIndex: number;
+  windowPanes: number;
+  windowZoomed: boolean;
+  sessionName: string;
+}
+
+export interface TmuxMoveTargetWindowMeta {
+  windowId: string;
+  windowIndex: number;
+  windowZoomed: boolean;
+  sessionName: string;
+}
 
 export interface PaneGeometry {
   paneId: string;
@@ -151,6 +173,78 @@ export function parseCreatedPaneOutput(stdout: string): CreatedTmuxPane {
   validateTmuxSessionName(sessionName);
 
   return { paneId, windowId, windowIndex, sessionName };
+}
+
+/**
+ * Parses `tmux display-message -p -t <pane> '#{pane_id}\t#{window_id}\t#{window_index}\t#{window_panes}\t#{window_zoomed_flag}\t#{session_name}'`.
+ */
+export function parseMoveSourceMeta(stdout: string): TmuxMoveSourceMeta {
+  const firstLine = stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  if (!firstLine) {
+    throw new Error('tmux did not return source pane metadata');
+  }
+  const cols = firstLine.split('\t');
+  if (cols.length < 6) {
+    throw new Error(`Unexpected tmux source pane metadata: ${firstLine}`);
+  }
+  const paneId = cols[0].trim();
+  const windowId = cols[1].trim();
+  const windowIndex = Number.parseInt(cols[2].trim(), 10);
+  const windowPanes = Number.parseInt(cols[3].trim(), 10);
+  const windowZoomed = cols[4].trim() === '1';
+  const sessionName = cols.slice(5).join('\t').trim();
+
+  validateTmuxPaneId(paneId);
+  validateTmuxWindowId(windowId);
+  if (!Number.isInteger(windowIndex) || windowIndex < 0) {
+    throw new Error(`Invalid tmux window index: ${cols[2]}`);
+  }
+  if (!Number.isInteger(windowPanes) || windowPanes < 1) {
+    throw new Error(`Invalid tmux window pane count: ${cols[3]}`);
+  }
+  validateTmuxSessionName(sessionName);
+
+  return { paneId, windowId, windowIndex, windowPanes, windowZoomed, sessionName };
+}
+
+/**
+ * Parses `tmux display-message -p -t <window> '#{window_id}\t#{window_index}\t#{window_zoomed_flag}\t#{session_name}'`.
+ */
+export function parseMoveTargetWindowMeta(stdout: string): TmuxMoveTargetWindowMeta {
+  const firstLine = stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  if (!firstLine) {
+    throw new Error('tmux did not return target window metadata');
+  }
+  const cols = firstLine.split('\t');
+  if (cols.length < 4) {
+    throw new Error(`Unexpected tmux target window metadata: ${firstLine}`);
+  }
+  const windowId = cols[0].trim();
+  const windowIndex = Number.parseInt(cols[1].trim(), 10);
+  const windowZoomed = cols[2].trim() === '1';
+  const sessionName = cols.slice(3).join('\t').trim();
+
+  validateTmuxWindowId(windowId);
+  if (!Number.isInteger(windowIndex) || windowIndex < 0) {
+    throw new Error(`Invalid tmux window index: ${cols[1]}`);
+  }
+  validateTmuxSessionName(sessionName);
+
+  return { windowId, windowIndex, windowZoomed, sessionName };
+}
+
+/**
+ * Parses `tmux display-message -p -t <pane> '#{pane_id}\t#{window_id}\t#{window_index}\t#{session_name}'`
+ * after moving a pane.
+ */
+export function parseMovedPaneOutput(stdout: string): MovedTmuxPane {
+  return parseCreatedPaneOutput(stdout);
 }
 
 function compareTopAsc(a: PaneGeometry, b: PaneGeometry): number {

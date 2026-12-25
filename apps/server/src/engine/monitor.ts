@@ -12,6 +12,8 @@ import type {
   HostPathsResponse,
   HostTree,
   MonitorSnapshot,
+  MovePaneRequest,
+  MovePaneResponse,
   NewTmuxTargetMode,
   NewWindowRequest,
   NewWindowResponse,
@@ -41,12 +43,14 @@ import {
   isKittyPaneId,
   isPersistentConversationSource,
   isStandalonePaneId,
+  isTmuxPaneIdOrScoped,
   isVirtualSessionId,
   isVirtualSessionName,
   makePaneKey,
   parseAntigravityAppPaneId,
   parsePaneKey,
   parseScopedTmuxPaneId,
+  parseScopedTmuxWindowId,
 } from '@agent-monitor/shared';
 import type { AppDatabase, PersistedPaneState, StoredHost } from '../db.js';
 import {
@@ -101,6 +105,21 @@ import {
 } from './state-machine.js';
 
 const MAX_ARCHIVED_PERSISTENT_PER_SOURCE = 120;
+
+const NON_TMUX_MOVE_TARGET_SESSIONS: ReadonlySet<string> = new Set([
+  ANTIGRAVITY_APP_SESSION_NAME,
+  ANTIGRAVITY_APP_SESSION_ID,
+  FEISHU_SESSION_NAME,
+  FEISHU_SESSION_ID,
+  KITTY_SESSION_NAME,
+  KITTY_SESSION_ID,
+  'kitty-native',
+  '$kitty-native',
+  STANDALONE_SESSION_NAME,
+  STANDALONE_SESSION_ID,
+  'standalone-agents',
+  '$standalone-agents',
+]);
 
 export interface ArchiveStalePanesOptions {
   olderThanDays: number;
@@ -2244,15 +2263,25 @@ export class MonitorEngine extends EventEmitter {
     runtime.unread = unread;
     runtime.savedUnreadBeforeActive = false;
     runtime.lastReadAt = lastReadAt;
-    if (!unread && runtime.status === 'completed') {
-      runtime.status = 'idle';
-      runtime.statusReason = null;
-    } else if (unread && runtime.status === 'idle' && runtime.lastCompletedAt !== null) {
+    if (!unread) {
+      runtime.monitoringReplyUnread = false;
+      runtime.savedMonitoringReplyUnread = false;
+      if (runtime.status === 'completed') {
+        runtime.status = 'idle';
+        runtime.statusReason = null;
+      }
+    } else if (runtime.status === 'monitoring') {
+      if (runtime.hasReplyForLatestPrompt && runtime.latestReply) {
+        runtime.monitoringReplyUnread = true;
+      }
+    } else if (runtime.status === 'idle' && runtime.lastCompletedAt !== null) {
       runtime.status = 'completed';
     }
 
+    const { monitoringReplyUnread: _prevMru, ...paneBase } = pane;
     const updatedPane: PaneInfo = {
-      ...pane,
+      ...paneBase,
+      ...(runtime.monitoringReplyUnread ? { monitoringReplyUnread: true } : {}),
       unread: runtime.unread,
       lastReadAt: runtime.lastReadAt,
       status: runtime.status,
@@ -2382,6 +2411,8 @@ export class MonitorEngine extends EventEmitter {
       runtime.pinned = false;
       runtime.unread = false;
       runtime.savedUnreadBeforeActive = false;
+      runtime.monitoringReplyUnread = false;
+      runtime.savedMonitoringReplyUnread = false;
       runtime.lastReadAt = now;
       if (runtime.status === 'completed') {
         runtime.status = 'idle';
@@ -2389,8 +2420,10 @@ export class MonitorEngine extends EventEmitter {
       }
     }
 
+    const { monitoringReplyUnread: _prevMru, ...paneBase } = pane;
     const basePane: PaneInfo = {
-      ...pane,
+      ...paneBase,
+      ...(runtime.monitoringReplyUnread ? { monitoringReplyUnread: true } : {}),
       pinned: runtime.pinned,
       unread: runtime.unread,
       lastReadAt: runtime.lastReadAt,
@@ -2451,14 +2484,17 @@ export class MonitorEngine extends EventEmitter {
         runtime.pinned = false;
         runtime.unread = false;
         runtime.savedUnreadBeforeActive = false;
+        runtime.monitoringReplyUnread = false;
+        runtime.savedMonitoringReplyUnread = false;
         runtime.lastReadAt = now;
         if (runtime.status === 'completed') {
           runtime.status = 'idle';
           runtime.statusReason = null;
         }
       }
+      const { monitoringReplyUnread: _prevMru, ...paneBase } = pane;
       const updatedPane: PaneInfo = {
-        ...pane,
+        ...paneBase,
         pinned: false,
         unread: false,
         lastReadAt: now,
@@ -2505,19 +2541,22 @@ export class MonitorEngine extends EventEmitter {
 
     for (const [paneKey, pane] of this.paneByKey.entries()) {
       if (hostId && pane.hostId !== hostId) continue;
-      if (!pane.unread) continue;
+      if (!pane.unread && !pane.monitoringReplyUnread) continue;
       const runtime = this.paneRuntime.get(paneKey);
       if (runtime) {
         runtime.unread = false;
         runtime.savedUnreadBeforeActive = false;
+        runtime.monitoringReplyUnread = false;
+        runtime.savedMonitoringReplyUnread = false;
         runtime.lastReadAt = now;
         if (runtime.status === 'completed') {
           runtime.status = 'idle';
           runtime.statusReason = null;
         }
       }
+      const { monitoringReplyUnread: _prevMru, ...paneBase } = pane;
       const updated: PaneInfo = {
-        ...pane,
+        ...paneBase,
         unread: false,
         lastReadAt: now,
         status: pane.status === 'completed' ? 'idle' : pane.status,
@@ -2632,6 +2671,149 @@ export class MonitorEngine extends EventEmitter {
       sessionName: created.sessionName,
       windowId: created.windowId,
       windowIndex: created.windowIndex,
+    };
+  }
+
+  public async movePane(req: MovePaneRequest): Promise<MovePaneResponse> {
+    const sourcePaneKey = req.sourcePaneKey?.trim();
+    const targetHostId = req.targetHostId?.trim();
+    const targetSessionName = req.targetSessionName?.trim();
+    const targetWindowId =
+      req.targetWindowId !== undefined ? req.targetWindowId.trim() : undefined;
+
+    if (!sourcePaneKey) {
+      throw new Error('sourcePaneKey is required');
+    }
+    if (!targetHostId) {
+      throw new Error('targetHostId is required');
+    }
+    if (!targetSessionName) {
+      throw new Error('targetSessionName is required');
+    }
+    if (req.targetWindowId !== undefined && !targetWindowId) {
+      throw new Error('targetWindowId cannot be empty');
+    }
+
+    const parsed = parsePaneKey(sourcePaneKey);
+    if (!parsed) {
+      throw new Error(`Invalid sourcePaneKey: ${sourcePaneKey}`);
+    }
+
+    if (
+      isFeishuPaneId(parsed.paneId) ||
+      isAntigravityAppPaneId(parsed.paneId) ||
+      isKittyPaneId(parsed.paneId) ||
+      isStandalonePaneId(parsed.paneId) ||
+      /^(?:feishu|agyapp|kitty|standalone):/i.test(parsed.paneId) ||
+      !isTmuxPaneIdOrScoped(parsed.paneId) ||
+      (parsed.hostId !== 'local' && parseScopedTmuxPaneId(parsed.paneId) !== null)
+    ) {
+      throw new Error('Only tmux terminal panes can be moved');
+    }
+
+    const sourcePane = this.paneByKey.get(sourcePaneKey);
+    if (sourcePane) {
+      if (sourcePane.sourceKind !== undefined && sourcePane.sourceKind !== 'tmux') {
+        throw new Error('Only tmux terminal panes can be moved');
+      }
+      if (
+        isVirtualSessionName(sourcePane.sessionName) ||
+        isVirtualSessionId(sourcePane.sessionId) ||
+        NON_TMUX_MOVE_TARGET_SESSIONS.has(sourcePane.sessionName)
+      ) {
+        throw new Error('Only tmux terminal panes can be moved');
+      }
+    }
+
+    if (parsed.hostId !== targetHostId) {
+      throw new Error('Cannot move tmux pane across different hosts');
+    }
+
+    if (
+      isVirtualSessionName(targetSessionName) ||
+      isVirtualSessionId(targetSessionName) ||
+      NON_TMUX_MOVE_TARGET_SESSIONS.has(targetSessionName)
+    ) {
+      throw new Error(`Cannot move tmux pane into non-tmux session: ${targetSessionName}`);
+    }
+
+    const scopedSource = parseScopedTmuxPaneId(parsed.paneId);
+    const sourceSocket = sourcePane?.tmuxSocket ?? scopedSource?.socketName;
+
+    if (targetWindowId !== undefined) {
+      if (
+        targetWindowId === FEISHU_WINDOW_ID ||
+        targetWindowId.startsWith('@kitty:') ||
+        targetWindowId.startsWith('@standalone:') ||
+        targetWindowId.startsWith('@agyapp:')
+      ) {
+        throw new Error(`Cannot move tmux pane into non-tmux window: ${targetWindowId}`);
+      }
+      const isRawWin = /^@\d+$/.test(targetWindowId);
+      const scopedTargetWin =
+        targetHostId === 'local' ? parseScopedTmuxWindowId(targetWindowId) : null;
+      if (!isRawWin && !scopedTargetWin) {
+        throw new Error(`Invalid targetWindowId: ${targetWindowId}`);
+      }
+      const targetWinSocket = scopedTargetWin?.socketName;
+      if (sourceSocket !== targetWinSocket) {
+        throw new Error('Cannot move tmux pane across different tmux sockets');
+      }
+    }
+
+    const hostPanes = this.hostCaches.get(targetHostId)?.panes ?? [];
+
+    if (targetWindowId !== undefined) {
+      const targetWindowPanes = hostPanes.filter((p) => p.windowId === targetWindowId);
+      if (targetWindowPanes.some((p) => (p.sourceKind ?? 'tmux') !== 'tmux')) {
+        throw new Error('Cannot move tmux pane into non-tmux window');
+      }
+      if (targetWindowPanes.some((p) => p.tmuxSocket !== sourceSocket)) {
+        throw new Error('Cannot move tmux pane across different tmux sockets');
+      }
+      if (
+        targetWindowPanes.length > 0 &&
+        targetWindowPanes.every((p) => p.sessionName !== targetSessionName)
+      ) {
+        throw new Error(
+          `Target window ${targetWindowId} does not belong to session ${targetSessionName}`
+        );
+      }
+    }
+
+    const targetSessionPanes = hostPanes.filter((p) => p.sessionName === targetSessionName);
+    if (targetSessionPanes.length > 0) {
+      const tmuxTargetSessionPanes = targetSessionPanes.filter(
+        (p) => (p.sourceKind ?? 'tmux') === 'tmux'
+      );
+      if (tmuxTargetSessionPanes.length === 0) {
+        throw new Error(`Cannot move tmux pane into non-tmux session: ${targetSessionName}`);
+      }
+      const targetSockets = new Set(tmuxTargetSessionPanes.map((p) => p.tmuxSocket));
+      if (!targetSockets.has(sourceSocket)) {
+        throw new Error('Cannot move tmux pane across different tmux sockets');
+      }
+    }
+
+    const driver = this.getDriver(targetHostId);
+    if (!driver || !driver.movePane) {
+      throw new Error(`Moving panes is unsupported for host: ${targetHostId}`);
+    }
+
+    const moved = await driver.movePane(parsed.paneId, {
+      sessionName: targetSessionName,
+      windowId: targetWindowId,
+      tmuxSocket: sourceSocket,
+    });
+
+    await this.refreshHostNow(targetHostId);
+
+    return {
+      ok: true,
+      paneKey: makePaneKey(targetHostId, moved.paneId),
+      sessionName: moved.sessionName,
+      windowId: moved.windowId,
+      windowIndex: moved.windowIndex,
     };
   }
 

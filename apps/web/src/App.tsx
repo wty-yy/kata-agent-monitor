@@ -17,6 +17,7 @@ import {
   type ArchiveStaleRequest,
   type ArchiveStaleResponse,
   type AuthStatusResponse,
+  type MovePaneRequest,
   type NewTmuxTargetMode,
   type NewWindowResponse,
   type PaneInfo,
@@ -822,16 +823,27 @@ export function App() {
       p.lastCompletedAt ?? p.latestReply?.capturedAt ?? p.lastActivityAt;
 
     return scopedPanes
-      .filter(
-        (p) =>
-          p.status !== 'running' &&
-          p.status !== 'monitoring' &&
-          !p.goalProgress?.active &&
-          p.status !== 'needs_attention' &&
-          p.status !== 'error' &&
-          (p.lastCompletedAt !== null || Boolean(p.latestReply)) &&
-          getCompletedAt(p) > 0,
-      )
+      .filter((p) => {
+        if (p.status === 'running' || p.status === 'needs_attention' || p.status === 'error') {
+          return false;
+        }
+        const isMonitoringOrGoal = p.status === 'monitoring' || Boolean(p.goalProgress?.active);
+        if (isMonitoringOrGoal) {
+          const hasMonitoringReply =
+            Boolean(p.monitoringReplyUnread) ||
+            (p.lastCompletedAt !== null &&
+              p.lastPromptAt != null &&
+              p.lastCompletedAt >= p.lastPromptAt &&
+              p.hasReplyForLatestPrompt === true);
+          if (!hasMonitoringReply) return false;
+        }
+        return (
+          (Boolean(p.monitoringReplyUnread) ||
+            p.lastCompletedAt !== null ||
+            Boolean(p.latestReply)) &&
+          getCompletedAt(p) > 0
+        );
+      })
       .sort((a, b) => {
         const diff = getCompletedAt(b) - getCompletedAt(a);
         if (diff !== 0) return diff;
@@ -897,9 +909,16 @@ export function App() {
     for (const p of scopedPanes) {
       if (p.isAgent) agentCount += 1;
       if (attentionKeys.has(p.key)) continue;
-      if (isActive(p)) {
+      const active = isActive(p);
+      if (active) {
         activeCount += 1;
-      } else if (p.unread && p.status !== 'needs_attention') {
+      }
+      if (
+        p.status !== 'running' &&
+        p.status !== 'needs_attention' &&
+        p.unread &&
+        (!active || Boolean(p.monitoringReplyUnread))
+      ) {
         unreadCount += 1;
       }
     }
@@ -1295,6 +1314,40 @@ export function App() {
     [pushToast, t],
   );
 
+  const handleMovePane = useCallback(
+    async (req: MovePaneRequest): Promise<boolean> => {
+      const sourcePane = paneMap.get(req.sourcePaneKey);
+      const title = sourcePane ? getPaneDisplayTitle(sourcePane, locale) : req.sourcePaneKey;
+      try {
+        const res = await api.movePane(req);
+        if (
+          selectedPaneKeyRef.current === req.sourcePaneKey &&
+          res.paneKey &&
+          res.paneKey !== req.sourcePaneKey
+        ) {
+          navigateRoute({ pane: res.paneKey }, { replace: true });
+        }
+        await store.requestSnapshot();
+        pushToast({
+          kind: 'info',
+          title: t('tree.paneMovedToast', {
+            title,
+            target: `${res.sessionName}:${res.windowIndex}`,
+          }),
+        });
+        return true;
+      } catch (err) {
+        pushToast({
+          kind: 'error',
+          title: t('tree.paneMoveFailed'),
+          preview: err instanceof Error ? err.message : t('common.networkError'),
+        });
+        return false;
+      }
+    },
+    [locale, navigateRoute, paneMap, pushToast, store, t],
+  );
+
   const localSessionNames = useMemo(() => {
     const localTree = trees.find((t) => t.host.isLocal || t.host.id === 'local');
     if (!localTree) return [];
@@ -1526,6 +1579,7 @@ export function App() {
                   onNewWindow={handleOpenNewWindowModal}
                   onNewPane={handleOpenNewPaneModal}
                   onRenameSession={handleRenameSession}
+                  onMovePane={handleMovePane}
                 />
               </div>
             </div>
@@ -1642,6 +1696,7 @@ export function App() {
                   onNewWindow={handleOpenNewWindowModal}
                   onNewPane={handleOpenNewPaneModal}
                   onRenameSession={handleRenameSession}
+                  onMovePane={handleMovePane}
                   hasUnread={hasUnreadInScope}
                 />
               </motion.div>

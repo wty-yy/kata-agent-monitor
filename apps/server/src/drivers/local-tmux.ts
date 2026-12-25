@@ -10,6 +10,7 @@ import {
   makeScopedTmuxWindowId,
   normalizePasteForTmux,
   parseScopedTmuxPaneId,
+  parseScopedTmuxWindowId,
   shouldUseAtomicPaste,
   type HostPathsResponse,
 } from '@agent-monitor/shared';
@@ -18,9 +19,14 @@ import { discoverLiveExtraTmuxSockets } from './local-tmux-sockets.js';
 import {
   expandLocalTilde,
   parseCreatedPaneOutput,
+  parseMovedPaneOutput,
+  parseMoveSourceMeta,
+  parseMoveTargetWindowMeta,
   parsePaneGeometries,
   planNextPaneSplit,
   TMUX_CREATED_PANE_FORMAT,
+  TMUX_MOVE_SOURCE_META_FORMAT,
+  TMUX_MOVE_TARGET_WINDOW_META_FORMAT,
   TMUX_WINDOW_META_FORMAT,
   TMUX_WINDOW_PANES_LAYOUT_FORMAT,
   validateNoControlChars,
@@ -42,6 +48,8 @@ import type {
   CreatedTmuxPane,
   HostDriver,
   HostDriverStatus,
+  MovedTmuxPane,
+  MovePaneTarget,
   NewPaneOptions,
   NewPaneTarget,
   NewWindowOptions,
@@ -196,6 +204,76 @@ export class LocalTmuxDriver implements HostDriver {
     }
     validateTmuxPaneId(paneId);
     return { socketName: this.socketName, rawPaneId: paneId };
+  }
+
+  private resolveMovePaneSource(paneId: string): {
+    socketName?: string;
+    rawPaneId: string;
+    logicalSocket?: string;
+    scoped: boolean;
+  } {
+    const scoped = parseScopedTmuxPaneId(paneId);
+    if (scoped) {
+      if (this.discoverExtraSockets) {
+        return {
+          socketName: scoped.socketName,
+          rawPaneId: scoped.rawPaneId,
+          logicalSocket: scoped.socketName,
+          scoped: true,
+        };
+      }
+      if (this.socketName && scoped.socketName === this.socketName) {
+        return {
+          socketName: this.socketName,
+          rawPaneId: scoped.rawPaneId,
+          logicalSocket: undefined,
+          scoped: true,
+        };
+      }
+      throw new Error('Cannot move pane across different tmux sockets');
+    }
+    const resolved = this.resolvePaneTarget(paneId);
+    return {
+      socketName: resolved.socketName,
+      rawPaneId: resolved.rawPaneId,
+      logicalSocket: undefined,
+      scoped: false,
+    };
+  }
+
+  private resolveMoveWindowTarget(windowId: string): {
+    socketName?: string;
+    rawWindowId: string;
+    logicalSocket?: string;
+    scoped: boolean;
+  } {
+    const scoped = parseScopedTmuxWindowId(windowId);
+    if (scoped) {
+      if (this.discoverExtraSockets) {
+        return {
+          socketName: scoped.socketName,
+          rawWindowId: scoped.rawWindowId,
+          logicalSocket: scoped.socketName,
+          scoped: true,
+        };
+      }
+      if (this.socketName && scoped.socketName === this.socketName) {
+        return {
+          socketName: this.socketName,
+          rawWindowId: scoped.rawWindowId,
+          logicalSocket: undefined,
+          scoped: true,
+        };
+      }
+      throw new Error('Cannot move pane across different tmux sockets');
+    }
+    validateTmuxWindowId(windowId);
+    return {
+      socketName: this.socketName,
+      rawWindowId: windowId,
+      logicalSocket: undefined,
+      scoped: false,
+    };
   }
 
   private async execTmux(args: string[], timeoutMs = 5000, socketName?: string): Promise<string> {
@@ -703,6 +781,162 @@ export class LocalTmuxDriver implements HostDriver {
     }
 
     return created;
+  }
+
+  public async movePane(sourcePaneId: string, target: MovePaneTarget): Promise<MovedTmuxPane> {
+    validateTmuxSessionName(target.sessionName);
+    const cleanSession = target.sessionName.trim();
+
+    const source = this.resolveMovePaneSource(sourcePaneId);
+    const sourceSocket = source.socketName;
+    const rawPaneId = source.rawPaneId;
+
+    if ('tmuxSocket' in target) {
+      const expectedSocket = target.tmuxSocket || undefined;
+      if (expectedSocket !== source.logicalSocket && expectedSocket !== sourceSocket) {
+        throw new Error('Cannot move pane across different tmux sockets');
+      }
+    }
+
+    let rawTargetWindowId: string | undefined;
+    if (target.windowId !== undefined) {
+      const trimmedWindowId = target.windowId.trim();
+      if (!trimmedWindowId) {
+        throw new Error('Invalid tmux window id');
+      }
+      const winTarget = this.resolveMoveWindowTarget(trimmedWindowId);
+      if (winTarget.socketName !== sourceSocket || winTarget.logicalSocket !== source.logicalSocket) {
+        throw new Error('Cannot move pane across different tmux sockets');
+      }
+      rawTargetWindowId = winTarget.rawWindowId;
+    }
+
+    const formatResult = (moved: MovedTmuxPane): MovedTmuxPane => {
+      if (source.scoped && sourceSocket) {
+        return {
+          paneId: makeScopedTmuxPaneId(sourceSocket, moved.paneId),
+          sessionName: moved.sessionName,
+          windowId: makeScopedTmuxWindowId(sourceSocket, moved.windowId),
+          windowIndex: moved.windowIndex,
+        };
+      }
+      return moved;
+    };
+
+    const sourceMetaRaw = await this.execTmux(
+      ['display-message', '-p', '-t', rawPaneId, TMUX_MOVE_SOURCE_META_FORMAT],
+      4000,
+      sourceSocket
+    );
+    const sourceMeta = parseMoveSourceMeta(sourceMetaRaw);
+
+    if (rawTargetWindowId) {
+      const targetMetaRaw = await this.execTmux(
+        ['display-message', '-p', '-t', rawTargetWindowId, TMUX_MOVE_TARGET_WINDOW_META_FORMAT],
+        4000,
+        sourceSocket
+      );
+      const targetMeta = parseMoveTargetWindowMeta(targetMetaRaw);
+      if (targetMeta.sessionName !== cleanSession) {
+        throw new Error(
+          `Target window ${target.windowId} belongs to session ${targetMeta.sessionName}, not ${cleanSession}`
+        );
+      }
+
+      if (sourceMeta.windowId === targetMeta.windowId) {
+        return formatResult({
+          paneId: sourceMeta.paneId,
+          sessionName: sourceMeta.sessionName,
+          windowId: sourceMeta.windowId,
+          windowIndex: sourceMeta.windowIndex,
+        });
+      }
+
+      // Always target windowId (never a potentially hidden paneId) when unzooming to avoid tmux 3.4 segfault.
+      if (sourceMeta.windowZoomed && sourceMeta.windowPanes > 1) {
+        await this.execTmux(['resize-pane', '-Z', '-t', sourceMeta.windowId], 5000, sourceSocket);
+      }
+      if (targetMeta.windowZoomed) {
+        await this.execTmux(['resize-pane', '-Z', '-t', targetMeta.windowId], 5000, sourceSocket);
+      }
+
+      const layoutRaw = await this.execTmux(
+        ['list-panes', '-t', targetMeta.windowId, '-F', TMUX_WINDOW_PANES_LAYOUT_FORMAT],
+        4000,
+        sourceSocket
+      );
+      const panes = parsePaneGeometries(layoutRaw);
+      const plan = planNextPaneSplit(panes);
+
+      for (const step of plan.preSplitResize) {
+        await this.execTmux(
+          ['resize-pane', '-t', step.paneId, '-y', String(step.targetHeight)],
+          4000,
+          sourceSocket
+        ).catch(() => {});
+      }
+
+      const joinArgs = ['join-pane', '-d', plan.direction === 'h' ? '-h' : '-v'];
+      if (plan.fullWindow) {
+        joinArgs.push('-f');
+      }
+      joinArgs.push('-s', rawPaneId, '-t', plan.targetPaneId);
+      await this.execTmux(joinArgs, 8000, sourceSocket);
+
+      for (const step of plan.rebalance) {
+        await this.execTmux(
+          ['resize-pane', '-t', step.paneId, '-y', String(step.targetHeight)],
+          4000,
+          sourceSocket
+        ).catch(() => {});
+      }
+
+      const movedRaw = await this.execTmux(
+        ['display-message', '-p', '-t', rawPaneId, TMUX_CREATED_PANE_FORMAT],
+        4000,
+        sourceSocket
+      );
+      return formatResult(parseMovedPaneOutput(movedRaw));
+    }
+
+    try {
+      await this.execTmux(['has-session', '-t', `=${cleanSession}`], 3000, sourceSocket);
+    } catch {
+      throw new Error(`Target tmux session not found: ${cleanSession}`);
+    }
+
+    if (sourceMeta.windowZoomed && sourceMeta.windowPanes > 1) {
+      await this.execTmux(['resize-pane', '-Z', '-t', sourceMeta.windowId], 5000, sourceSocket);
+    }
+
+    if (sourceMeta.windowPanes <= 1) {
+      if (sourceMeta.sessionName === cleanSession) {
+        return formatResult({
+          paneId: sourceMeta.paneId,
+          sessionName: sourceMeta.sessionName,
+          windowId: sourceMeta.windowId,
+          windowIndex: sourceMeta.windowIndex,
+        });
+      }
+      await this.execTmux(
+        ['move-window', '-d', '-s', sourceMeta.windowId, '-t', `=${cleanSession}:`],
+        8000,
+        sourceSocket
+      );
+    } else {
+      await this.execTmux(
+        ['break-pane', '-d', '-s', rawPaneId, '-t', `=${cleanSession}:`],
+        8000,
+        sourceSocket
+      );
+    }
+
+    const movedRaw = await this.execTmux(
+      ['display-message', '-p', '-t', rawPaneId, TMUX_CREATED_PANE_FORMAT],
+      4000,
+      sourceSocket
+    );
+    return formatResult(parseMovedPaneOutput(movedRaw));
   }
 
   public async listPaths(query: string, limit?: number): Promise<HostPathsResponse> {

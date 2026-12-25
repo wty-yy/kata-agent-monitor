@@ -66,6 +66,20 @@ export interface CreatedTmuxPane {
   windowIndex: number;
 }
 
+export interface MovePaneTarget {
+  sessionName: string;
+  windowId?: string;
+  /** Optional expected tmux socket name (`undefined` for default/primary socket) to reject cross-socket moves. */
+  tmuxSocket?: string;
+}
+
+export interface MovedTmuxPane {
+  paneId: string;
+  sessionName: string;
+  windowId: string;
+  windowIndex: number;
+}
+
 export interface HostDriverStatus {
   connectionState: HostConnectionState;
   latencyMs: number | null;
@@ -118,6 +132,7 @@ export interface HostDriver {
   newWindow(sessionName: string, opts?: NewWindowOptions): Promise<void>;
   createWindow?(sessionName: string, opts?: NewWindowOptions): Promise<CreatedTmuxPane>;
   createPaneInWindow?(target: NewPaneTarget, opts?: NewPaneOptions): Promise<CreatedTmuxPane>;
+  movePane?(sourcePaneId: string, target: MovePaneTarget): Promise<MovedTmuxPane>;
   listPaths?(query: string, limit?: number): Promise<HostPathsResponse>;
   openOrCreateWindow?(
     sessionName: string,

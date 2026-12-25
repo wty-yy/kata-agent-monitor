@@ -40,10 +40,13 @@ import {
 import type { NativeEnrichmentSignal } from '../engine/state-machine.js';
 import {
   parseCreatedPaneOutput,
+  parseMovedPaneOutput,
   parsePaneGeometries,
   planNextPaneSplit,
   shellQuoteRemotePath,
   TMUX_CREATED_PANE_FORMAT,
+  TMUX_MOVE_SOURCE_META_FORMAT,
+  TMUX_MOVE_TARGET_WINDOW_META_FORMAT,
   TMUX_WINDOW_META_FORMAT,
   TMUX_WINDOW_PANES_LAYOUT_FORMAT,
   validateNoControlChars,
@@ -70,6 +73,8 @@ import type {
   CreatedTmuxPane,
   HostDriver,
   HostDriverStatus,
+  MovedTmuxPane,
+  MovePaneTarget,
   NewPaneOptions,
   NewPaneTarget,
   NewWindowOptions,
@@ -236,6 +241,109 @@ export function buildRemoteSplitPaneCommand(plan: PaneSplitPlan, opts?: NewPaneO
   const prePrefix = preParts.length > 0 ? `{ ${preParts.join('; ')}; }; ` : '';
   const rebalPrefix = rebalParts.length > 0 ? `${rebalParts.join('; ')}; ` : '';
   return `${prePrefix}_am_out=$(${splitParts.join(' ')}) && { ${rebalPrefix}${launchPart}printf '%s\\n' "$_am_out"; }`;
+}
+
+/**
+ * Builds a single-RTT safely quoted remote command that moves a pane into a new window
+ * inside `sessionName`, unzooming the source window if needed and choosing `move-window`
+ * for sole-pane windows vs `break-pane` for split panes.
+ */
+export function buildRemoteMovePaneToSessionCommand(
+  sourcePaneId: string,
+  sessionName: string
+): string {
+  validateTmuxPaneId(sourcePaneId);
+  validateTmuxSessionName(sessionName);
+  const cleanSession = sessionName.trim();
+  const qp = shellQuote(sourcePaneId);
+  const qExact = shellQuote(`=${cleanSession}`);
+  const qTargetSessColon = shellQuote(`=${cleanSession}:`);
+  const qSess = shellQuote(cleanSession);
+  const qSrcFmt = shellQuote(TMUX_MOVE_SOURCE_META_FORMAT);
+  const qOutFmt = shellQuote(TMUX_CREATED_PANE_FORMAT);
+
+  return (
+    `{ tmux has-session -t ${qExact} 2>/dev/null || { printf 'Target tmux session not found: %s\\n' ${qSess} >&2; exit 1; }; } && ` +
+    `_am_src=$(tmux display-message -p -t ${qp} ${qSrcFmt}) && ` +
+    `_am_swid=$(printf '%s\\n' "$_am_src" | head -n1 | cut -f2) && ` +
+    `_am_spcnt=$(printf '%s\\n' "$_am_src" | head -n1 | cut -f4) && ` +
+    `_am_sz=$(printf '%s\\n' "$_am_src" | head -n1 | cut -f5) && ` +
+    `_am_ssess=$(printf '%s\\n' "$_am_src" | head -n1 | cut -f6-) && ` +
+    `if [ "$_am_sz" = "1" ] && [ "\${_am_spcnt:-1}" -gt 1 ] 2>/dev/null; then tmux resize-pane -Z -t "$_am_swid"; fi && ` +
+    `if [ "\${_am_spcnt:-1}" -le 1 ] 2>/dev/null; then ` +
+    `if [ "$_am_ssess" != ${qSess} ]; then tmux move-window -d -s "$_am_swid" -t ${qTargetSessColon}; fi; ` +
+    `else tmux break-pane -d -s ${qp} -t ${qTargetSessColon}; fi && ` +
+    `tmux display-message -p -t ${qp} ${qOutFmt}`
+  );
+}
+
+/**
+ * Builds the safely quoted remote inspect/unzoom command prior to joining a pane into an existing window.
+ * Outputs `SAME\n<pane-meta>` if the pane is already in the target window, or `LAYOUT\n<list-panes>` otherwise.
+ */
+export function buildRemoteInspectMoveToWindowCommand(
+  sourcePaneId: string,
+  sessionName: string,
+  windowId: string
+): string {
+  validateTmuxPaneId(sourcePaneId);
+  validateTmuxSessionName(sessionName);
+  validateTmuxWindowId(windowId);
+  const cleanSession = sessionName.trim();
+  const qp = shellQuote(sourcePaneId);
+  const qw = shellQuote(windowId);
+  const qSess = shellQuote(cleanSession);
+  const qSrcFmt = shellQuote(TMUX_MOVE_SOURCE_META_FORMAT);
+  const qTargetFmt = shellQuote(TMUX_MOVE_TARGET_WINDOW_META_FORMAT);
+  const qLayoutFmt = shellQuote(TMUX_WINDOW_PANES_LAYOUT_FORMAT);
+  const qOutFmt = shellQuote(TMUX_CREATED_PANE_FORMAT);
+
+  return (
+    `_am_src=$(tmux display-message -p -t ${qp} ${qSrcFmt}) && ` +
+    `_am_swid=$(printf '%s\\n' "$_am_src" | head -n1 | cut -f2) && ` +
+    `_am_spcnt=$(printf '%s\\n' "$_am_src" | head -n1 | cut -f4) && ` +
+    `_am_sz=$(printf '%s\\n' "$_am_src" | head -n1 | cut -f5) && ` +
+    `_am_tgt=$(tmux display-message -p -t ${qw} ${qTargetFmt}) && ` +
+    `_am_twid=$(printf '%s\\n' "$_am_tgt" | head -n1 | cut -f1) && ` +
+    `_am_tz=$(printf '%s\\n' "$_am_tgt" | head -n1 | cut -f3) && ` +
+    `_am_tsess=$(printf '%s\\n' "$_am_tgt" | head -n1 | cut -f4-) && ` +
+    `if [ "$_am_tsess" != ${qSess} ]; then printf 'Target window belongs to session %s, not %s\\n' "$_am_tsess" ${qSess} >&2; exit 1; fi && ` +
+    `if [ "$_am_swid" = "$_am_twid" ]; then printf 'SAME\\n' && tmux display-message -p -t ${qp} ${qOutFmt}; else ` +
+    `if [ "$_am_sz" = "1" ] && [ "\${_am_spcnt:-1}" -gt 1 ] 2>/dev/null; then tmux resize-pane -Z -t "$_am_swid"; fi && ` +
+    `if [ "$_am_tz" = "1" ]; then tmux resize-pane -Z -t "$_am_twid"; fi && ` +
+    `printf 'LAYOUT\\n' && tmux list-panes -t "$_am_twid" -F ${qLayoutFmt}; fi`
+  );
+}
+
+/**
+ * Builds the safely quoted remote command that joins `sourcePaneId` into the planned target pane
+ * with optional pre-split resize and post-join vertical column rebalancing, then outputs updated pane metadata.
+ */
+export function buildRemoteJoinPaneCommand(sourcePaneId: string, plan: PaneSplitPlan): string {
+  validateTmuxPaneId(sourcePaneId);
+  validateTmuxPaneId(plan.targetPaneId);
+  const qp = shellQuote(sourcePaneId);
+  const qOutFmt = shellQuote(TMUX_CREATED_PANE_FORMAT);
+
+  const preParts = plan.preSplitResize.map((step) => {
+    validateTmuxPaneId(step.paneId);
+    const h = Math.max(1, Math.floor(step.targetHeight));
+    return `tmux resize-pane -t ${shellQuote(step.paneId)} -y ${h} >/dev/null 2>&1 || true`;
+  });
+
+  const joinParts = ['tmux', 'join-pane', '-d', plan.direction === 'h' ? '-h' : '-v'];
+  if (plan.fullWindow) joinParts.push('-f');
+  joinParts.push('-s', qp, '-t', shellQuote(plan.targetPaneId));
+
+  const rebalParts = plan.rebalance.map((step) => {
+    validateTmuxPaneId(step.paneId);
+    const h = Math.max(1, Math.floor(step.targetHeight));
+    return `tmux resize-pane -t ${shellQuote(step.paneId)} -y ${h} >/dev/null 2>&1 || true`;
+  });
+
+  const prePrefix = preParts.length > 0 ? `{ ${preParts.join('; ')}; }; ` : '';
+  const rebalPrefix = rebalParts.length > 0 ? `${rebalParts.join('; ')}; ` : '';
+  return `${prePrefix}${joinParts.join(' ')} && { ${rebalPrefix}tmux display-message -p -t ${qp} ${qOutFmt}; }`;
 }
 
 export class SshTmuxDriver implements HostDriver {
@@ -759,6 +867,45 @@ export class SshTmuxDriver implements HostDriver {
     const splitCmd = buildRemoteSplitPaneCommand(plan, opts);
     const createdRaw = await this.execRemote(splitCmd, 10_000);
     return parseCreatedPaneOutput(createdRaw);
+  }
+
+  public async movePane(sourcePaneId: string, target: MovePaneTarget): Promise<MovedTmuxPane> {
+    validateTmuxPaneId(sourcePaneId);
+    validateTmuxSessionName(target.sessionName);
+    if (target.tmuxSocket) {
+      throw new Error('Cannot move pane across different tmux sockets');
+    }
+
+    if (target.windowId !== undefined) {
+      const cleanWindowId = target.windowId.trim();
+      validateTmuxWindowId(cleanWindowId);
+      const inspectCmd = buildRemoteInspectMoveToWindowCommand(
+        sourcePaneId,
+        target.sessionName,
+        cleanWindowId
+      );
+      const inspectOut = await this.execRemote(inspectCmd, 10_000);
+      const nlIdx = inspectOut.indexOf('\n');
+      const modeLine = (nlIdx >= 0 ? inspectOut.slice(0, nlIdx) : inspectOut).trim();
+      const body = nlIdx >= 0 ? inspectOut.slice(nlIdx + 1) : '';
+
+      if (modeLine === 'SAME') {
+        return parseMovedPaneOutput(body);
+      }
+      if (modeLine !== 'LAYOUT') {
+        throw new Error(`Unexpected remote move-pane inspect output: ${modeLine}`);
+      }
+
+      const panes = parsePaneGeometries(body);
+      const plan = planNextPaneSplit(panes);
+      const joinCmd = buildRemoteJoinPaneCommand(sourcePaneId, plan);
+      const movedRaw = await this.execRemote(joinCmd, 10_000);
+      return parseMovedPaneOutput(movedRaw);
+    }
+
+    const moveCmd = buildRemoteMovePaneToSessionCommand(sourcePaneId, target.sessionName);
+    const movedRaw = await this.execRemote(moveCmd, 10_000);
+    return parseMovedPaneOutput(movedRaw);
   }
 
   public async listPaths(query: string, limit?: number): Promise<HostPathsResponse> {
