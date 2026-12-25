@@ -894,6 +894,222 @@ describe('Native Agent Enrichers (Agy, Claude, Codex)', () => {
       db.close();
     }
   });
+
+  it('sets dispatchedWorkInCurrentTurn=true when the latest turn dispatches Swarm/subagent/workflow/schedule/goal work and false for pure read-only Q&A turns', () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'am-agy-dispatch-'));
+    dirs.push(baseDir);
+    const convId = '77777777-8888-9999-aaaa-bbbbbbbbbbbb';
+    const logsDir = path.join(baseDir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const db = new Database(path.join(baseDir, 'conversation_summaries.db'));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        status TEXT,
+        not_fully_idle INTEGER,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        last_user_input_time TEXT
+      )
+    `);
+    db.prepare(
+      `INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      convId,
+      'Token Usage Swarm',
+      '收到！已并行启动 light-research',
+      'CASCADE_RUN_STATUS_IDLE',
+      1,
+      50,
+      nowIso,
+      nowIso
+    );
+
+    const transcriptPath = path.join(logsDir, 'transcript_full.jsonl');
+    let mtimeBumpSec = 1;
+    const writeEntries = (entries: Array<Record<string, unknown>>) => {
+      fs.writeFileSync(transcriptPath, entries.map((e) => JSON.stringify(e)).join('\n') + '\n');
+      const t = new Date(nowMs + mtimeBumpSec * 1000);
+      mtimeBumpSec += 2;
+      fs.utimesSync(transcriptPath, t, t);
+    };
+
+    const enricher = new AgyEnricher(baseDir);
+    try {
+      // 1. User sends new requirement inside active Swarm -> coordinator calls swarm(action:"add") and replies
+      writeEntries([
+        {
+          step_index: 10,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: nowIso,
+          content: '<USER_REQUEST>\n以及白色的token usage网页也可以参考3789和3800的白色风格改造下\n</USER_REQUEST>',
+        },
+        {
+          step_index: 11,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: nowIso,
+          tool_calls: [
+            {
+              name: 'swarm',
+              args: { action: '"add"', name: '"light-research"', brief: '"Extract white theme"' },
+            },
+          ],
+        },
+        {
+          step_index: 12,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: nowIso,
+          content: '收到！已并行启动 light-research 提取白色风格规范。',
+        },
+      ]);
+      const swarmAddRes = enricher.enrich(convId, nowMs);
+      expect(swarmAddRes?.dispatchedWorkInCurrentTurn).toBe(true);
+      expect(swarmAddRes?.hasReplyForLatestPrompt).toBe(true);
+
+      // 2. Other work-dispatching tools: post_message, invoke_subagent, run_workflow, schedule, start_feishu_goal, send_message
+      for (const toolCall of [
+        { name: 'post_message', args: { text: '@worker-1 please also update light theme' } },
+        { name: 'invoke_subagent', args: { prompt: 'Inspect light theme CSS' } },
+        { name: 'run_workflow', args: { Description: 'Fan-out audit' } },
+        { name: 'schedule', args: { DurationSeconds: '120', Prompt: '"Check build"' } },
+        { name: 'start_feishu_goal', args: { title: 'Watch job' } },
+        { name: 'send_message', args: { text: 'Update worker' } },
+        {
+          name: 'update_steps',
+          args: {
+            steps: JSON.stringify([
+              { title: 'Step 1', status: 'done' },
+              { title: 'Step 2', status: 'pending' },
+            ]),
+          },
+        },
+      ]) {
+        writeEntries([
+          {
+            step_index: 20,
+            source: 'USER_EXPLICIT',
+            type: 'USER_INPUT',
+            status: 'DONE',
+            created_at: nowIso,
+            content: '<USER_REQUEST>\n顺便把这个也改下\n</USER_REQUEST>',
+          },
+          {
+            step_index: 21,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: nowIso,
+            tool_calls: [toolCall],
+          },
+          {
+            step_index: 22,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: nowIso,
+            content: '已安排执行。',
+          },
+        ]);
+        const r = enricher.enrich(convId, nowMs);
+        expect(r?.dispatchedWorkInCurrentTurn, `tool=${toolCall.name}`).toBe(true);
+      }
+
+      // 3. Earlier turn called swarm(add), but latest turn is a standalone Q&A ("4 cm 平底是什么意思")
+      //    using only read-only tools (read_file, run_command, search_web, read_board, swarm status/models)
+      writeEntries([
+        {
+          step_index: 30,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: nowIso,
+          content: '<USER_REQUEST>\n/swarm 优化雷达护罩\n</USER_REQUEST>',
+        },
+        {
+          step_index: 31,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: nowIso,
+          tool_calls: [{ name: 'swarm', args: { action: 'add', name: 'cad-worker', brief: 'Build v28' } }],
+        },
+        {
+          step_index: 32,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: nowIso,
+          content: '<USER_REQUEST>\n4 cm 平底是什么意思\n</USER_REQUEST>',
+        },
+        {
+          step_index: 33,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: nowIso,
+          tool_calls: [
+            { name: 'read_file', args: { Path: '/tmp/shroud.py' } },
+            { name: 'run_command', args: { CommandLine: 'ls' } },
+            { name: 'search_web', args: { query: 'flat bottom print' } },
+            { name: 'read_board', args: { since: 1 } },
+            { name: 'swarm', args: { action: 'status' } },
+            { name: 'swarm', args: { action: '"models"' } },
+            {
+              name: 'update_steps',
+              args: { steps: JSON.stringify([{ title: 'Done step', status: 'done' }]) },
+            },
+          ],
+        },
+        {
+          step_index: 34,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: nowIso,
+          content: '4 cm 平底是指底面保留 4 cm 宽的平面支撑区，便于无支撑打印。',
+        },
+      ]);
+      const qaWithToolsRes = enricher.enrich(convId, nowMs);
+      expect(qaWithToolsRes?.latestPrompt).toBe('4 cm 平底是什么意思');
+      expect(qaWithToolsRes?.dispatchedWorkInCurrentTurn).toBe(false);
+
+      // 4. Direct reply with zero tool calls to "4 cm 平底是什么意思"
+      writeEntries([
+        {
+          step_index: 40,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: nowIso,
+          content: '<USER_REQUEST>\n4 cm 平底是什么意思\n</USER_REQUEST>',
+        },
+        {
+          step_index: 41,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: nowIso,
+          content: '4 cm 平底是指底面保留 4 cm 宽的平面支撑区。',
+        },
+      ]);
+      const directQaRes = enricher.enrich(convId, nowMs);
+      expect(directQaRes?.dispatchedWorkInCurrentTurn).toBe(false);
+    } finally {
+      enricher.close();
+      db.close();
+    }
+  });
 });
 
 describe('Agent Detector remote patterns', () => {

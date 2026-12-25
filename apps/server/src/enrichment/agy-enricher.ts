@@ -37,6 +37,7 @@ export interface AgyEnrichment {
   latestReply: LatestReplySummary | null;
   latestPrompt: string | null;
   hasReplyForLatestPrompt: boolean;
+  dispatchedWorkInCurrentTurn?: boolean;
   currentProgress: string | null;
   goalProgress: GoalProgress | null;
 }
@@ -95,6 +96,7 @@ interface ParsedTranscriptInfo {
   } | null;
   hasRunningBackgroundTool: boolean;
   hasSwarmActivityInCurrentTurn: boolean;
+  dispatchedWorkInCurrentTurn: boolean;
   hasCleanFinalReply: boolean;
   lastEntryAtMs: number | null;
 }
@@ -123,6 +125,17 @@ const SWARM_TOOL_NAMES = new Set([
   'swarm_wait',
   'post_message',
   'read_board',
+]);
+
+const SWARM_READONLY_ACTIONS = new Set(['status', 'models']);
+
+const WORK_DISPATCH_TOOL_NAMES = new Set([
+  'post_message',
+  'invoke_subagent',
+  'run_workflow',
+  'schedule',
+  'start_feishu_goal',
+  'send_message',
 ]);
 
 const SWARM_DONE_PREFIX_RE = /^(?:@[a-z0-9_-]+\s+)*\[done\](?:\s|$)/i;
@@ -538,6 +551,39 @@ function parseStepsArg(rawSteps: unknown): GoalStepItem[] {
     }
   }
   return result;
+}
+
+function isAssistantEntry(entry: TranscriptEntry): boolean {
+  const type = String(entry.type ?? '').toUpperCase();
+  const source = String(entry.source ?? '').toUpperCase();
+  return (
+    type === 'PLANNER_RESPONSE' ||
+    type === 'ASSISTANT' ||
+    type === 'ASSISTANT_RESPONSE' ||
+    (type === '' && source === 'ASSISTANT')
+  );
+}
+
+function isWorkDispatchingToolCall(tc: TranscriptToolCall): boolean {
+  const name = typeof tc.name === 'string' ? tc.name.trim().toLowerCase() : '';
+  if (!name) return false;
+  if (WORK_DISPATCH_TOOL_NAMES.has(name)) {
+    return true;
+  }
+  if (name === 'swarm') {
+    const args = parseToolArgs(tc);
+    const action = unquoteJsonString(args?.action ?? args?.Action)?.toLowerCase() ?? '';
+    return !SWARM_READONLY_ACTIONS.has(action);
+  }
+  if (name === 'update_steps') {
+    const args = parseToolArgs(tc);
+    if (args && 'steps' in args) {
+      const parsed = parseStepsArg(args.steps);
+      return parsed.some((s) => s.status === 'in_progress' || s.status === 'pending');
+    }
+    return false;
+  }
+  return false;
 }
 
 function formatDurationLabel(sec: number): string {
@@ -1011,6 +1057,7 @@ export class AgyEnricher {
       schedule: null,
       hasRunningBackgroundTool: false,
       hasSwarmActivityInCurrentTurn: false,
+      dispatchedWorkInCurrentTurn: false,
       hasCleanFinalReply: false,
       lastEntryAtMs: null,
     };
@@ -1201,14 +1248,19 @@ export class AgyEnricher {
       let schedule: ParsedTranscriptInfo['schedule'] = null;
       let scheduleEntryIdx = -1;
       let hasRunningBackgroundTool = false;
+      let dispatchedWorkInCurrentTurn = false;
 
       for (let i = scanStart; i < entries.length; i++) {
         const entry = entries[i];
         const entryTime = parseAgyTimestamp(entry.created_at) ?? Math.round(stat.mtimeMs);
 
-        if (entry.type === 'PLANNER_RESPONSE' && Array.isArray(entry.tool_calls)) {
+        if (isAssistantEntry(entry) && Array.isArray(entry.tool_calls)) {
           for (const tc of entry.tool_calls) {
             if (!tc?.name) continue;
+            if (i > lastRealUserIdx && isWorkDispatchingToolCall(tc)) {
+              dispatchedWorkInCurrentTurn = true;
+            }
+            if (entry.type !== 'PLANNER_RESPONSE') continue;
             if (SWARM_TOOL_NAMES.has(tc.name)) {
               hasSwarmActivityInCurrentTurn = true;
             }
@@ -1328,6 +1380,7 @@ export class AgyEnricher {
         schedule,
         hasRunningBackgroundTool,
         hasSwarmActivityInCurrentTurn,
+        dispatchedWorkInCurrentTurn,
         hasCleanFinalReply,
         lastEntryAtMs,
       };
@@ -1617,6 +1670,7 @@ export class AgyEnricher {
         latestReply: transcript.latestReply,
         latestPrompt: transcript.latestPrompt,
         hasReplyForLatestPrompt: transcript.hasReplyForLatestPrompt,
+        dispatchedWorkInCurrentTurn: transcript.dispatchedWorkInCurrentTurn,
         currentProgress,
         goalProgress,
       };

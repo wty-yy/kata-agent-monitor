@@ -2741,4 +2741,389 @@ describe('State machine & priority queue', () => {
     expect(hydratedFollowUp.pane.monitoringReplyUnread).toBe(true);
     expect(hydratedFollowUp.emittedEvent).toBeNull();
   });
+
+  it('keeps pure purple monitoring (no unread/completed/lastCompletedAt bump) when a new user requirement dispatches Swarm work, while preserving standalone Q&A dual badge and clearing it on new prompt', () => {
+    const raw = makeRawPane({ paneId: '%305', windowName: 'token-usage' });
+    const convId = '77777777-8888-9999-aaaa-bbbbbbbbbbbb';
+    const activeSwarm = {
+      mode: 'swarm' as const,
+      active: true,
+      goalTitle: 'Implement mid-cycle split',
+      phaseLabel: 'Swarm 协作中 · 0/5 成员',
+      steps: [],
+      doneSteps: 0,
+      totalSteps: 0,
+      percent: null,
+      currentStep: null,
+      scheduleInfo: null,
+      swarmInfo: { title: 'Implement mid-cycle split', activeWorkers: 1, totalWorkers: 5, postCount: 12 },
+      updatedAt: 10_000,
+    };
+
+    // Baseline active Swarm monitoring (had an older completed timestamp from an earlier turn at t=5_000)
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy2',
+      conversationId: convId,
+      plainCapture: 'Waiting on swarm...\n> ',
+      native: {
+        conversationTitle: 'Token Usage',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 50,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '/swarm Implement mid-cycle split',
+        lastPromptAtMs: 8_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: true,
+        latestReply: {
+          format: 'markdown',
+          preview: '已启动 Swarm 协作。',
+          fullText: '已启动 Swarm 协作。',
+          capturedAt: 9_000,
+        },
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: {
+        paneKey: 'local::%305',
+        unread: false,
+        pinned: false,
+        customAlias: null,
+        lastCompletedAt: 5_000,
+        lastReadAt: 5_500,
+        latestReply: null,
+        updatedAt: 5_500,
+      },
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 10_000,
+    });
+    expect(p1.pane.status).toBe('monitoring');
+    expect(p1.pane.unread).toBe(false);
+    expect(p1.pane.monitoringReplyUnread).toBeUndefined();
+    expect(p1.pane.lastCompletedAt).toBe(5_000);
+
+    // (a) User sends a NEW requirement inside active Swarm; coordinator runs, calls swarm(add),
+    //     and replies "收到！已并行启动 light-research..." -> dispatchedWorkInCurrentTurn=true!
+    const pReqRunning = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy2',
+      conversationId: convId,
+      plainCapture: '> 以及白色的token usage网页也可以参考3789和3800的白色风格改造下\n⠋ Spawning @light-research...',
+      native: {
+        conversationTitle: 'Token Usage',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 52,
+        isRunning: true,
+        isMonitoring: false,
+        latestPrompt: '以及白色的token usage网页也可以参考3789和3800的白色风格改造下',
+        lastPromptAtMs: 20_000,
+        hasReplyForLatestPrompt: false,
+        dispatchedWorkInCurrentTurn: false,
+        latestReply: p1.pane.latestReply,
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 20_000,
+    });
+    expect(pReqRunning.pane.status).toBe('running');
+
+    const pReqDispatched = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy2',
+      conversationId: convId,
+      plainCapture: '收到！已并行启动 light-research 提取白色风格。\n> ',
+      native: {
+        conversationTitle: 'Token Usage',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 55,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '以及白色的token usage网页也可以参考3789和3800的白色风格改造下',
+        lastPromptAtMs: 20_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: true,
+        latestReply: {
+          format: 'markdown',
+          preview: '收到！已并行启动 light-research 提取白色风格。',
+          fullText: '收到！已并行启动 light-research 提取白色风格。',
+          capturedAt: 24_000,
+        },
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: pReqRunning.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 25_000,
+    });
+    expect(pReqDispatched.pane.status).toBe('monitoring');
+    expect(pReqDispatched.pane.unread).toBe(false);
+    expect(pReqDispatched.pane.monitoringReplyUnread).toBeUndefined();
+    expect(pReqDispatched.emittedEvent).toBeNull();
+    expect(pReqDispatched.pane.lastCompletedAt).toBe(5_000);
+    expect(hasUnreadMonitoringReply(pReqDispatched.pane)).toBe(false);
+    expect(buildAttentionQueue([pReqDispatched.pane]).map((q) => [q.paneKey, q.bucket])).toEqual([
+      ['local::%305', 'monitoring'],
+    ]);
+
+    // Also verify fast 1-poll monitoring -> monitoring dispatch (without catching running in between)
+    const pFastDispatch = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy2',
+      conversationId: convId,
+      plainCapture: '收到！已追加 worker 处理导出。\n> ',
+      native: {
+        conversationTitle: 'Token Usage',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 58,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '顺便把 CSV 导出也一起做了',
+        lastPromptAtMs: 30_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: true,
+        latestReply: {
+          format: 'markdown',
+          preview: '收到！已追加 worker 处理导出。',
+          fullText: '收到！已追加 worker 处理导出。',
+          capturedAt: 31_000,
+        },
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: pReqDispatched.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 32_000,
+    });
+    expect(pFastDispatch.pane.status).toBe('monitoring');
+    expect(pFastDispatch.pane.unread).toBe(false);
+    expect(pFastDispatch.pane.monitoringReplyUnread).toBeUndefined();
+    expect(pFastDispatch.emittedEvent).toBeNull();
+    expect(pFastDispatch.pane.lastCompletedAt).toBe(5_000);
+
+    // (b) Standalone Q&A ("4 cm 平底是什么意思", dispatchedWorkInCurrentTurn=false) inside active Swarm
+    //     MUST still light up dual green+purple unread + emit 'completed'!
+    const pQa = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy2',
+      conversationId: convId,
+      plainCapture: '4 cm 平底是指底面保留 4 cm 宽的平面支撑区。\n> ',
+      native: {
+        conversationTitle: 'Token Usage',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 60,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '4 cm 平底是什么意思',
+        lastPromptAtMs: 40_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: false,
+        latestReply: {
+          format: 'markdown',
+          preview: '4 cm 平底是指底面保留 4 cm 宽的平面支撑区。',
+          fullText: '4 cm 平底是指底面保留 4 cm 宽的平面支撑区。',
+          capturedAt: 41_000,
+        },
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: pFastDispatch.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 42_000,
+    });
+    expect(pQa.pane.status).toBe('monitoring');
+    expect(pQa.pane.unread).toBe(true);
+    expect(pQa.pane.monitoringReplyUnread).toBe(true);
+    expect(pQa.pane.lastCompletedAt).toBe(42_000);
+    expect(pQa.emittedEvent).toBe('completed');
+    expect(buildAttentionQueue([pQa.pane]).map((q) => [q.paneKey, q.bucket])).toEqual([
+      ['local::%305', 'unread_completed'],
+    ]);
+
+    // (c1) Sending a brand-new user prompt while monitoringReplyUnread=true (still monitoring, no reply yet)
+    //      immediately clears unread and monitoringReplyUnread!
+    const pNewWhileMonitoring = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy2',
+      conversationId: convId,
+      plainCapture: '> 再补一个暗色主题切换开关\n',
+      native: {
+        conversationTitle: 'Token Usage',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 61,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '再补一个暗色主题切换开关',
+        lastPromptAtMs: 50_000,
+        hasReplyForLatestPrompt: false,
+        dispatchedWorkInCurrentTurn: false,
+        latestReply: pQa.pane.latestReply,
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: pQa.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 50_000,
+    });
+    expect(pNewWhileMonitoring.pane.status).toBe('monitoring');
+    expect(pNewWhileMonitoring.pane.unread).toBe(false);
+    expect(pNewWhileMonitoring.pane.monitoringReplyUnread).toBeUndefined();
+    expect(pNewWhileMonitoring.emittedEvent).toBeNull();
+
+    // (c2) Sending a brand-new user prompt while monitoringReplyUnread=true that transitions to running
+    //      immediately clears unread, monitoringReplyUnread, and savedMonitoringReplyUnread!
+    const pNewRunning = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy2',
+      conversationId: convId,
+      plainCapture: '> 再把移动端图表一起重构\n⠋ Working...',
+      native: {
+        conversationTitle: 'Token Usage',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 62,
+        isRunning: true,
+        isMonitoring: false,
+        latestPrompt: '再把移动端图表一起重构',
+        lastPromptAtMs: 60_000,
+        hasReplyForLatestPrompt: false,
+        dispatchedWorkInCurrentTurn: false,
+        latestReply: pQa.pane.latestReply,
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: pQa.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 60_000,
+    });
+    expect(pNewRunning.pane.status).toBe('running');
+    expect(pNewRunning.pane.unread).toBe(false);
+    expect(pNewRunning.pane.monitoringReplyUnread).toBeUndefined();
+    expect(pNewRunning.runtime.savedMonitoringReplyUnread).toBe(false);
+
+    // (c3) Sending a brand-new user prompt while monitoringReplyUnread=true that dispatches work in 1 poll
+    //      immediately clears unread & monitoringReplyUnread and does NOT bump lastCompletedAt!
+    const pNewDispatchedInOnePoll = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy2',
+      conversationId: convId,
+      plainCapture: '收到！已派发 @mobile-charts 处理。\n> ',
+      native: {
+        conversationTitle: 'Token Usage',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 65,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '再把移动端图表一起重构',
+        lastPromptAtMs: 60_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: true,
+        latestReply: {
+          format: 'markdown',
+          preview: '收到！已派发 @mobile-charts 处理。',
+          fullText: '收到！已派发 @mobile-charts 处理。',
+          capturedAt: 61_000,
+        },
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: pQa.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 62_000,
+    });
+    expect(pNewDispatchedInOnePoll.pane.status).toBe('monitoring');
+    expect(pNewDispatchedInOnePoll.pane.unread).toBe(false);
+    expect(pNewDispatchedInOnePoll.pane.monitoringReplyUnread).toBeUndefined();
+    expect(pNewDispatchedInOnePoll.pane.lastCompletedAt).toBe(42_000);
+    expect(pNewDispatchedInOnePoll.emittedEvent).toBeNull();
+
+    // Restart hydration must also reject monitoringReplyUnread if dispatchedWorkInCurrentTurn=true
+    const hydratedDispatched = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy2',
+      conversationId: convId,
+      plainCapture: '收到！已派发 @mobile-charts 处理。\n> ',
+      native: {
+        conversationTitle: 'Token Usage',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 65,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '再把移动端图表一起重构',
+        lastPromptAtMs: 60_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: true,
+        latestReply: {
+          format: 'markdown',
+          preview: '收到！已派发 @mobile-charts 处理。',
+          fullText: '收到！已派发 @mobile-charts 处理。',
+          capturedAt: 61_000,
+        },
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: {
+        paneKey: 'local::%305',
+        unread: true,
+        pinned: false,
+        customAlias: null,
+        lastCompletedAt: 61_000,
+        lastReadAt: null,
+        latestReply: null,
+        updatedAt: 61_000,
+      },
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 70_000,
+    });
+    expect(hydratedDispatched.pane.status).toBe('monitoring');
+    expect(hydratedDispatched.pane.unread).toBe(false);
+    expect(hydratedDispatched.pane.monitoringReplyUnread).toBeUndefined();
+    expect(hydratedDispatched.shouldPersist).toBe(true);
+  });
 });

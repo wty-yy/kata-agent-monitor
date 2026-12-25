@@ -32,7 +32,6 @@ import {
   MoreVertical,
   Pin,
   Plus,
-  Radar,
   Search,
   Server,
   Settings,
@@ -81,6 +80,7 @@ import {
 
 export interface PriorityQueueProps {
   items: AttentionItem[];
+  activeRunningPanes?: PaneInfo[];
   recentCompletedPanes?: PaneInfo[];
   selectedPaneKey: string | null;
   showHostTag: boolean;
@@ -93,7 +93,7 @@ export interface PriorityQueueProps {
   narrow?: boolean;
 }
 
-type QueueTabKey = 'attention' | 'recent';
+type QueueTabKey = 'attention' | 'active' | 'recent';
 
 export type ArchiveViewFilter = 'active' | 'all' | 'archived';
 
@@ -569,6 +569,7 @@ function QueuePaneContext({
 
 export function PriorityQueueSection({
   items,
+  activeRunningPanes = [],
   recentCompletedPanes = [],
   selectedPaneKey,
   showHostTag,
@@ -583,6 +584,44 @@ export function PriorityQueueSection({
   const { locale, t } = useI18n();
   const [activeTab, setActiveTab] = useState<QueueTabKey>('attention');
 
+  // Tab 1 ("待看"): strictly items needing attention, unread completed (incl. monitoringReplyUnread), or pinned
+  const reviewItems = useMemo(
+    () =>
+      items.filter(
+        (item) =>
+          item.bucket === 'needs_attention' ||
+          item.bucket === 'unread_completed' ||
+          item.bucket === 'pinned',
+      ),
+    [items],
+  );
+
+  // Tab 2 ("运行中"): all non-archived running / monitoring / Goal / Swarm / scheduled panes
+  const visibleActiveRunningPanes = useMemo(
+    () =>
+      activeRunningPanes.filter(
+        (p) =>
+          !p.archived &&
+          (p.status === 'running' || p.status === 'monitoring' || Boolean(p.goalProgress?.active)),
+      ),
+    [activeRunningPanes],
+  );
+  const hasRunningInActiveTab = visibleActiveRunningPanes.some((p) => p.status === 'running');
+
+  // Tab 3 ("最近完成"): strictly exclude active/running/monitoring/Goal-active panes
+  const visibleRecentCompletedPanes = useMemo(
+    () =>
+      recentCompletedPanes.filter(
+        (p) =>
+          p.status !== 'running' &&
+          p.status !== 'monitoring' &&
+          !p.goalProgress?.active &&
+          p.status !== 'needs_attention' &&
+          p.status !== 'error',
+      ),
+    [recentCompletedPanes],
+  );
+
   // Periodic tick to keep relative timestamps fresh
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -592,17 +631,13 @@ export function PriorityQueueSection({
 
   return (
     <section className="flex max-h-full min-h-0 flex-col">
-      <div
-        className={clsx(
-          'flex h-9 shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-header-strip)]',
-          narrow ? 'px-2' : 'px-2.5',
-        )}
-      >
-        {/* Compact Segmented Tab Switcher */}
+      <div className="flex h-9 shrink-0 items-center justify-between gap-1 border-b border-[var(--border-subtle)] bg-[var(--bg-header-strip)] px-2">
+        {/* Compact 3-Tab Segmented Switcher */}
         <div
           role="tablist"
           aria-label={t('queue.tablistAria')}
-          className="inline-flex h-7 min-w-0 shrink-0 items-center gap-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-inset)] p-0.5"
+          style={{ scrollbarWidth: 'none' }}
+          className="inline-flex h-7 min-w-0 items-center gap-0.5 overflow-x-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-inset)] p-0.5"
         >
           <button
             type="button"
@@ -611,7 +646,8 @@ export function PriorityQueueSection({
             aria-selected={activeTab === 'attention'}
             onClick={() => setActiveTab('attention')}
             className={clsx(
-              'relative inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[4px] px-1.5 text-[11.5px] whitespace-nowrap transition-colors active:scale-[0.97]',
+              'relative inline-flex h-[22px] shrink-0 items-center rounded-[4px] whitespace-nowrap transition-colors active:scale-[0.97]',
+              narrow ? 'px-1 text-[11px]' : 'px-1.5 text-[11.5px]',
               activeTab === 'attention'
                 ? 'font-semibold text-[var(--text-primary)]'
                 : 'font-medium text-[var(--text-muted)] hover:text-[var(--text-secondary)]',
@@ -624,23 +660,74 @@ export function PriorityQueueSection({
                 className="absolute inset-0 rounded-[4px] border border-[var(--border-hover)] bg-[var(--bg-surface-1)] shadow-[var(--shadow-card)]"
               />
             )}
-            <span className="relative z-10 inline-flex items-center gap-1">
+            <span className={clsx('relative z-10 inline-flex items-center', narrow ? 'gap-0.5' : 'gap-1')}>
               <span
                 className={clsx(
                   'h-1.5 w-1.5 shrink-0 rounded-full',
-                  items.length > 0 ? 'bg-[var(--color-attention)]' : 'bg-[var(--text-disabled)]',
+                  reviewItems.length > 0 ? 'bg-[var(--color-attention)]' : 'bg-[var(--text-disabled)]',
                 )}
               />
               <span>{t('queue.tabAttention')}</span>
               <span
                 className={clsx(
-                  'rounded-full px-1.5 py-[1px] text-[10.5px] leading-none font-semibold tabular-nums',
-                  items.length > 0
+                  'rounded-full px-1 py-[1px] text-[10px] leading-none font-semibold tabular-nums',
+                  reviewItems.length > 0
                     ? 'bg-[var(--bg-accent-tint)] text-[var(--color-accent)]'
                     : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]',
                 )}
               >
-                {items.length}
+                {reviewItems.length}
+              </span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            data-queue-tab="active"
+            aria-selected={activeTab === 'active'}
+            title={t('queue.activeTabTitle')}
+            onClick={() => setActiveTab('active')}
+            className={clsx(
+              'relative inline-flex h-[22px] shrink-0 items-center rounded-[4px] whitespace-nowrap transition-colors active:scale-[0.97]',
+              narrow ? 'px-1 text-[11px]' : 'px-1.5 text-[11.5px]',
+              activeTab === 'active'
+                ? 'font-semibold text-[var(--text-primary)]'
+                : 'font-medium text-[var(--text-muted)] hover:text-[var(--text-secondary)]',
+            )}
+          >
+            {activeTab === 'active' && (
+              <motion.span
+                layoutId="am-queue-tab-pill"
+                transition={{ type: 'spring', stiffness: 520, damping: 38 }}
+                className="absolute inset-0 rounded-[4px] border border-[var(--border-hover)] bg-[var(--bg-surface-1)] shadow-[var(--shadow-card)]"
+              />
+            )}
+            <span className={clsx('relative z-10 inline-flex items-center', narrow ? 'gap-0.5' : 'gap-1')}>
+              <span
+                className={clsx(
+                  'h-1.5 w-1.5 shrink-0 rounded-full',
+                  hasRunningInActiveTab
+                    ? 'bg-[var(--color-running)]'
+                    : visibleActiveRunningPanes.length > 0
+                      ? 'bg-[var(--color-monitoring)]'
+                      : 'bg-[var(--text-disabled)]',
+                )}
+              />
+              <span>{t('queue.activeTab')}</span>
+              <span
+                className={clsx(
+                  'rounded-full px-1 py-[1px] text-[10px] leading-none font-semibold tabular-nums',
+                  visibleActiveRunningPanes.length > 0
+                    ? activeTab === 'active'
+                      ? hasRunningInActiveTab
+                        ? 'bg-[var(--bg-running-tint)] text-[var(--color-running)]'
+                        : 'bg-[var(--bg-monitoring-tint)] text-[var(--color-monitoring)]'
+                      : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
+                    : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]',
+                )}
+              >
+                {visibleActiveRunningPanes.length}
               </span>
             </span>
           </button>
@@ -652,7 +739,8 @@ export function PriorityQueueSection({
             aria-selected={activeTab === 'recent'}
             onClick={() => setActiveTab('recent')}
             className={clsx(
-              'relative inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[4px] px-1.5 text-[11.5px] whitespace-nowrap transition-colors active:scale-[0.97]',
+              'relative inline-flex h-[22px] shrink-0 items-center rounded-[4px] whitespace-nowrap transition-colors active:scale-[0.97]',
+              narrow ? 'px-1 text-[11px]' : 'px-1.5 text-[11.5px]',
               activeTab === 'recent'
                 ? 'font-semibold text-[var(--text-primary)]'
                 : 'font-medium text-[var(--text-muted)] hover:text-[var(--text-secondary)]',
@@ -665,28 +753,28 @@ export function PriorityQueueSection({
                 className="absolute inset-0 rounded-[4px] border border-[var(--border-hover)] bg-[var(--bg-surface-1)] shadow-[var(--shadow-card)]"
               />
             )}
-            <span className="relative z-10 inline-flex items-center gap-1">
+            <span className={clsx('relative z-10 inline-flex items-center', narrow ? 'gap-0.5' : 'gap-1')}>
               <History
                 className={clsx(
-                  'h-3 w-3 shrink-0',
+                  'h-2.5 w-2.5 shrink-0',
                   activeTab === 'recent'
                     ? 'text-[var(--color-completed)]'
                     : 'text-[var(--text-muted)]',
                 )}
-                strokeWidth={1.9}
+                strokeWidth={2}
               />
               <span>{t('queue.tabRecent')}</span>
               <span
                 className={clsx(
-                  'rounded-full px-1.5 py-[1px] text-[10.5px] leading-none font-semibold tabular-nums',
-                  recentCompletedPanes.length > 0
+                  'rounded-full px-1 py-[1px] text-[10px] leading-none font-semibold tabular-nums',
+                  visibleRecentCompletedPanes.length > 0
                     ? activeTab === 'recent'
                       ? 'bg-[var(--bg-completed-tint)] text-[var(--color-completed)]'
                       : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
                     : 'bg-[var(--bg-surface-2)] text-[var(--text-muted)]',
                 )}
               >
-                {recentCompletedPanes.length}
+                {visibleRecentCompletedPanes.length}
               </span>
             </span>
           </button>
@@ -720,14 +808,14 @@ export function PriorityQueueSection({
             transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
             className="flex min-h-0 flex-col"
           >
-            {items.length === 0 ? (
+            {reviewItems.length === 0 ? (
               <div className="px-3.5 py-3 text-center text-[12px] text-[var(--text-muted)]">
                 {t('queue.emptyAttention')}
               </div>
             ) : (
               <div className="min-h-0 divide-y divide-[var(--border-subtle)] overflow-y-auto">
                 <AnimatePresence initial={false}>
-                  {items.map((item) => {
+                  {reviewItems.map((item) => {
                     const { pane, bucket } = item;
                     const isSelected = selectedPaneKey === pane.key;
                     const isDualUnread = isDualMonitoringUnread(pane);
@@ -895,6 +983,185 @@ export function PriorityQueueSection({
               </div>
             )}
           </motion.div>
+        ) : activeTab === 'active' ? (
+          <motion.div
+            key="queue-tab-active"
+            role="tabpanel"
+            initial={{ opacity: 0, y: 4 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -4 }}
+            transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+            className="flex min-h-0 flex-col"
+          >
+            {visibleActiveRunningPanes.length === 0 ? (
+              <div className="px-3.5 py-3 text-center text-[12px] text-[var(--text-muted)]">
+                {t('queue.emptyActive')}
+              </div>
+            ) : (
+              <div className="min-h-0 divide-y divide-[var(--border-subtle)] overflow-y-auto">
+                <AnimatePresence initial={false}>
+                  {visibleActiveRunningPanes.map((pane) => {
+                    const isSelected = selectedPaneKey === pane.key;
+                    const isDualUnread = isDualMonitoringUnread(pane);
+                    const isRunning = pane.status === 'running';
+                    const activeBucket: AttentionBucket = isDualUnread
+                      ? 'unread_completed'
+                      : isRunning
+                        ? 'running'
+                        : 'monitoring';
+                    const title = getPaneDisplayTitle(pane, locale);
+                    const timeVal = pane.lastPromptAt ?? pane.lastActivityAt;
+
+                    return (
+                      <motion.div
+                        key={pane.key}
+                        layout="position"
+                        initial={{ opacity: 0, y: -4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, height: 0 }}
+                        transition={{ type: 'spring', stiffness: 480, damping: 36 }}
+                        onClick={() => onSelectPane(pane.key)}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            onSelectPane(pane.key);
+                          }
+                        }}
+                        className={clsx(
+                          'group relative cursor-pointer overflow-hidden text-left transition-colors',
+                          isDualUnread ? 'border-l-0 pr-3.5 pl-[17px]' : 'border-l-[3px] px-3.5',
+                          compact ? 'py-2.5' : 'py-3',
+                          !isDualUnread &&
+                            (isRunning
+                              ? 'border-l-[var(--color-running)]'
+                              : 'border-l-[var(--color-monitoring)]'),
+                          isSelected
+                            ? 'bg-[var(--bg-accent-tint)]'
+                            : 'hover:bg-[var(--bg-hover)]',
+                        )}
+                      >
+                        {isDualUnread && (
+                          <span
+                            data-dual-stripe="monitoring-completed"
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-y-0 left-0 w-[3px]"
+                            style={{
+                              background:
+                                'linear-gradient(to bottom, var(--color-completed) 0%, var(--color-completed) 50%, var(--color-monitoring) 50%, var(--color-monitoring) 100%)',
+                            }}
+                          />
+                        )}
+                        {isRunning && (
+                          <div
+                            className="pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px] overflow-hidden"
+                            aria-hidden="true"
+                          >
+                            <div className="am-running-shimmer h-full w-2/5 bg-[var(--color-running)] opacity-70" />
+                          </div>
+                        )}
+                        {/* Line 1: Status lamp + title + relative time */}
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-2">
+                            <StatusLamp
+                              status={pane.status}
+                              unread={isDualUnread}
+                              pinned={pane.pinned}
+                              bucket={activeBucket}
+                              monitoringReplyUnread={pane.monitoringReplyUnread}
+                            />
+                            <span
+                              className={clsx(
+                                'truncate text-[13px] leading-snug',
+                                isSelected || isDualUnread
+                                  ? 'font-semibold text-[var(--text-primary)]'
+                                  : 'font-medium text-[var(--text-primary)]',
+                              )}
+                              title={title}
+                            >
+                              {title}
+                            </span>
+                            {isDualUnread && (
+                              <span
+                                data-monitoring-replied-badge="true"
+                                className="shrink-0 rounded border border-[var(--border-completed)] bg-[var(--bg-completed-tint)] px-1 py-[1px] text-[10px] font-semibold leading-none text-[var(--color-completed)]"
+                              >
+                                {t('queue.repliedBadge')}
+                              </span>
+                            )}
+                          </div>
+                          <span className="shrink-0 text-[11px] whitespace-nowrap text-[var(--text-muted)] tabular-nums">
+                            {formatRelativeTime(timeVal, now, locale)}
+                          </span>
+                        </div>
+
+                        {/* Optional Goal / Swarm / Schedule progress bar */}
+                        {pane.goalProgress &&
+                          (pane.goalProgress.active || pane.goalProgress.totalSteps > 0) && (
+                            <div className="mt-1.5 pl-4">
+                              <GoalProgressCompact progress={pane.goalProgress} />
+                            </div>
+                          )}
+
+                        {/* 1-line prompt + 2-line progress/reply */}
+                        <QueuePaneContext pane={pane} bucket={activeBucket} indentClass="pl-4" />
+
+                        {/* Compact metadata + hover actions */}
+                        <div className="mt-1.5 flex items-center justify-between gap-2 pl-4">
+                          <div className="flex min-w-0 items-center gap-1.5 tabular-nums">
+                            <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+                            <PaneSourceTag pane={pane} />
+                            <span className="truncate font-mono-code text-[11px] text-[var(--text-muted)]">
+                              {pane.target}
+                            </span>
+                            {showHostTag && (
+                              <span className="truncate rounded bg-[var(--bg-surface-2)] px-1 py-0.5 text-[10px] text-[var(--text-muted)]">
+                                {localizeHostName(pane.hostName, pane.hostId === 'local', locale)}
+                              </span>
+                            )}
+                          </div>
+
+                          <div
+                            className="flex shrink-0 items-center gap-0.5 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onToggleRead(pane.key, !pane.unread)}
+                              className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                              title={pane.unread ? t('queue.markRead') : t('queue.markUnread')}
+                              aria-label={pane.unread ? t('queue.markRead') : t('queue.markUnread')}
+                            >
+                              {pane.unread ? (
+                                <Check className="h-3.5 w-3.5 text-[var(--color-completed)]" />
+                              ) : (
+                                <CircleDot className="h-3 w-3" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onTogglePin(pane.key, !pane.pinned)}
+                              className={clsx(
+                                'flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-active)]',
+                                pane.pinned
+                                  ? 'text-[var(--color-accent)]'
+                                  : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                              )}
+                              title={pane.pinned ? t('queue.unpin') : t('queue.pin')}
+                              aria-label={pane.pinned ? t('queue.unpin') : t('queue.pin')}
+                            >
+                              <Pin className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </div>
+                      </motion.div>
+                    );
+                  })}
+                </AnimatePresence>
+              </div>
+            )}
+          </motion.div>
         ) : (
           <motion.div
             key="queue-tab-recent"
@@ -905,20 +1172,15 @@ export function PriorityQueueSection({
             transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
             className="flex min-h-0 flex-col"
           >
-            {recentCompletedPanes.length === 0 ? (
+            {visibleRecentCompletedPanes.length === 0 ? (
               <div className="px-3.5 py-3 text-center text-[12px] text-[var(--text-muted)]">
                 {t('queue.emptyRecent')}
               </div>
             ) : (
               <div className="min-h-0 divide-y divide-[var(--border-subtle)] overflow-y-auto">
                 <AnimatePresence initial={false}>
-                  {recentCompletedPanes.map((pane) => {
+                  {visibleRecentCompletedPanes.map((pane) => {
                     const isSelected = selectedPaneKey === pane.key;
-                    const isDualUnread = isDualMonitoringUnread(pane);
-                    const isMonitoringCompleted =
-                      isDualUnread ||
-                      pane.status === 'monitoring' ||
-                      Boolean(pane.goalProgress?.active);
                     const title = getPaneDisplayTitle(pane, locale);
                     const completedAt =
                       pane.lastCompletedAt ?? pane.latestReply?.capturedAt ?? pane.lastActivityAt;
@@ -941,58 +1203,20 @@ export function PriorityQueueSection({
                           }
                         }}
                         className={clsx(
-                          'group relative cursor-pointer overflow-hidden text-left transition-colors',
-                          isMonitoringCompleted
-                            ? 'border-l-0 pr-3.5 pl-[17px]'
-                            : 'border-l-[3px] px-3.5',
+                          'group relative cursor-pointer overflow-hidden border-l-[3px] px-3.5 text-left transition-colors',
                           compact ? 'py-2.5' : 'py-3',
-                          !isMonitoringCompleted &&
-                            (pane.unread
-                              ? 'border-l-[var(--color-completed)]'
-                              : 'border-l-transparent'),
+                          pane.unread
+                            ? 'border-l-[var(--color-completed)]'
+                            : 'border-l-transparent',
                           isSelected
                             ? 'bg-[var(--bg-accent-tint)]'
                             : 'hover:bg-[var(--bg-hover)]',
                         )}
                       >
-                        {isMonitoringCompleted && (
-                          <span
-                            data-dual-stripe="monitoring-completed"
-                            aria-hidden="true"
-                            className="pointer-events-none absolute inset-y-0 left-0 w-[3px]"
-                            style={{
-                              background:
-                                'linear-gradient(to bottom, var(--color-completed) 0%, var(--color-completed) 50%, var(--color-monitoring) 50%, var(--color-monitoring) 100%)',
-                            }}
-                          />
-                        )}
                         {/* Line 1: Completion status indicator + truncated title + relative completion time */}
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex min-w-0 items-center gap-2">
-                            {isDualUnread ? (
-                              <StatusLamp
-                                status={pane.status}
-                                unread={pane.unread}
-                                pinned={pane.pinned}
-                                bucket="unread_completed"
-                                monitoringReplyUnread={pane.monitoringReplyUnread}
-                              />
-                            ) : isMonitoringCompleted ? (
-                              <span
-                                data-dual-status="monitoring-completed"
-                                className="inline-flex shrink-0 items-center gap-0.5"
-                                title={t('status.monitoringUnread')}
-                              >
-                                <CheckCircle2
-                                  className="h-3.5 w-3.5 text-[var(--color-completed)]/80"
-                                  strokeWidth={1.85}
-                                />
-                                <Radar
-                                  className="h-3 w-3 text-[var(--color-monitoring)] am-pulse-attention"
-                                  strokeWidth={2}
-                                />
-                              </span>
-                            ) : pane.unread ? (
+                            {pane.unread ? (
                               <span
                                 className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
                                 title={t('queue.unreadReplyTitle')}
@@ -1021,26 +1245,17 @@ export function PriorityQueueSection({
                             >
                               {title}
                             </span>
-                            {isDualUnread && (
-                              <span
-                                data-monitoring-replied-badge="true"
-                                className="shrink-0 rounded border border-[var(--border-completed)] bg-[var(--bg-completed-tint)] px-1 py-[1px] text-[10px] font-semibold leading-none text-[var(--color-completed)]"
-                              >
-                                {t('queue.repliedBadge')}
-                              </span>
-                            )}
                           </div>
                           <span className="shrink-0 text-[11px] whitespace-nowrap text-[var(--text-muted)] tabular-nums">
                             {formatRelativeTime(completedAt, now, locale)}
                           </span>
                         </div>
 
-                        {pane.goalProgress &&
-                          (pane.goalProgress.active || pane.goalProgress.totalSteps > 0) && (
-                            <div className="mt-1.5 pl-[22px]">
-                              <GoalProgressCompact progress={pane.goalProgress} />
-                            </div>
-                          )}
+                        {pane.goalProgress && pane.goalProgress.totalSteps > 0 && (
+                          <div className="mt-1.5 pl-[22px]">
+                            <GoalProgressCompact progress={pane.goalProgress} />
+                          </div>
+                        )}
 
                         {/* 1-line prompt + 2-line reply/progress */}
                         <QueuePaneContext pane={pane} indentClass="pl-[22px]" />
@@ -2018,8 +2233,19 @@ export function HostTreeSection({
                         )}
 
                         <div
+                          onClick={(e) => {
+                            if (isRenamingThis || suppressSessionClickRef.current) return;
+                            if (e.target !== e.currentTarget) return;
+                            if (
+                              isSessionCollapsed ||
+                              e.clientY <= e.currentTarget.getBoundingClientRect().top + 2
+                            ) {
+                              toggleSession(sessionKey);
+                            }
+                          }}
                           className={clsx(
                             'overflow-clip rounded-lg border bg-[var(--bg-inset)]/45 transition-opacity',
+                            isSessionCollapsed && !isRenamingThis && 'cursor-pointer',
                             isBeingDragged
                               ? 'border-[var(--border-accent)] opacity-45'
                               : isSessionDropTarget
@@ -2031,6 +2257,14 @@ export function HostTreeSection({
                           <div
                             data-session-header={session.sessionName}
                             data-pane-drop-active={isSessionDropTarget ? 'session' : undefined}
+                            onClick={(e) => {
+                              if (isRenamingThis || suppressSessionClickRef.current) return;
+                              const targetEl = e.target as HTMLElement | null;
+                              if (targetEl?.closest('input, [data-session-no-drag="true"], button')) {
+                                return;
+                              }
+                              toggleSession(sessionKey);
+                            }}
                             onPointerDown={(e) =>
                               handleSessionHeaderPointerDown(e, {
                                 hostId: hostTree.host.id,
@@ -2092,7 +2326,8 @@ export function HostTreeSection({
                               });
                             }}
                             className={clsx(
-                              'group sticky z-10 flex h-8 items-center justify-between gap-1 px-1.5 select-none transition-colors duration-150',
+                              'group sticky z-10 flex h-8 items-stretch justify-between gap-1 px-1.5 select-none transition-colors duration-150',
+                              !isRenamingThis && 'cursor-pointer',
                               showHostHeaders ? 'top-[33px]' : 'top-0',
                               !isSessionCollapsed &&
                                 'border-b border-[var(--border-subtle)] shadow-[var(--shadow-card)]',
@@ -2110,6 +2345,7 @@ export function HostTreeSection({
                                   autoFocus
                                   value={renameDraft}
                                   disabled={renamingBusy}
+                                  onClick={(e) => e.stopPropagation()}
                                   onChange={(e) => setRenameDraft(e.target.value)}
                                   onKeyDown={(e) => {
                                     if (e.key === 'Enter') {
@@ -2128,7 +2364,10 @@ export function HostTreeSection({
                                   type="button"
                                   data-session-no-drag="true"
                                   onMouseDown={(e) => e.preventDefault()}
-                                  onClick={() => setRenamingSessionKey(null)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setRenamingSessionKey(null);
+                                  }}
                                   className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-active)]"
                                   aria-label={t('tree.cancelRename')}
                                 >
@@ -2136,11 +2375,11 @@ export function HostTreeSection({
                                 </button>
                               </div>
                             ) : (
-                              <div className="flex min-w-0 flex-1 items-center gap-0.5">
+                              <div className="flex min-w-0 flex-1 items-stretch gap-0.5">
                                 {canReorder && (
                                   <span
                                     data-session-drag-handle="true"
-                                    className="flex h-6 w-4 shrink-0 cursor-grab touch-none items-center justify-center rounded text-[var(--text-disabled)] transition-colors hover:bg-[var(--bg-active)] hover:text-[var(--text-secondary)] active:cursor-grabbing"
+                                    className="flex h-full w-4 shrink-0 cursor-grab touch-none items-center justify-center rounded text-[var(--text-disabled)] transition-colors hover:bg-[var(--bg-active)] hover:text-[var(--text-secondary)] active:cursor-grabbing"
                                     title={t('tree.dragHandleTitle')}
                                     aria-label={t('tree.dragHandleAria', { name: session.sessionName })}
                                   >
@@ -2150,11 +2389,12 @@ export function HostTreeSection({
                                 <button
                                   type="button"
                                   aria-expanded={!isSessionCollapsed}
-                                  onClick={() => {
+                                  onClick={(e) => {
+                                    e.stopPropagation();
                                     if (suppressSessionClickRef.current) return;
                                     toggleSession(sessionKey);
                                   }}
-                                  className="flex min-w-0 flex-1 items-center gap-1.5 pl-0.5 text-left"
+                                  className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-1.5 pl-0.5 text-left"
                                   title={
                                     isSpecialConversationGroup
                                       ? t('tree.conversationGroupTooltip')
@@ -2338,7 +2578,8 @@ export function HostTreeSection({
                                 <button
                                   type="button"
                                   data-session-no-drag="true"
-                                  onClick={() => {
+                                  onClick={(e) => {
+                                    e.stopPropagation();
                                     setRenameDraft(session.sessionName);
                                     setRenamingSessionKey(sessionKey);
                                   }}
@@ -2354,7 +2595,10 @@ export function HostTreeSection({
                                   type="button"
                                   data-session-no-drag="true"
                                   data-new-window-btn={session.sessionName}
-                                  onClick={() => onNewWindow(hostTree.host.id, session.sessionName)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    onNewWindow(hostTree.host.id, session.sessionName);
+                                  }}
                                   className="flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] opacity-85 transition-colors hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] hover:opacity-100"
                                   title={t('tree.newWindowTitle', { name: session.sessionName })}
                                   aria-label={t('tree.newWindowAria', { name: session.sessionName })}
@@ -2486,12 +2730,23 @@ export function HostTreeSection({
                                             'bg-[var(--bg-accent-tint)] ring-1 ring-[var(--color-accent)]',
                                         )}
                                       >
-                                        <div className="group/win flex min-h-[30px] items-center justify-between gap-1 rounded-md px-1 transition-colors duration-150 hover:bg-[var(--bg-hover)] sm:min-h-[28px]">
+                                        <div
+                                          data-window-header={`${session.sessionName}:${win.windowIndex}`}
+                                          onClick={(e) => {
+                                            const targetEl = e.target as HTMLElement | null;
+                                            if (targetEl?.closest('button, input')) return;
+                                            toggleWindow(winKey);
+                                          }}
+                                          className="group/win flex min-h-[30px] cursor-pointer items-stretch justify-between gap-1 rounded-md px-1 transition-colors duration-150 hover:bg-[var(--bg-hover)] sm:min-h-[28px]"
+                                        >
                                           <button
                                             type="button"
                                             aria-expanded={!isWinCollapsed}
-                                            onClick={() => toggleWindow(winKey)}
-                                            className="flex min-w-0 flex-1 items-center justify-between gap-1.5 py-1 pr-0.5 pl-1 text-left"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              toggleWindow(winKey);
+                                            }}
+                                            className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-1.5 self-stretch py-1 pr-0.5 pl-1 text-left"
                                           >
                                             <span className="flex min-w-0 items-center gap-1.5">
                                               <ChevronRight
@@ -2548,7 +2803,7 @@ export function HostTreeSection({
                                                   win.windowIndex,
                                                 );
                                               }}
-                                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-[var(--text-muted)] opacity-85 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--color-accent)] active:scale-95 sm:h-6 sm:w-6 sm:opacity-45 sm:group-hover/win:opacity-100 sm:focus-visible:opacity-100"
+                                              className="flex h-7 w-7 shrink-0 self-center items-center justify-center rounded text-[var(--text-muted)] opacity-85 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--color-accent)] active:scale-95 sm:h-6 sm:w-6 sm:opacity-45 sm:group-hover/win:opacity-100 sm:focus-visible:opacity-100"
                                               title={t('tree.newPaneTitle', { window: windowDisplay })}
                                               aria-label={t('tree.newPaneAria', { window: windowDisplay })}
                                             >
@@ -2621,7 +2876,7 @@ export function HostTreeSection({
                                           data-archived-drawer-toggle={session.sessionName}
                                           aria-expanded={isDrawerExpanded}
                                           onClick={() => toggleArchivedDrawer(sessionKey)}
-                                          className="flex h-7 w-full items-center justify-between gap-2 rounded-md px-2 text-left text-[11.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]"
+                                          className="flex h-7 w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 text-left text-[11.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]"
                                         >
                                           <span className="flex min-w-0 items-center gap-1.5">
                                             <ChevronRight
@@ -3059,6 +3314,7 @@ function TreePaneRow({
 
 interface SidebarProps {
   attentionItems: AttentionItem[];
+  activeRunningPanes?: PaneInfo[];
   recentCompletedPanes?: PaneInfo[];
   width?: number;
   trees: HostTree[];
@@ -3093,6 +3349,7 @@ interface SidebarProps {
 
 export function Sidebar({
   attentionItems,
+  activeRunningPanes = [],
   recentCompletedPanes = [],
   width,
   trees,
@@ -3280,7 +3537,8 @@ export function Sidebar({
   }, [allSessionsCollapsed, searching, setCollapsedSessions, visibleSessionKeys]);
 
   const effectiveWidth = width ?? 348;
-  const hasQueueContent = attentionItems.length > 0 || recentCompletedPanes.length > 0;
+  const hasQueueContent =
+    attentionItems.length > 0 || activeRunningPanes.length > 0 || recentCompletedPanes.length > 0;
   const queueHeightPct = `${Math.round(queueRatio * 1000) / 10}%`;
 
   return (
@@ -3289,7 +3547,7 @@ export function Sidebar({
       className="flex h-full shrink-0 flex-col"
       style={{ width: `${effectiveWidth}px` }}
     >
-      {/* Framed Panel 1: Priority Attention Queue & Recent Completed */}
+      {/* Framed Panel 1: Priority Attention Queue, Running/Scheduled & Recent Completed */}
       <div
         ref={queuePanelRef}
         data-sidebar-queue-panel="true"
@@ -3301,6 +3559,7 @@ export function Sidebar({
       >
         <PriorityQueueSection
           items={attentionItems}
+          activeRunningPanes={activeRunningPanes}
           recentCompletedPanes={recentCompletedPanes}
           selectedPaneKey={selectedPaneKey}
           showHostTag={selectedHostId === 'all'}
@@ -3310,7 +3569,7 @@ export function Sidebar({
           onMarkAllRead={onMarkAllRead}
           hasUnread={hasUnread}
           compact
-          narrow={effectiveWidth < 305}
+          narrow={effectiveWidth < 335}
         />
       </div>
 

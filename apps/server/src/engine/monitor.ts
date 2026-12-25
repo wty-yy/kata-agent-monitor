@@ -912,6 +912,7 @@ export class MonitorEngine extends EventEmitter {
             hasReplyForLatestPrompt: isRunning
               ? false
               : (agy?.hasReplyForLatestPrompt ?? Boolean(agy?.latestReply)),
+            dispatchedWorkInCurrentTurn: agy?.dispatchedWorkInCurrentTurn ?? false,
             currentProgress: fsess.isWaitingApproval
               ? fsess.approvalSummary
               : isRunning
@@ -1129,6 +1130,12 @@ export class MonitorEngine extends EventEmitter {
                 latestReply: sess.latestReply,
                 latestPrompt: sess.latestPrompt,
                 hasReplyForLatestPrompt: sess.isRunning ? false : sess.hasReplyForLatestPrompt,
+                dispatchedWorkInCurrentTurn:
+                  driver.isLocal &&
+                  (sess.agentKind === 'agy' || sess.agentKind === 'agy2') &&
+                  sess.conversationId
+                    ? (this.agyEnricher.enrich(sess.conversationId, now)?.dispatchedWorkInCurrentTurn ?? false)
+                    : undefined,
                 currentProgress: sess.currentProgress,
                 goalProgress: sess.goalProgress,
                 lastModifiedMs:
@@ -1534,6 +1541,7 @@ export class MonitorEngine extends EventEmitter {
         latestReply: agy.latestReply,
         latestPrompt: agy.latestPrompt,
         hasReplyForLatestPrompt: agy.hasReplyForLatestPrompt,
+        dispatchedWorkInCurrentTurn: agy.dispatchedWorkInCurrentTurn,
         currentProgress: agy.currentProgress,
         goalProgress: agy.goalProgress,
         lastModifiedMs: agy.lastModifiedMs,

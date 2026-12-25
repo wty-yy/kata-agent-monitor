@@ -1042,7 +1042,8 @@ export function OverviewStage({
     };
   }, [activeOnlyPanes, attentionKeys]);
 
-  // Section 3.5: Recent Completed (chronological completed conversations, newest first)
+  // Section 3.5: Recent Completed (chronological completed conversations, newest first;
+  // strictly excludes running, monitoring, Goal/Swarm active, needs_attention, and error panes)
   const recentCompletedPanes = useMemo(() => {
     return activeOnlyPanes
       .filter(
@@ -1050,6 +1051,8 @@ export function OverviewStage({
           !attentionKeys.has(p.key) &&
           !unreadKeys.has(p.key) &&
           !activeKeys.has(p.key) &&
+          !isActivePane(p) &&
+          p.status !== 'needs_attention' &&
           p.status !== 'error' &&
           (p.lastCompletedAt !== null || Boolean(p.latestReply)),
       )

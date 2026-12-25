@@ -38,6 +38,7 @@ export interface NativeEnrichmentSignal {
   latestReply?: LatestReplySummary | null;
   latestPrompt?: string | null;
   hasReplyForLatestPrompt?: boolean;
+  dispatchedWorkInCurrentTurn?: boolean;
   currentProgress?: string | null;
   goalProgress?: GoalProgress | null;
   lastModifiedMs?: number | null;
@@ -431,6 +432,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
         persisted?.lastCompletedAt !== undefined &&
         native?.hasReplyForLatestPrompt === true &&
         Boolean(native?.latestReply) &&
+        native?.dispatchedWorkInCurrentTurn !== true &&
         isFollowUpQuestionPrompt(initialPromptCandidate);
       if (canPreserveMonitoringReplyUnread) {
         unread = true;
@@ -704,6 +706,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
 
   const isNewUserPrompt = promptSigChanged || hasReplyDroppedToFalse;
   const isFollowUpPrompt = isFollowUpQuestionPrompt(nextPrompt);
+  const dispatchedWork = native?.dispatchedWorkInCurrentTurn === true;
 
   let status: PaneActivityStatus = prev.status;
   let statusReason: string | null = prev.statusReason;
@@ -756,10 +759,13 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     statusReason = effectiveAttention.hint;
     if (wasInMonitoringContext && isNewUserPrompt) {
       savedMonitoringReplyUnread = false;
-      if (isFollowUpPrompt) {
-        pendingMonitoringReply = true;
-      }
+      savedUnreadBeforeActive = false;
+      unread = false;
+      pendingMonitoringReply = isFollowUpPrompt && !dispatchedWork;
     } else {
+      if (dispatchedWork) {
+        pendingMonitoringReply = false;
+      }
       savedMonitoringReplyUnread =
         !conversationChanged && (Boolean(prev.monitoringReplyUnread) || savedMonitoringReplyUnread);
     }
@@ -776,10 +782,11 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     if (wasInMonitoringContext && isNewUserPrompt) {
       savedMonitoringReplyUnread = false;
       savedUnreadBeforeActive = false;
-      if (isFollowUpPrompt) {
-        pendingMonitoringReply = true;
-      }
+      pendingMonitoringReply = isFollowUpPrompt && !dispatchedWork;
     } else {
+      if (dispatchedWork) {
+        pendingMonitoringReply = false;
+      }
       savedUnreadBeforeActive = !conversationChanged && (prev.unread || savedUnreadBeforeActive);
       savedMonitoringReplyUnread =
         !conversationChanged && (Boolean(prev.monitoringReplyUnread) || savedMonitoringReplyUnread);
@@ -794,7 +801,8 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
   } else if (isMonitoring) {
     // Active /goal, /schedule, Swarm, or background supervisory task — stay visibly monitoring
     // instead of dropping to idle or spamming fake "completed" alerts between timer wakeups,
-    // while surfacing real follow-up user question replies with dual green+purple unread!
+    // while surfacing real standalone Q&A follow-up replies with dual green+purple unread
+    // (and keeping pure purple monitoring when the turn dispatched new async work).
     status = 'monitoring';
     statusReason = goalProgress?.phaseLabel ?? '持续监督中';
     hadOutputChangeSinceIdle = false;
@@ -805,6 +813,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
         ? native.hasReplyForLatestPrompt === true && Boolean(native.latestReply)
         : Boolean(dedup.candidateReply);
     const shouldEmitFollowUpReply =
+      !dispatchedWork &&
       (pendingMonitoringReply || (wasInMonitoringContext && isNewUserPrompt && isFollowUpPrompt)) &&
       hasMonitoringReply &&
       !dedup.duplicate;
@@ -825,6 +834,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     } else if (
       !conversationChanged &&
       !isNewUserPrompt &&
+      !pendingMonitoringReply &&
       (Boolean(prev.monitoringReplyUnread) || savedMonitoringReplyUnread)
     ) {
       // Preserve unread dual badge across routine Swarm/cron worker ticks until user reads it
@@ -836,8 +846,15 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
         lastActivityAt = now;
       }
     } else {
-      if (wasInMonitoringContext && isNewUserPrompt) {
+      if (dispatchedWork) {
+        pendingMonitoringReply = false;
         savedMonitoringReplyUnread = false;
+        if (isNewUserPrompt) {
+          savedUnreadBeforeActive = false;
+        }
+      } else if (wasInMonitoringContext && isNewUserPrompt) {
+        savedMonitoringReplyUnread = false;
+        savedUnreadBeforeActive = false;
         if (isFollowUpPrompt && !hasMonitoringReply) {
           pendingMonitoringReply = true;
         } else {
@@ -846,11 +863,15 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       } else if (hasMonitoringReply) {
         pendingMonitoringReply = false;
       }
-      savedUnreadBeforeActive = !conversationChanged && (prev.unread || savedUnreadBeforeActive);
+      savedUnreadBeforeActive =
+        !conversationChanged &&
+        !isNewUserPrompt &&
+        !dispatchedWork &&
+        (prev.unread || savedUnreadBeforeActive);
       savedMonitoringReplyUnread = false;
       unread = false;
       monitoringReplyUnread = false;
-      if (incomingHasReply || (!isFollowUpPrompt && currentPromptSig !== null)) {
+      if (dispatchedWork || incomingHasReply || (!isFollowUpPrompt && currentPromptSig !== null)) {
         shouldRecordAnsweredPromptSig = true;
       }
       if (outputChanged || nativeTransitionedToIdle || nativeStepAdvancedWhileIdle) {
@@ -907,10 +928,11 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     if (wasInMonitoringContext && isNewUserPrompt) {
       savedMonitoringReplyUnread = false;
       savedUnreadBeforeActive = false;
-      if (isFollowUpPrompt) {
-        pendingMonitoringReply = true;
-      }
+      pendingMonitoringReply = isFollowUpPrompt && !dispatchedWork;
     } else {
+      if (dispatchedWork) {
+        pendingMonitoringReply = false;
+      }
       savedUnreadBeforeActive = !conversationChanged && (prev.unread || savedUnreadBeforeActive);
       savedMonitoringReplyUnread =
         !conversationChanged && (Boolean(prev.monitoringReplyUnread) || savedMonitoringReplyUnread);

@@ -823,27 +823,16 @@ export function App() {
       p.lastCompletedAt ?? p.latestReply?.capturedAt ?? p.lastActivityAt;
 
     return scopedPanes
-      .filter((p) => {
-        if (p.status === 'running' || p.status === 'needs_attention' || p.status === 'error') {
-          return false;
-        }
-        const isMonitoringOrGoal = p.status === 'monitoring' || Boolean(p.goalProgress?.active);
-        if (isMonitoringOrGoal) {
-          const hasMonitoringReply =
-            Boolean(p.monitoringReplyUnread) ||
-            (p.lastCompletedAt !== null &&
-              p.lastPromptAt != null &&
-              p.lastCompletedAt >= p.lastPromptAt &&
-              p.hasReplyForLatestPrompt === true);
-          if (!hasMonitoringReply) return false;
-        }
-        return (
-          (Boolean(p.monitoringReplyUnread) ||
-            p.lastCompletedAt !== null ||
-            Boolean(p.latestReply)) &&
-          getCompletedAt(p) > 0
-        );
-      })
+      .filter(
+        (p) =>
+          p.status !== 'running' &&
+          p.status !== 'monitoring' &&
+          !p.goalProgress?.active &&
+          p.status !== 'needs_attention' &&
+          p.status !== 'error' &&
+          (p.lastCompletedAt !== null || Boolean(p.latestReply)) &&
+          getCompletedAt(p) > 0,
+      )
       .sort((a, b) => {
         const diff = getCompletedAt(b) - getCompletedAt(a);
         if (diff !== 0) return diff;
@@ -869,6 +858,53 @@ export function App() {
       return true;
     });
   }, [allAttentionQueue, hosts, onlyAgents, searchQuery, selectedHostId]);
+
+  // Tab 1 ("待看"): ONLY items requiring user's eyes right now (needs_attention, unread_completed incl. monitoringReplyUnread, pinned)
+  const scopedReviewQueue = useMemo(
+    () =>
+      scopedAttentionQueue.filter(
+        (item) =>
+          item.bucket === 'needs_attention' ||
+          item.bucket === 'unread_completed' ||
+          item.bucket === 'pinned',
+      ),
+    [scopedAttentionQueue],
+  );
+
+  // Tab 2 ("运行中"): All non-archived running / monitoring / Goal / Swarm / routine schedule panes
+  // Sorted stably: running (0) -> Goal/Swarm monitoring (1) -> routine schedule/cron monitoring (2),
+  // then by (lastPromptAt ?? lastActivityAt) DESC (tie-break key) so cards never jump.
+  const scopedActiveRunningPanes = useMemo(() => {
+    const isRoutineSchedule = (p: PaneInfo): boolean => {
+      const gp = p.goalProgress;
+      if (!gp) return false;
+      if (gp.totalSteps > 0 || gp.steps.length > 0 || gp.mode === 'goal' || gp.mode === 'swarm') {
+        return false;
+      }
+      if (gp.mode === 'schedule') return true;
+      return Boolean(gp.scheduleInfo);
+    };
+    const getTier = (p: PaneInfo): 0 | 1 | 2 => {
+      if (p.status === 'running') return 0;
+      if (isRoutineSchedule(p)) return 2;
+      return 1;
+    };
+
+    return scopedPanes
+      .filter(
+        (p) =>
+          !p.archived &&
+          (p.status === 'running' || p.status === 'monitoring' || Boolean(p.goalProgress?.active)),
+      )
+      .sort((a, b) => {
+        const tierDiff = getTier(a) - getTier(b);
+        if (tierDiff !== 0) return tierDiff;
+        const aTime = a.lastPromptAt ?? a.lastActivityAt;
+        const bTime = b.lastPromptAt ?? b.lastActivityAt;
+        if (bTime !== aTime) return bTime - aTime;
+        return a.key.localeCompare(b.key);
+      });
+  }, [scopedPanes]);
 
   // Priority unread/attention items for "Next Unread" (global + scoped)
   const actionRequiredItems = useMemo(() => {
@@ -1513,7 +1549,8 @@ export function App() {
 
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
                 <PriorityQueueSection
-                  items={scopedAttentionQueue}
+                  items={scopedReviewQueue}
+                  activeRunningPanes={scopedActiveRunningPanes}
                   recentCompletedPanes={scopedRecentCompletedPanes}
                   selectedPaneKey={null}
                   showHostTag={selectedHostId === 'all'}
@@ -1672,7 +1709,8 @@ export function App() {
                 className="h-full shrink-0 overflow-x-hidden"
               >
                 <Sidebar
-                  attentionItems={scopedAttentionQueue}
+                  attentionItems={scopedReviewQueue}
+                  activeRunningPanes={scopedActiveRunningPanes}
                   recentCompletedPanes={scopedRecentCompletedPanes}
                   width={leftSidebarWidth}
                   trees={scopedTrees}
