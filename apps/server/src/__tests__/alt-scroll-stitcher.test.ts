@@ -2426,7 +2426,8 @@ describe('AltScrollStitcher', () => {
     expect(desktopVp.lines[49]).toContain('Reading file...');
 
     // 3. Fresh /clear session with 49 leading blank rows above 'Reading file...':
-    // Leading blank spacer collapses to 0 rows in mobile inline mode (no top blank void!)
+    // Leading blank spacer collapses in scrollableUnits, and bottomChrome docks flush at
+    // the bottom of the 33-row visible window with zero blank void underneath!
     const freshLines: string[] = Array.from({ length: 49 }, () => '');
     freshLines.push(
       '⡇ Reading file...',
@@ -2453,8 +2454,15 @@ describe('AltScrollStitcher', () => {
       chromeMode: 'inline',
       overscanRows: 10,
     });
-    expect(freshMobileVp.lines[10]).toContain('Reading file...');
+    const visibleFresh = freshMobileVp.lines.slice(10, 10 + 33);
+    expect(visibleFresh).toHaveLength(33);
+    expect(visibleFresh[32]).toContain('esc to cancel');
+    const freshReadingIdx = visibleFresh.findIndex((l) => l.includes('Reading file...'));
+    expect(freshReadingIdx).toBeGreaterThan(0);
     expect(freshMobileVp.cursorInViewport).toBe(true);
+    expect(freshMobileVp.lines[freshMobileVp.cursorViewportRow]).toContain('>');
+    expect(freshMobileVp.visualRowMap[freshMobileVp.cursorViewportRow].logicalLine).toBe(52);
+    expect(freshMobileVp.maxTopVisualRow).toBe(0);
 
     // 4. Non-composer alt-screen app (bottomUnits.length === 0, e.g. vim/custom TUI): untouched!
     const vimLines: string[] = [
@@ -2487,6 +2495,154 @@ describe('AltScrollStitcher', () => {
     });
     expect(vimVp.lines).toHaveLength(10);
     expect(vimVp.lines[6]).toBe('line 7');
+  });
+
+  it('bottom-docks bottomChrome on underfilled mobile inline viewports (106x18 short split pane) with zero trailing blank void and seamless upward history stitching', () => {
+    const W = 106;
+    const H = 18;
+    const DIV = '─'.repeat(W);
+    const makeBottom = () => [
+      DIV,
+      '> ',
+      DIV,
+      '  ● Swarm(Mobile layout polish)  Running · 4 agents · alt+s board',
+      DIV,
+      `-- INSERT --   ? for shortcuts${' '.repeat(W - 49)}Gemini Neon · xhigh`,
+    ];
+
+    // 18-row split pane: 12 body rows + 6 bottomChrome rows (rows 12..17, cursor at row 13 col 2)
+    const initialBody: string[] = [
+      '  ● Ran verification on sidebar tab switcher',
+      '    • clientHeight === scrollHeight (24px === 24px)',
+      '    • overflow-y: hidden + .no-scrollbar verified',
+      '',
+      '  ● Next: inspect short split pane underfill on mobile',
+      '    • host:7.4 is 106x18 alt-screen',
+      '    • mobile viewport is 35 visible rows at 12px',
+      '    • bottomChrome must dock flush at visible row 34',
+      '    • zero blank void below Gemini Neon · xhigh',
+      '',
+      '  Ready for review.',
+      '',
+    ];
+    expect(initialBody).toHaveLength(12);
+    const initialFrame = [...initialBody, ...makeBottom()];
+    expect(initialFrame).toHaveLength(H);
+
+    const stitcher = new AltScrollStitcher();
+    stitcher.ingestFrame({
+      paneKey: 'host::%74',
+      width: W,
+      height: H,
+      lines: initialFrame,
+      cursorX: 2,
+      cursorY: 13,
+      cursorVisible: true,
+      alternateOn: true,
+    });
+
+    // Render into a 35-row mobile inline viewport with overscanRows=10 (term.rows = 55)
+    const vp = stitcher.renderViewport({
+      viewportRows: 35,
+      wrapCols: 50,
+      chromeMode: 'inline',
+      overscanRows: 10,
+    });
+
+    expect(vp.effectiveChromeMode).toBe('inline');
+    expect(vp.lines).toHaveLength(55); // 10 top overscan + 35 visible + 10 bottom overscan
+    const visible = vp.lines.slice(10, 10 + 35);
+    expect(visible).toHaveLength(35);
+
+    // Body starts cleanly at visible row 0
+    expect(visible[0]).toContain('Ran verification on sidebar tab switcher');
+
+    // Bottom status bar wraps cleanly onto visible rows 33..34 ('-- INSERT --' then 'Gemini Neon · xhigh'),
+    // flush at visible row 34 with 0 trailing blank rows below it!
+    expect(visible[33]).toContain('-- INSERT --');
+    expect(visible[34]).toContain('Gemini Neon · xhigh');
+
+    // Cursor sits inside the bottom-docked '> ' composer row with exact logicalLine mapping
+    expect(vp.cursorInViewport).toBe(true);
+    expect(vp.cursorVisible).toBe(true);
+    expect(vp.cursorViewportRow).toBeGreaterThanOrEqual(10);
+    expect(vp.cursorViewportRow).toBeLessThan(10 + 35);
+    expect(vp.lines[vp.cursorViewportRow]).toContain('>');
+    expect(vp.visualRowMap[vp.cursorViewportRow].logicalLine).toBe(13);
+
+    // Scroll metadata stays unpadded so upward swipe immediately triggers remote wheel-UP
+    expect(vp.maxTopVisualRow).toBe(0);
+    expect(vp.edgePrefetch.rowsAboveViewport).toBe(0);
+    expect(vp.edgePrefetch.rowsBelowViewport).toBe(0);
+
+    // Same bottom-docking holds when overscanRows === 0
+    const vpNoOverscan = stitcher.renderViewport({
+      viewportRows: 35,
+      wrapCols: 50,
+      chromeMode: 'inline',
+      overscanRows: 0,
+    });
+    expect(vpNoOverscan.lines).toHaveLength(35);
+    expect(vpNoOverscan.lines[0]).toContain('Ran verification on sidebar tab switcher');
+    expect(vpNoOverscan.lines[33]).toContain('-- INSERT --');
+    expect(vpNoOverscan.lines[34]).toContain('Gemini Neon · xhigh');
+    expect(vpNoOverscan.cursorInViewport).toBe(true);
+    expect(vpNoOverscan.lines[vpNoOverscan.cursorViewportRow]).toContain('>');
+
+    // Now simulate scrolling UP to stitch 25 older history lines in chunks (5 rows per step × 5 steps),
+    // verifying bottomChrome stays anchored cleanly as padCount shrinks down to 0
+    const olderHistory = Array.from(
+      { length: 25 },
+      (_, i) => `  history-line-${String(i + 1).padStart(2, '0')}: prior context detail`
+    );
+    const fullHistory = [...olderHistory, ...initialBody];
+    // Slide remote 12-row body window upward from start=25 to start=0 in 5-row steps
+    for (let start = 20; start >= 0; start -= 5) {
+      const windowBody = fullHistory.slice(start, start + 12);
+      const res = stitcher.ingestFrame({
+        paneKey: 'host::%74',
+        width: W,
+        height: H,
+        lines: [...windowBody, ...makeBottom()],
+        cursorX: 2,
+        cursorY: 13,
+        cursorVisible: true,
+        alternateOn: true,
+      });
+      expect(res.outcome).toBe('scrolled_up');
+    }
+
+    // Slide smoothly back down to live bottom (preserving all 25 stitched older history lines)
+    for (let start = 5; start <= 25; start += 5) {
+      const windowBody = fullHistory.slice(start, start + 12);
+      const res = stitcher.ingestFrame({
+        paneKey: 'host::%74',
+        width: W,
+        height: H,
+        lines: [...windowBody, ...makeBottom()],
+        cursorX: 2,
+        cursorY: 13,
+        cursorVisible: true,
+        alternateOn: true,
+      });
+      expect(res.outcome).toBe('scrolled_down');
+    }
+
+    // After stitching 25 older lines, totalScrollableRows > 35 (padCount drops to 0)
+    // and bottomChrome remains flush at visible rows 33..34 with zero jump!
+    const vpAfterHistory = stitcher.renderViewport({
+      viewportRows: 35,
+      wrapCols: 50,
+      chromeMode: 'inline',
+      overscanRows: 10,
+    });
+    expect(vpAfterHistory.totalScrollableRows).toBeGreaterThan(35);
+    expect(vpAfterHistory.maxTopVisualRow).toBeGreaterThan(0);
+    const visibleAfter = vpAfterHistory.lines.slice(10, 10 + 35);
+    expect(visibleAfter[33]).toContain('-- INSERT --');
+    expect(visibleAfter[34]).toContain('Gemini Neon · xhigh');
+    expect(vpAfterHistory.cursorInViewport).toBe(true);
+    expect(vpAfterHistory.lines[vpAfterHistory.cursorViewportRow]).toContain('>');
   });
 
   it('leaves zero residual /usage modal lines after Esc across 108x28 (%13 layout), 213x56, scrolled /usage, and /model /help /agents /mcp / alt+s Swarm modals', () => {

@@ -4203,6 +4203,36 @@ export class AltScrollStitcher {
         ? Math.max(0, Math.min(16, Math.floor(requestedOverscanRows)))
         : 0;
 
+    let effectiveMiddleUnits = middleUnits;
+    if (
+      layout.effectiveMode === 'inline' &&
+      middleUnits.length < scrollableViewportRows &&
+      layout.bottomUnits.length > 0 &&
+      topVisualRow === 0 &&
+      sliceEnd === layout.scrollableUnits.length &&
+      middleUnits.length >= layout.bottomUnits.length
+    ) {
+      const headCount = middleUnits.length - layout.bottomUnits.length;
+      const padCount = scrollableViewportRows - middleUnits.length;
+      const padLogicalLine = Math.max(0, this.prevBodyBottom);
+      const padUnits: VisualUnit[] = [];
+      for (let p = 0; p < padCount; p++) {
+        padUnits.push({
+          lineId: -9800 - p,
+          subRow: 0,
+          text: '',
+          mapping: { logicalLine: padLogicalLine, colOffset: 0 },
+          sourceKind: 'body',
+          sourceIdx: -1,
+        });
+      }
+      effectiveMiddleUnits = [
+        ...middleUnits.slice(0, headCount),
+        ...padUnits,
+        ...middleUnits.slice(headCount),
+      ];
+    }
+
     let displayUnits: VisualUnit[];
     if (layout.effectiveMode === 'pinned') {
       if (
@@ -4244,8 +4274,8 @@ export class AltScrollStitcher {
           });
         }
       }
-      for (let i = 0; i < middleUnits.length; i++) {
-        displayUnits.push(middleUnits[i]);
+      for (let i = 0; i < effectiveMiddleUnits.length; i++) {
+        displayUnits.push(effectiveMiddleUnits[i]);
       }
       for (let j = 0; j < overscan; j++) {
         const idx = sliceEnd + j;
@@ -4263,14 +4293,14 @@ export class AltScrollStitcher {
         }
       }
     } else {
-      displayUnits = middleUnits;
+      displayUnits = effectiveMiddleUnits;
     }
 
     const cursorInfo = this.locateCursorInUnits(displayUnits, layout.wrapCols);
     const cursorInVisibleWindow =
       cursorInfo.inViewport &&
       (overscan === 0 ||
-        (cursorInfo.row >= overscan && cursorInfo.row < overscan + middleUnits.length));
+        (cursorInfo.row >= overscan && cursorInfo.row < overscan + effectiveMiddleUnits.length));
     const rowsAboveViewport = topVisualRow;
     const rowsBelowViewport = Math.max(0, maxTop - topVisualRow);
     const remoteScrolledUp = this.isRemoteScrolledUp();
