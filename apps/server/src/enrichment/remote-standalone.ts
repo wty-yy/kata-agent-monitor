@@ -64,6 +64,7 @@ export interface RemoteStandaloneRawCandidate {
     goalTitle?: string | null;
     schedule?: { dur?: unknown; cron?: unknown; prompt?: string; createdAt?: string } | null;
     hasRunningBg?: boolean;
+    dispatchedWorkInCurrentTurn?: boolean;
     hasCleanFinalReply?: boolean;
     swarmConcluded?: boolean;
     waitingForUser?: boolean;
@@ -382,6 +383,8 @@ export function parseRemoteStandaloneScanOutput(
     let latestPrompt: string | null = null;
     let latestReply: LatestReplySummary | null = null;
     let hasReplyForLatestPrompt = false;
+    let dispatchedWorkInCurrentTurn: boolean | undefined;
+    let swarmConcluded: boolean | undefined;
     let currentProgress: string | null = null;
     let goalProgress: GoalProgress | null = null;
     let stepCount: number | null = null;
@@ -556,6 +559,8 @@ export function parseRemoteStandaloneScanOutput(
         typeof rec.hasReplyForLatestPrompt === 'boolean'
           ? rec.hasReplyForLatestPrompt
           : latestReply !== null;
+      dispatchedWorkInCurrentTurn = Boolean(rec.dispatchedWorkInCurrentTurn);
+      swarmConcluded = Boolean(rec.swarmConcluded);
 
       const toolProgress = rec.latestTool?.name
         ? formatToolCallProgress(rec.latestTool.name, rec.latestTool.args ?? null)
@@ -717,6 +722,8 @@ export function parseRemoteStandaloneScanOutput(
       latestPrompt,
       latestReply,
       hasReplyForLatestPrompt,
+      ...(dispatchedWorkInCurrentTurn !== undefined ? { dispatchedWorkInCurrentTurn } : {}),
+      ...(swarmConcluded !== undefined ? { swarmConcluded } : {}),
       currentProgress,
       goalProgress,
       stepCount,
@@ -897,8 +904,10 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   'PTS_RE = re.compile(r"^/dev/(pts/\\d+|tty\\d+)$")',
   'ENV_KEYS = {"TERM_PROGRAM","VSCODE_IPC_HOOK_CLI","VSCODE_GIT_ASKPASS_NODE","SSH_TTY","SSH_CONNECTION","STY","KITTY_WINDOW_ID","GNOME_TERMINAL_SCREEN","GNOME_TERMINAL_SERVICE","WEZTERM_PANE","ALACRITTY_SOCKET","KONSOLE_VERSION","TMUX","HOME"}',
   'SWARM_TOOLS = {"swarm","swarm_wait","post_message","read_board"}',
+  'SWARM_NON_DISPATCH_ACTIONS = {"status","models","kill","title"}',
+  'WORK_DISPATCH_TOOLS = {"invoke_subagent","run_workflow","schedule","start_feishu_goal","send_message"}',
   'WAITING_TOOLS = {"ask_question","ask_user","ask_user_question","request_user_input","notify_user"}',
-  'DONE_RE = re.compile(r"^(?:@[a-z0-9_-]+\\s+)*\\[done\\](?:\\s|$)", re.I)',
+  'DONE_RE = re.compile(r"^(?:@all\\s+)?\\[done\\](?:\\s|$)", re.I)',
   'SYS_ONLY_RE = re.compile(r"<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|<environment_context>|<INSTRUCTIONS>|<local-command-caveat>|^#\\s*AGENTS\\.md\\s+instructions|^The following is a <SYSTEM_MESSAGE>|^\\[Message\\]\\s+timestamp=|^\\[board\\]\\s+", re.I)',
   'def clean_line(s, mx=180):',
   '  s = re.sub(r"</?USER_REQUEST>", "", s, flags=re.I)',
@@ -959,7 +968,7 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   '  return best',
   'def enrich_agy(cid):',
   '  s = query_agy_sum(cid)',
-  '  item = {"conversationId": cid, "title": s[0] if s else None, "status": s[2] if s else "", "notFullyIdle": bool(s[3]) if s else False, "stepCount": int(s[4]) if s else 0, "lastModified": s[5] if s else None, "lastUserInput": s[6] if s else None, "steps": [], "isGoal": False, "goalTitle": None, "schedule": None, "hasRunningBg": False, "hasCleanFinalReply": False, "swarmConcluded": False, "waitingForUser": False, "promptHint": None, "latestReply": None, "latestPrompt": None, "latestPromptAt": None, "hasReplyForLatestPrompt": False, "latestTool": None, "latestThought": None, "swarm": None, "transcriptPath": None}',
+  '  item = {"conversationId": cid, "title": s[0] if s else None, "status": s[2] if s else "", "notFullyIdle": bool(s[3]) if s else False, "stepCount": int(s[4]) if s else 0, "lastModified": s[5] if s else None, "lastUserInput": s[6] if s else None, "steps": [], "isGoal": False, "goalTitle": None, "schedule": None, "hasRunningBg": False, "dispatchedWorkInCurrentTurn": False, "hasCleanFinalReply": False, "swarmConcluded": False, "waitingForUser": False, "promptHint": None, "latestReply": None, "latestPrompt": None, "latestPromptAt": None, "hasReplyForLatestPrompt": False, "latestTool": None, "latestThought": None, "swarm": None, "transcriptPath": None}',
   '  bdir = None; best_m = -1.0',
   '  for bd in agy_base_dirs:',
   '    cand = os.path.join(bd, "brain", cid)',
@@ -1032,14 +1041,28 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   '        scan_start = max(0, uidx if uidx >= 0 else len(ents)-60)',
   '        for idx in range(scan_start, len(ents)):',
   '          e = ents[idx]',
-  '          if e.get("type") == "PLANNER_RESPONSE":',
+  '          etp = str(e.get("type") or "").upper()',
+  '          esrc = str(e.get("source") or "").upper()',
+  '          if (etp in ("PLANNER_RESPONSE","ASSISTANT","ASSISTANT_RESPONSE") or (not etp and esrc == "ASSISTANT")) and isinstance(e.get("tool_calls"), list):',
   '            for tc in (e.get("tool_calls") or []):',
+  '              if not isinstance(tc, dict): continue',
   '              nm = tc.get("name")',
-  '              if nm in SWARM_TOOLS: has_swarm_turn = True',
+  '              nm_low = str(nm or "").strip().lower()',
   '              args = tc.get("args") or tc.get("arguments") or {}',
   '              if isinstance(args, str):',
   '                try: args = json.loads(args)',
   '                except Exception: args = {}',
+  '              if idx > uidx:',
+  '                if nm_low == "post_message":',
+  '                  pm_txt = str((args.get("text") or args.get("Text") or "") if isinstance(args, dict) else "").strip().strip(\'"\')',
+  '                  if DONE_RE.match(pm_txt): item["dispatchedWorkInCurrentTurn"] = False',
+  '                  else: item["dispatchedWorkInCurrentTurn"] = True',
+  '                elif nm_low in WORK_DISPATCH_TOOLS: item["dispatchedWorkInCurrentTurn"] = True',
+  '                elif nm_low == "swarm":',
+  '                  act = str((args.get("action") or args.get("Action") or "") if isinstance(args, dict) else "").strip().strip(\'"\').lower()',
+  '                  if act not in SWARM_NON_DISPATCH_ACTIONS: item["dispatchedWorkInCurrentTurn"] = True',
+  '              if e.get("type") != "PLANNER_RESPONSE": continue',
+  '              if nm in SWARM_TOOLS: has_swarm_turn = True',
   '              if nm == "update_steps" and isinstance(args, dict) and "steps" in args:',
   '                st = args["steps"]',
   '                if isinstance(st, str):',
@@ -1068,8 +1091,10 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   '      ms = [(k, v) for k, v in (mj.get("members") or {}).items() if v.get("role") != "coordinator" and k != "coordinator"]',
   '      live = [(k, v) for k, v in ms if not v.get("killed") and str(v.get("phase","")).upper() != "KILLED"]',
   '      live_nm = [(k, v) for k, v in live if k != "monitor"]',
-  '      db_checked = working_all = working_nm = 0',
+  '      killed_nm = sum(1 for k, v in ms if k != "monitor" and (v.get("killed") or str(v.get("phase","")).upper() == "KILLED"))',
+  '      db_checked = working_all = working_nm = wm_working_nm = 0',
   '      for k, v in live:',
+  '        if k != "monitor" and str(v.get("wake_mode") or "").strip().lower() == "working": wm_working_nm += 1',
   '        wcid = str(v.get("conversation_id") or "").strip()',
   '        if not wcid: continue',
   '        ws = query_agy_sum(wcid)',
@@ -1086,7 +1111,7 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   '          blines = [l for l in open(bp, encoding="utf-8", errors="ignore") if l.strip()]',
   '          post_cnt = len(blines)',
   '          rec = []',
-  '          for l in blines[-12:]:',
+  '          for l in blines[-32:]:',
   '            try: rec.append(json.loads(l))',
   '            except Exception: pass',
   '          cidx = -1',
@@ -1102,11 +1127,15 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   '      engaged = item["notFullyIdle"] or (item["status"] == "CASCADE_RUN_STATUS_RUNNING" and has_swarm_turn)',
   '      now_t = time.time()',
   '      sact = False',
-  '      if len(live_nm) > 0:',
-  '        if db_checked > 0: sact = (working_nm > 0) or (not concluded and bmt is not None and (now_t - bmt) <= 120 and engaged)',
-  '        else: sact = (not concluded and bmt is not None and (now_t - bmt) <= 900 and engaged)',
-  '        if sact: item["swarm"] = {"title": title or "Swarm", "activeWorkers": working_all if working_all > 0 else len(live_nm), "totalWorkers": len(live) if len(live) > 0 else len(ms), "postCount": post_cnt}',
-  '      item["swarmConcluded"] = bool(concluded and not sact)',
+  '      if len(live_nm) > 0 and not concluded:',
+  '        wm_act = (wm_working_nm > 0) and engaged',
+  '        if db_checked > 0: sact = (working_nm > 0) or wm_act or (bmt is not None and (now_t - bmt) <= 600 and engaged)',
+  '        else: sact = wm_act or (bmt is not None and (now_t - bmt) <= 900 and engaged)',
+  '        if sact:',
+  '          eff_w = max(working_all, wm_working_nm)',
+  '          item["swarm"] = {"title": title or "Swarm", "activeWorkers": eff_w if eff_w > 0 else len(live_nm), "totalWorkers": len(live) if len(live) > 0 else len(ms), "postCount": post_cnt}',
+  '      all_nm_killed = (killed_nm > 0 and len(live_nm) == 0)',
+  '      item["swarmConcluded"] = bool((concluded or all_nm_killed) and not sact)',
   '    except Exception: pass',
   '  return item',
   'claimed_files = set()',

@@ -296,6 +296,7 @@ interface ParsedLiveFooter {
   scheduleInfo: GoalProgress['scheduleInfo'];
   bgTaskHint: string | null;
   agentLineCount: number;
+  monitorAgentLineCount: number;
   hasSwarmWorkerAgent: boolean;
   firstAgentHint: string | null;
   footerTaskCount: number;
@@ -376,6 +377,7 @@ function parseLiveFooter(plain: string): ParsedLiveFooter {
   let scheduleInfo: GoalProgress['scheduleInfo'] = null;
   let bgTaskHint: string | null = null;
   let agentLineCount = 0;
+  let monitorAgentLineCount = 0;
   let hiddenMoreCount = 0;
   let hasSwarmWorkerAgent = false;
   let firstAgentHint: string | null = null;
@@ -432,10 +434,17 @@ function parseLiveFooter(plain: string): ParsedLiveFooter {
 
     // 3. Active subagent / Swarm worker line:
     //    `● Agent(worker: Swarm Worker (monitoring-state-fixer))  Inspect ... · 12s`
+    //    Ignore the Swarm stall-monitor (`Swarm Worker (monitor)`), which briefly wakes up
+    //    after coordinator posts `[done]` to cancel its stall timer and is NOT active user work.
     const agentMatch = line.match(/^●\s*Agent\((.+)/);
     if (agentMatch) {
+      const agentDesc = agentMatch[1];
+      if (/\bswarm\s+worker\s*\(\s*monitor\s*\)|^worker:\s*monitor\b/i.test(agentDesc)) {
+        monitorAgentLineCount += 1;
+        continue;
+      }
       agentLineCount += 1;
-      if (/swarm\s+worker|worker:/i.test(agentMatch[1])) {
+      if (/swarm\s+worker|worker:/i.test(agentDesc)) {
         hasSwarmWorkerAgent = true;
       }
       if (!firstAgentHint) {
@@ -469,16 +478,33 @@ function parseLiveFooter(plain: string): ParsedLiveFooter {
     agentLineCount += hiddenMoreCount;
   }
 
+  let effectiveFooterSubagentCount = Math.max(0, footerSubagentCount - monitorAgentLineCount);
+  if (swarmBanner?.isDone && agentLineCount === 0 && effectiveFooterSubagentCount === 1) {
+    // Compact terminals may hide the `● Agent(worker: Swarm Worker (monitor))` row while
+    // `Swarm(...) Done` is displayed and the unkilled `monitor` briefly cancels its stall timer.
+    effectiveFooterSubagentCount = 0;
+  }
+
   return {
     swarmBanner,
     scheduleInfo,
     bgTaskHint,
     agentLineCount,
+    monitorAgentLineCount,
     hasSwarmWorkerAgent,
     firstAgentHint,
     footerTaskCount,
-    footerSubagentCount,
+    footerSubagentCount: effectiveFooterSubagentCount,
   };
+}
+
+/**
+ * Returns true when the live TUI footer below the bottom prompt bar explicitly displays
+ * a concluded Swarm banner (`● Swarm(...) Done · ...` or `[done]`).
+ */
+export function isTerminalSwarmBannerDone(plain: string): boolean {
+  if (!plain) return false;
+  return Boolean(parseLiveFooter(plain).swarmBanner?.isDone);
 }
 
 /**

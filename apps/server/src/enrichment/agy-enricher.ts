@@ -38,6 +38,7 @@ export interface AgyEnrichment {
   latestPrompt: string | null;
   hasReplyForLatestPrompt: boolean;
   dispatchedWorkInCurrentTurn?: boolean;
+  swarmConcluded?: boolean;
   currentProgress: string | null;
   goalProgress: GoalProgress | null;
 }
@@ -129,10 +130,9 @@ const SWARM_TOOL_NAMES = new Set([
   'read_board',
 ]);
 
-const SWARM_READONLY_ACTIONS = new Set(['status', 'models']);
+const SWARM_NON_DISPATCH_ACTIONS = new Set(['status', 'models', 'kill', 'title']);
 
 const WORK_DISPATCH_TOOL_NAMES = new Set([
-  'post_message',
   'invoke_subagent',
   'run_workflow',
   'schedule',
@@ -140,7 +140,7 @@ const WORK_DISPATCH_TOOL_NAMES = new Set([
   'send_message',
 ]);
 
-const SWARM_DONE_PREFIX_RE = /^(?:@[a-z0-9_-]+\s+)*\[done\](?:\s|$)/i;
+const COORDINATOR_DONE_POST_RE = /^(?:@all\s+)?\[done\](?:\s|$)/i;
 
 const VALID_STEP_STATUSES = new Set<GoalStepStatus>([
   'pending',
@@ -566,16 +566,27 @@ function isAssistantEntry(entry: TranscriptEntry): boolean {
   );
 }
 
+function isCoordinatorDonePostCall(tc: TranscriptToolCall): boolean {
+  const name = typeof tc.name === 'string' ? tc.name.trim().toLowerCase() : '';
+  if (name !== 'post_message') return false;
+  const args = parseToolArgs(tc);
+  const text = unquoteJsonString(args?.text ?? args?.Text) ?? '';
+  return COORDINATOR_DONE_POST_RE.test(text);
+}
+
 function isWorkDispatchingToolCall(tc: TranscriptToolCall): boolean {
   const name = typeof tc.name === 'string' ? tc.name.trim().toLowerCase() : '';
   if (!name) return false;
+  if (name === 'post_message') {
+    return !isCoordinatorDonePostCall(tc);
+  }
   if (WORK_DISPATCH_TOOL_NAMES.has(name)) {
     return true;
   }
   if (name === 'swarm') {
     const args = parseToolArgs(tc);
     const action = unquoteJsonString(args?.action ?? args?.Action)?.toLowerCase() ?? '';
-    return !SWARM_READONLY_ACTIONS.has(action);
+    return !SWARM_NON_DISPATCH_ACTIONS.has(action);
   }
   if (name === 'update_steps') {
     const args = parseToolArgs(tc);
@@ -1029,6 +1040,7 @@ interface SwarmSnapshotInfo {
   title: string;
   liveWorkers: number;
   liveNonMonitorWorkers: number;
+  killedNonMonitorWorkers: number;
   totalWorkers: number;
   workingWorkers: number;
   workingNonMonitorWorkers: number;
@@ -1063,7 +1075,7 @@ function parseBoardSummary(boardPath: string): {
     const postCount = nonEmptyLines.length;
 
     const recentPosts: BoardPostEntry[] = [];
-    for (const line of nonEmptyLines.slice(-12)) {
+    for (const line of nonEmptyLines.slice(-32)) {
       try {
         const parsed = JSON.parse(line) as BoardPostEntry;
         if (parsed && typeof parsed === 'object') {
@@ -1080,7 +1092,7 @@ function parseBoardSummary(boardPath: string): {
       if (recentPosts[i].agent === 'coordinator') {
         lastCoordIdx = i;
         const text = typeof recentPosts[i].text === 'string' ? recentPosts[i].text!.trim() : '';
-        if (recentPosts[i].kind !== 'brief' && SWARM_DONE_PREFIX_RE.test(text)) {
+        if (recentPosts[i].kind !== 'brief' && COORDINATOR_DONE_POST_RE.test(text)) {
           concludedByCoordinator = true;
         }
         break;
@@ -1144,6 +1156,7 @@ function readSwarmInfo(
     let totalWorkers = 0;
     let liveWorkers = 0;
     let liveNonMonitorWorkers = 0;
+    let killedNonMonitorWorkers = 0;
     let workingWorkers = 0;
     let workingNonMonitorWorkers = 0;
     let workingByWakeModeNonMonitorWorkers = 0;
@@ -1153,11 +1166,14 @@ function readSwarmInfo(
     for (const [memberName, m] of Object.entries(membersRaw.members ?? {})) {
       if (m.role === 'coordinator' || memberName === 'coordinator') continue;
       totalWorkers++;
+      const isMonitor = memberName === 'monitor';
       const isLive = !m.killed && String(m.phase ?? '').toUpperCase() !== 'KILLED';
-      if (!isLive) continue;
+      if (!isLive) {
+        if (!isMonitor) killedNonMonitorWorkers++;
+        continue;
+      }
 
       liveWorkers++;
-      const isMonitor = memberName === 'monitor';
       if (!isMonitor) {
         liveNonMonitorWorkers++;
         if (String(m.wake_mode ?? '').trim().toLowerCase() === 'working') {
@@ -1200,6 +1216,7 @@ function readSwarmInfo(
       title: title || 'Swarm',
       liveWorkers,
       liveNonMonitorWorkers,
+      killedNonMonitorWorkers,
       totalWorkers,
       workingWorkers,
       workingNonMonitorWorkers,
@@ -1650,8 +1667,12 @@ export class AgyEnricher {
         if (isAssistantEntry(entry) && Array.isArray(entry.tool_calls)) {
           for (const tc of entry.tool_calls) {
             if (!tc?.name) continue;
-            if (i > lastRealUserIdx && isWorkDispatchingToolCall(tc)) {
-              dispatchedWorkInCurrentTurn = true;
+            if (i > lastRealUserIdx) {
+              if (isCoordinatorDonePostCall(tc)) {
+                dispatchedWorkInCurrentTurn = false;
+              } else if (isWorkDispatchingToolCall(tc)) {
+                dispatchedWorkInCurrentTurn = true;
+              }
             }
             if (entry.type !== 'PLANNER_RESPONSE') continue;
             if (SWARM_TOOL_NAMES.has(tc.name)) {
@@ -1910,9 +1931,10 @@ export class AgyEnricher {
       const isRecentlyUpdated = freshTimestamp > 0 && now - freshTimestamp <= FRESH_BACKGROUND_WINDOW_MS;
 
       // Determine whether a Swarm is genuinely active right now:
-      // NEVER treat parked/unkilled historical workers or members.json mtime alone as active!
+      // NEVER treat parked/unkilled historical workers, members.json mtime alone, or
+      // post-[done] stale wake_mode / 10m board grace as active!
       let swarmActive = false;
-      if (swarm && swarm.liveNonMonitorWorkers > 0) {
+      if (swarm && swarm.liveNonMonitorWorkers > 0 && !swarm.concludedByCoordinator) {
         const boardRecentForHandoff =
           swarm.boardMtimeMs !== null && now - swarm.boardMtimeMs <= 10 * 60 * 1000;
         const workerRecentForHandoff =
@@ -1930,14 +1952,11 @@ export class AgyEnricher {
           swarmActive =
             swarm.workingNonMonitorWorkers > 0 ||
             workingByWakeMode ||
-            (!swarm.concludedByCoordinator &&
-              coordinatorEngagedInSwarm &&
-              (boardRecentForHandoff || workerRecentForHandoff));
+            (coordinatorEngagedInSwarm && (boardRecentForHandoff || workerRecentForHandoff));
         } else {
           // Fallback when worker rows are absent: require unconcluded fresh board.jsonl (or wake_mode) AND active coordinator
           swarmActive =
-            workingByWakeMode ||
-            (!swarm.concludedByCoordinator && boardFreshFallback && coordinatorEngagedInSwarm);
+            workingByWakeMode || (boardFreshFallback && coordinatorEngagedInSwarm);
         }
       }
 
@@ -1955,12 +1974,17 @@ export class AgyEnricher {
           : swarm.totalWorkers
         : 0;
 
-      // A concluded Swarm's unkilled `monitor` worker briefly wakes up 5-90s after `[done]` to
-      // cancel its stall timer, temporarily setting `not_fully_idle = 1` on the parent conversation.
-      // Likewise, `agy` may lag slightly clearing `not_fully_idle` after a clean final reply.
-      // Do NOT let those post-completion `not_fully_idle` artifacts flip the pane back into
-      // `isMonitoring = true` and wipe its unread completion alert!
-      const swarmConcluded = Boolean(swarm?.concludedByCoordinator && !swarmActive);
+      // A concluded Swarm's unkilled `monitor` worker briefly wakes up 5-90s after `[done]` (or
+      // after all non-monitor workers are killed) to cancel its stall timer, temporarily setting
+      // `not_fully_idle = 1` on the parent conversation. Likewise, `agy` may lag slightly clearing
+      // `not_fully_idle` after a clean final reply. Do NOT let those post-completion `not_fully_idle`
+      // artifacts flip the pane back into `isMonitoring = true` and wipe its unread completion alert!
+      const allNonMonitorWorkersKilled = Boolean(
+        swarm && swarm.killedNonMonitorWorkers > 0 && swarm.liveNonMonitorWorkers === 0
+      );
+      const swarmConcluded = Boolean(
+        swarm && (swarm.concludedByCoordinator || allNonMonitorWorkersKilled) && !swarmActive
+      );
       const allowNotFullyIdleFallback = !swarmConcluded && !transcript.hasCleanFinalReply;
 
       const backgroundActive =
@@ -2111,6 +2135,7 @@ export class AgyEnricher {
         latestPrompt: transcript.latestPrompt,
         hasReplyForLatestPrompt: transcript.hasReplyForLatestPrompt,
         dispatchedWorkInCurrentTurn: transcript.dispatchedWorkInCurrentTurn,
+        swarmConcluded,
         currentProgress,
         goalProgress,
       };

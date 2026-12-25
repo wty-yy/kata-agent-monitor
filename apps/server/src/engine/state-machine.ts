@@ -25,6 +25,7 @@ import {
   extractTerminalLiveFooterActivity,
   extractTerminalPromptAndProgress,
   extractTerminalReply,
+  isTerminalSwarmBannerDone,
   isTerminalTranscriptBrowsing,
 } from '../enrichment/terminal-cleaner.js';
 
@@ -40,6 +41,7 @@ export interface NativeEnrichmentSignal {
   latestPrompt?: string | null;
   hasReplyForLatestPrompt?: boolean;
   dispatchedWorkInCurrentTurn?: boolean;
+  swarmConcluded?: boolean;
   currentProgress?: string | null;
   goalProgress?: GoalProgress | null;
   lastModifiedMs?: number | null;
@@ -88,6 +90,12 @@ export interface PaneRuntimeState {
    * preventing routine Swarm/cron wakeups on the same prompt from re-emitting completion events.
    */
   lastAnsweredPromptSig?: string | null;
+  /**
+   * True while this pane was actively running a Swarm in the current turn, so if the Swarm
+   * concludes while a separate background schedule/timer keeps `isMonitoring = true`, we still
+   * surface the Swarm's final completion reply into `待看` (monitoringReplyUnread).
+   */
+  wasInSwarm?: boolean;
   pinned: boolean;
   customAlias: string | null;
   lastCompletedAt: number | null;
@@ -304,7 +312,8 @@ function resolvePromptAndProgress(opts: {
 
 function mergeNativeAndLiveFooterGoal(
   native: NativeEnrichmentSignal,
-  liveFooterGoal: GoalProgress | null
+  liveFooterGoal: GoalProgress | null,
+  swarmBannerDone: boolean
 ): { goalProgress: GoalProgress | null; isMonitoring: boolean } {
   const nativeMonitoring = Boolean(native.isMonitoring || native.goalProgress?.active);
   const footerActive = Boolean(liveFooterGoal?.active);
@@ -312,6 +321,23 @@ function mergeNativeAndLiveFooterGoal(
   if (native.isRunning) {
     return {
       goalProgress: native.goalProgress ?? liveFooterGoal ?? null,
+      isMonitoring: false,
+    };
+  }
+
+  // If the live TUI footer explicitly displays `Swarm(...) Done` with NO active timer/cron/agent
+  // widgets below it, immediately drop pure Swarm monitoring (e.g. during remote 4s enricher cache lag)
+  // while never dropping active timers/crons (`liveFooterGoal` / `scheduleInfo`) or unfinished Goal steps.
+  if (
+    swarmBannerDone &&
+    !footerActive &&
+    nativeMonitoring &&
+    native.goalProgress?.mode === 'swarm' &&
+    !native.goalProgress.scheduleInfo &&
+    !native.goalProgress.steps.some((s) => s.status === 'in_progress' || s.status === 'pending')
+  ) {
+    return {
+      goalProgress: null,
       isMonitoring: false,
     };
   }
@@ -325,6 +351,13 @@ function mergeNativeAndLiveFooterGoal(
   }
 
   if (footerActive && liveFooterGoal) {
+    // Never let a stray Swarm footer blip override an authoritatively concluded Swarm
+    if (native.swarmConcluded && liveFooterGoal.mode === 'swarm' && !liveFooterGoal.scheduleInfo) {
+      return {
+        goalProgress: native.goalProgress ?? null,
+        isMonitoring: false,
+      };
+    }
     return { goalProgress: liveFooterGoal, isMonitoring: true };
   }
 
@@ -382,9 +415,13 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       native !== null && plainCapture !== null && (isAgent || pinned)
         ? extractTerminalLiveFooterActivity(plainCapture, now)
         : null;
+    const initialSwarmBannerDone =
+      plainCapture !== null && (isAgent || pinned)
+        ? isTerminalSwarmBannerDone(plainCapture)
+        : false;
     const mergedInitialGoal =
       native !== null
-        ? mergeNativeAndLiveFooterGoal(native, liveFooterGoal)
+        ? mergeNativeAndLiveFooterGoal(native, liveFooterGoal, initialSwarmBannerDone)
         : { goalProgress: terminalGoal, isMonitoring: Boolean(terminalGoal?.active) };
     const goalProgress: GoalProgress | null = mergedInitialGoal.goalProgress;
     const isMonitoring = Boolean(!native?.isRunning && mergedInitialGoal.isMonitoring);
@@ -509,6 +546,40 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       lastCompletedAt = Math.min(now, freshNewPaneReplyTs);
       initialEmittedEvent = 'completed';
       shouldPersist = true;
+    } else if (
+      persisted &&
+      !persisted.unread &&
+      isAgent &&
+      status === 'idle' &&
+      !raw.dead &&
+      native !== null &&
+      native.hasReplyForLatestPrompt === true &&
+      Boolean(native.latestReply) &&
+      freshNewPaneReplyTs > 0 &&
+      now - freshNewPaneReplyTs <= 10 * 60_000
+    ) {
+      // Server restart / reconnect recovery: if the agent finished a genuinely NEW reply
+      // during a brief server restart gap (strictly after both `lastReadAt` and `updatedAt`,
+      // with a different reply body from what was persisted before restart), restore it into
+      // `待看` (`unread = true`) without firing spurious restart chimes (`initialEmittedEvent = null`).
+      const nativeReplyHash = computeReplyHash(native.latestReply ?? null);
+      const persistedReplyHash = computeReplyHash(persisted.latestReply);
+      const replyIsNew = nativeReplyHash !== null && nativeReplyHash !== persistedReplyHash;
+      const completedAfterRead =
+        persisted.lastReadAt === null || freshNewPaneReplyTs > persisted.lastReadAt + 1000;
+      const completedAfterPersist =
+        persisted.updatedAt > 0 && freshNewPaneReplyTs > persisted.updatedAt;
+      const completedAfterPrevComplete =
+        persisted.latestReply !== null ||
+        persisted.lastCompletedAt === null ||
+        freshNewPaneReplyTs > persisted.lastCompletedAt + 1000;
+      if (replyIsNew && completedAfterRead && completedAfterPersist && completedAfterPrevComplete) {
+        status = 'completed';
+        statusReason = 'Reply completed';
+        unread = true;
+        lastCompletedAt = Math.min(now, freshNewPaneReplyTs);
+        shouldPersist = true;
+      }
     }
 
     const initialPromptProgress = resolvePromptAndProgress({
@@ -563,6 +634,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       savedMonitoringReplyUnread: false,
       pendingMonitoringReply: false,
       lastAnsweredPromptSig: initialAnsweredPromptSig,
+      wasInSwarm: Boolean(goalProgress?.active && (goalProgress.mode === 'swarm' || goalProgress.swarmInfo)),
       pinned,
       customAlias,
       lastCompletedAt,
@@ -645,9 +717,13 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     (native !== null || nativeTemporarilyUnavailable) && plainCapture !== null && (isAgent || prev.pinned)
       ? extractTerminalLiveFooterActivity(plainCapture, now)
       : null;
+  const swarmBannerDone =
+    plainCapture !== null && (isAgent || prev.pinned)
+      ? isTerminalSwarmBannerDone(plainCapture)
+      : false;
   const mergedNextGoal =
     native !== null
-      ? mergeNativeAndLiveFooterGoal(native, liveFooterGoal)
+      ? mergeNativeAndLiveFooterGoal(native, liveFooterGoal, swarmBannerDone)
       : nativeTemporarilyUnavailable
         ? {
             goalProgress: prev.goalProgress ?? liveFooterGoal ?? null,
@@ -750,6 +826,17 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
   const isNewUserPrompt = promptSigChanged || hasReplyDroppedToFalse;
   const isFollowUpPrompt = isFollowUpQuestionPrompt(nextPrompt);
   const dispatchedWork = native?.dispatchedWorkInCurrentTurn === true;
+  const prevWasInSwarm =
+    !conversationChanged &&
+    (Boolean(prev.wasInSwarm) ||
+      Boolean(prev.goalProgress?.active && (prev.goalProgress.mode === 'swarm' || prev.goalProgress.swarmInfo)));
+  const currentIsActiveSwarm = Boolean(
+    goalProgress?.active && (goalProgress.mode === 'swarm' || goalProgress.swarmInfo)
+  );
+  const swarmJustConcluded =
+    prevWasInSwarm &&
+    !currentIsActiveSwarm &&
+    (native?.swarmConcluded === true || swarmBannerDone);
 
   let status: PaneActivityStatus = prev.status;
   let statusReason: string | null = prev.statusReason;
@@ -857,7 +944,9 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
         : Boolean(dedup.candidateReply);
     const shouldEmitFollowUpReply =
       !dispatchedWork &&
-      (pendingMonitoringReply || (wasInMonitoringContext && isNewUserPrompt && isFollowUpPrompt)) &&
+      (pendingMonitoringReply ||
+        swarmJustConcluded ||
+        (wasInMonitoringContext && isNewUserPrompt && isFollowUpPrompt)) &&
       hasMonitoringReply &&
       !dedup.duplicate;
 
@@ -906,11 +995,15 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       } else if (hasMonitoringReply) {
         pendingMonitoringReply = false;
       }
+      // Preserve a standalone completed unread badge across transient post-completion
+      // monitoring blips (e.g. a concluded Swarm's `monitor` worker waking up) on the
+      // SAME user prompt, even when the completed turn had previously dispatched work.
+      const prevWasCompletedUnread =
+        (prev.unread && !prev.monitoringReplyUnread) || savedUnreadBeforeActive;
       savedUnreadBeforeActive =
         !conversationChanged &&
         !isNewUserPrompt &&
-        !dispatchedWork &&
-        (prev.unread || savedUnreadBeforeActive);
+        prevWasCompletedUnread;
       savedMonitoringReplyUnread = false;
       unread = false;
       monitoringReplyUnread = false;
@@ -1121,6 +1214,12 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     }
   }
 
+  const nextWasInSwarm = currentIsActiveSwarm
+    ? true
+    : status === 'running' || status === 'needs_attention'
+      ? prevWasInSwarm && !isNewUserPrompt && native?.swarmConcluded !== true && !swarmBannerDone
+      : false;
+
   const runtime: PaneRuntimeState = {
     lastHash: currentHash,
     lastWidth: raw.width,
@@ -1143,6 +1242,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     savedMonitoringReplyUnread,
     pendingMonitoringReply,
     lastAnsweredPromptSig: nextAnsweredPromptSig,
+    wasInSwarm: nextWasInSwarm,
     pinned: prev.pinned,
     customAlias: prev.customAlias,
     lastCompletedAt,

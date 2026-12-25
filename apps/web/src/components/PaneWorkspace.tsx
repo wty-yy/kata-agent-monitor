@@ -280,9 +280,15 @@ export function PaneWorkspace({
   const [aliasDraft, setAliasDraft] = useState('');
   const aliasInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Auto-mark-read countdown state
+  // Auto-mark-read countdown state (strictly gated on visible + focused browser window)
   const [autoReadSecondsLeft, setAutoReadSecondsLeft] = useState<number | null>(null);
+  const [isPageActive, setIsPageActive] = useState<boolean>(() =>
+    typeof document === 'undefined'
+      ? true
+      : !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus()),
+  );
   const holdUnreadPaneRef = useRef<string | null>(null);
+  const unreadArrivedWhileAwayRef = useRef<string | null>(null);
   const onSetReadRef = useRef(onSetRead);
   onSetReadRef.current = onSetRead;
 
@@ -467,10 +473,31 @@ export function PaneWorkspace({
     setEditingAlias(false);
     setKillConfirmOpen(false);
     holdUnreadPaneRef.current = null;
+    unreadArrivedWhileAwayRef.current = null;
     setReplyOpen(false);
     setGoalExpanded(false);
     setMeasuredSize(null);
   }, [pane.key]);
+
+  // Track whether the browser tab is both visible AND focused so background/unfocused tabs
+  // never silently auto-mark completed panes read before the user looks at them.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const syncPageActive = () => {
+      setIsPageActive(
+        !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus()),
+      );
+    };
+    syncPageActive();
+    document.addEventListener('visibilitychange', syncPageActive);
+    window.addEventListener('focus', syncPageActive);
+    window.addEventListener('blur', syncPageActive);
+    return () => {
+      document.removeEventListener('visibilitychange', syncPageActive);
+      window.removeEventListener('focus', syncPageActive);
+      window.removeEventListener('blur', syncPageActive);
+    };
+  }, []);
 
   // Measure terminal well inner width & height so narrow split panes dock the Markdown reader cleanly
   // and short alt-screen TUI panes hug their exact row height with zero bottom void
@@ -753,9 +780,15 @@ export function PaneWorkspace({
     }
   }, [editingAlias]);
 
-  // Auto-Mark-Read when viewing an unread pane (instant when delay <= 0, countdown when > 0)
+  // Auto-Mark-Read ONLY while viewing an unread pane in a visible & focused window.
+  // Never clear `unread` from a hidden background tab or unfocused browser window.
+  // If a completion arrived while the user was away on another tab/app, give a 3s visible
+  // countdown on focus return so the user sees it in `待看` and can click to keep it unread.
   useEffect(() => {
     if (!pane.unread) {
+      if (unreadArrivedWhileAwayRef.current === pane.key) {
+        unreadArrivedWhileAwayRef.current = null;
+      }
       setAutoReadSecondsLeft(null);
       return;
     }
@@ -763,22 +796,36 @@ export function PaneWorkspace({
       setAutoReadSecondsLeft(null);
       return;
     }
-    if (autoMarkReadDelayMs <= 0) {
+    if (!isPageActive) {
+      unreadArrivedWhileAwayRef.current = pane.key;
+      setAutoReadSecondsLeft(null);
+      return;
+    }
+
+    const effectiveDelayMs =
+      unreadArrivedWhileAwayRef.current === pane.key
+        ? Math.max(autoMarkReadDelayMs, 3000)
+        : autoMarkReadDelayMs;
+
+    if (effectiveDelayMs <= 0) {
       setAutoReadSecondsLeft(null);
       onSetReadRef.current(pane.key, false);
       return;
     }
 
-    const totalSec = Math.max(1, Math.ceil(autoMarkReadDelayMs / 1000));
+    const totalSec = Math.max(1, Math.ceil(effectiveDelayMs / 1000));
     setAutoReadSecondsLeft(totalSec);
 
     const startTime = Date.now();
     const tick = window.setInterval(() => {
       const elapsed = Date.now() - startTime;
-      const remainingMs = autoMarkReadDelayMs - elapsed;
+      const remainingMs = effectiveDelayMs - elapsed;
       if (remainingMs <= 0) {
         window.clearInterval(tick);
         setAutoReadSecondsLeft(null);
+        if (unreadArrivedWhileAwayRef.current === pane.key) {
+          unreadArrivedWhileAwayRef.current = null;
+        }
         if (holdUnreadPaneRef.current !== pane.key) {
           onSetReadRef.current(pane.key, false);
         }
@@ -791,7 +838,7 @@ export function PaneWorkspace({
       window.clearInterval(tick);
       setAutoReadSecondsLeft(null);
     };
-  }, [pane.key, pane.unread, autoMarkReadDelayMs, holdUnread]);
+  }, [pane.key, pane.unread, autoMarkReadDelayMs, holdUnread, isPageActive]);
 
   const cancelAutoMarkRead = useCallback(() => {
     holdUnreadPaneRef.current = pane.key;

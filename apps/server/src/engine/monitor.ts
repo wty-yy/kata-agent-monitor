@@ -1121,6 +1121,12 @@ export class MonitorEngine extends EventEmitter {
                 pid: sess.pid,
               };
 
+              const localStandaloneAgy =
+                driver.isLocal &&
+                (sess.agentKind === 'agy' || sess.agentKind === 'agy2') &&
+                sess.conversationId
+                  ? this.agyEnricher.enrich(sess.conversationId, now)
+                  : null;
               const native: NativeEnrichmentSignal = {
                 conversationTitle: sess.sessionTitle,
                 status: sess.isRunning ? 'CASCADE_RUN_STATUS_RUNNING' : 'CASCADE_RUN_STATUS_IDLE',
@@ -1132,12 +1138,12 @@ export class MonitorEngine extends EventEmitter {
                 latestReply: sess.latestReply,
                 latestPrompt: sess.latestPrompt,
                 hasReplyForLatestPrompt: sess.isRunning ? false : sess.hasReplyForLatestPrompt,
-                dispatchedWorkInCurrentTurn:
-                  driver.isLocal &&
-                  (sess.agentKind === 'agy' || sess.agentKind === 'agy2') &&
-                  sess.conversationId
-                    ? (this.agyEnricher.enrich(sess.conversationId, now)?.dispatchedWorkInCurrentTurn ?? false)
-                    : undefined,
+                dispatchedWorkInCurrentTurn: localStandaloneAgy
+                  ? (localStandaloneAgy.dispatchedWorkInCurrentTurn ?? false)
+                  : sess.dispatchedWorkInCurrentTurn,
+                swarmConcluded: localStandaloneAgy
+                  ? Boolean(localStandaloneAgy.swarmConcluded)
+                  : sess.swarmConcluded,
                 currentProgress: sess.currentProgress,
                 goalProgress: sess.goalProgress,
                 lastModifiedMs:
@@ -1544,6 +1550,7 @@ export class MonitorEngine extends EventEmitter {
         latestPrompt: agy.latestPrompt,
         hasReplyForLatestPrompt: agy.hasReplyForLatestPrompt,
         dispatchedWorkInCurrentTurn: agy.dispatchedWorkInCurrentTurn,
+        swarmConcluded: agy.swarmConcluded,
         currentProgress: agy.currentProgress,
         goalProgress: agy.goalProgress,
         lastModifiedMs: agy.lastModifiedMs,

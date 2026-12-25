@@ -3390,4 +3390,555 @@ describe('State machine & priority queue', () => {
     expect(p2.pane.goalProgress?.mode).toBe('swarm');
     expect(p2.emittedEvent).toBeNull();
   });
+
+  it('pushes Upgrade Go2 USD (%703) into 待看 (completed + unread=true) immediately when Swarm finishes with [done] & kill, and preserves unread across post-completion monitor wakeups (local::%61 JQ)', () => {
+    const raw = makeRawPane({ paneId: '%703', sessionName: 'go2', windowIndex: 1, paneIndex: 3 });
+    const convId = 'd6ed6f26-8c89-458c-b4b4-94e81fdaec5a';
+    const activeSwarmGoal = {
+      mode: 'swarm' as const,
+      active: true,
+      goalTitle: 'Go2 collision URDF/USD upgrade and verification',
+      phaseLabel: 'Swarm 协作中 · 1/3 成员',
+      steps: [],
+      doneSteps: 0,
+      totalSteps: 0,
+      percent: null,
+      currentStep: null,
+      scheduleInfo: null,
+      swarmInfo: {
+        title: 'Go2 collision URDF/USD upgrade and verification',
+        activeWorkers: 1,
+        totalWorkers: 3,
+        postCount: 17,
+      },
+      updatedAt: 100_000,
+    };
+
+    const doneScreen = [
+      '  全部代码切换、验证、commit 与 push 已完成：Commit 2f0e6fa。',
+      '────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────',
+      '  ● Swarm(Go2 collision URDF/USD upgrade and verification)  Done · 19 posts · alt+s board · alt+x dismiss',
+      '────────────────────────────────────────────────────────────────────────',
+      '-- INSERT -- ? for shortcuts                               Gemini Neon · xhigh',
+    ].join('\n');
+
+    // Poll 1: Swarm actively monitoring while collision-author commits & pushes
+    const p1 = evaluatePaneTransition({
+      hostId: '4090-133-97dd5d',
+      hostName: '4090_133',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '收到，已记录安排。\n> ',
+      native: {
+        conversationTitle: 'Check mixed and skill MoE USDs',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 225,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '完成后将对应的模型先进行一次commit和push',
+        lastPromptAtMs: 50_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: true,
+        swarmConcluded: false,
+        latestReply: { format: 'markdown', preview: '收到，已记录安排', fullText: '收到，已记录安排', capturedAt: 60_000 },
+        goalProgress: activeSwarmGoal,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 100_000,
+    });
+    expect(p1.pane.status).toBe('monitoring');
+    expect(p1.pane.unread).toBe(false);
+
+    // Poll 2: Coordinator wakes up on #18 [done], posts #19 [done], kills workers, writes final summary
+    const p2 = evaluatePaneTransition({
+      hostId: '4090-133-97dd5d',
+      hostName: '4090_133',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '⠋ Streaming final summary...',
+      native: {
+        conversationTitle: 'Check mixed and skill MoE USDs',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 234,
+        isRunning: true,
+        isMonitoring: false,
+        latestPrompt: '完成后将对应的模型先进行一次commit和push',
+        lastPromptAtMs: 50_000,
+        hasReplyForLatestPrompt: false,
+        dispatchedWorkInCurrentTurn: false,
+        swarmConcluded: true,
+        latestReply: p1.pane.latestReply,
+        goalProgress: null,
+        source: 'hybrid',
+      },
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 110_000,
+    });
+    expect(p2.pane.status).toBe('running');
+
+    // Poll 3: Coordinator finishes -> IDLE, Swarm(...) Done on screen, even if cached native transiently
+    // lags with pure Swarm isMonitoring=true -> MUST immediately complete and push into 待看 (unread=true)!
+    const finalReply = {
+      format: 'markdown' as const,
+      preview: '全部代码切换、验证、commit 与 push 已完成：Commit 2f0e6fa。',
+      fullText: '全部代码切换、验证、commit 与 push 已完成：Commit 2f0e6fa。',
+      capturedAt: 115_000,
+    };
+    const p3 = evaluatePaneTransition({
+      hostId: '4090-133-97dd5d',
+      hostName: '4090_133',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: doneScreen,
+      native: {
+        conversationTitle: 'Check mixed and skill MoE USDs',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 236,
+        isRunning: false,
+        isMonitoring: true, // simulates 4s remote cache lag
+        latestPrompt: '完成后将对应的模型先进行一次commit和push',
+        lastPromptAtMs: 50_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: false,
+        swarmConcluded: true,
+        latestReply: finalReply,
+        goalProgress: activeSwarmGoal,
+        source: 'hybrid',
+      },
+      prev: p2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 118_000,
+    });
+    expect(p3.pane.status).toBe('completed');
+    expect(p3.pane.unread).toBe(true);
+    expect(p3.emittedEvent).toBe('completed');
+    expect(p3.pane.lastCompletedAt).toBe(118_000);
+    expect(buildAttentionQueue([p3.pane]).map((q) => [q.paneKey, q.bucket])).toEqual([
+      ['4090-133-97dd5d::%703', 'unread_completed'],
+    ]);
+
+    // Poll 4 (exact local::%61 JQ regression): 46s later, unkilled Swarm `monitor` worker wakes up,
+    // rendering `● Agent(worker: Swarm Worker (monitor))` + `1 subagents · /agents` below `Swarm(...) Done`!
+    // MUST stay `completed` with `unread = true` (never flip to monitoring or wipe unread)!
+    const monitorWakeScreen = [
+      '  全部代码切换、验证、commit 与 push 已完成：Commit 2f0e6fa。',
+      '────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────',
+      '  ● Swarm(Go2 collision URDF/USD upgrade and verification)  Done · 19 posts · alt+s board · alt+x dismiss',
+      '  ● Agent(worker: Swarm Worker (monitor))  Checking board · 5s',
+      '────────────────────────────────────────────────────────────────────────',
+      '-- INSERT -- ? for shortcuts                 Gemini Neon · xhigh · 1 subagents · /agents',
+    ].join('\n');
+    const p4 = evaluatePaneTransition({
+      hostId: '4090-133-97dd5d',
+      hostName: '4090_133',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: monitorWakeScreen,
+      native: {
+        conversationTitle: 'Check mixed and skill MoE USDs',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 236,
+        isRunning: false,
+        isMonitoring: false,
+        latestPrompt: '完成后将对应的模型先进行一次commit和push',
+        lastPromptAtMs: 50_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: false,
+        swarmConcluded: true,
+        latestReply: finalReply,
+        goalProgress: null,
+        source: 'hybrid',
+      },
+      prev: p3.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 164_000,
+    });
+    expect(p4.pane.status).toBe('completed');
+    expect(p4.pane.unread).toBe(true);
+    expect(p4.emittedEvent).toBeNull();
+
+    // Poll 5 & 6: Even if a transient monitoring blip still occurs on the SAME prompt while
+    // `dispatchedWorkInCurrentTurn = true`, `savedUnreadBeforeActive` MUST survive and restore
+    // `status = 'completed', unread = true` once the blip clears!
+    const p5Blip = evaluatePaneTransition({
+      hostId: '4090-133-97dd5d',
+      hostName: '4090_133',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: doneScreen,
+      native: {
+        conversationTitle: 'Check mixed and skill MoE USDs',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 236,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '完成后将对应的模型先进行一次commit和push',
+        lastPromptAtMs: 50_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: true,
+        latestReply: finalReply,
+        goalProgress: {
+          mode: 'background',
+          active: true,
+          goalTitle: null,
+          phaseLabel: '后台任务持续监控中',
+          steps: [],
+          doneSteps: 0,
+          totalSteps: 0,
+          percent: null,
+          currentStep: null,
+          scheduleInfo: null,
+          swarmInfo: null,
+          updatedAt: 165_000,
+        },
+        source: 'hybrid',
+      },
+      prev: p4.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 165_000,
+    });
+    expect(p5Blip.pane.status).toBe('monitoring');
+    expect(p5Blip.runtime.savedUnreadBeforeActive).toBe(true);
+
+    const p6Recovered = evaluatePaneTransition({
+      hostId: '4090-133-97dd5d',
+      hostName: '4090_133',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: doneScreen,
+      native: {
+        conversationTitle: 'Check mixed and skill MoE USDs',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 236,
+        isRunning: false,
+        isMonitoring: false,
+        latestPrompt: '完成后将对应的模型先进行一次commit和push',
+        lastPromptAtMs: 50_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: true,
+        swarmConcluded: true,
+        latestReply: finalReply,
+        goalProgress: null,
+        source: 'hybrid',
+      },
+      prev: p5Blip.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 170_000,
+    });
+    expect(p6Recovered.pane.status).toBe('completed');
+    expect(p6Recovered.pane.unread).toBe(true);
+    expect(p6Recovered.emittedEvent).toBeNull();
+  });
+
+  it('emits completed + monitoringReplyUnread when a Swarm concludes inside a pane that still has a background 3h timer, without false-firing on routine timer check-ins', () => {
+    const raw = makeRawPane({ paneId: '%32', sessionName: 'go2', windowIndex: 1, paneIndex: 2 });
+    const convId = '85f1004a-dac2-415c-8336-9a23ca9a949c';
+    const timerGoal = {
+      mode: 'schedule' as const,
+      active: true,
+      goalTitle: null,
+      phaseLabel: '定时监督中 · 每 3 小时',
+      steps: [],
+      doneSteps: 0,
+      totalSteps: 0,
+      percent: null,
+      currentStep: null,
+      scheduleInfo: { kind: 'timer' as const, intervalText: '每 3 小时', prompt: 'check', nextWakeAt: 999_999 },
+      swarmInfo: null,
+      updatedAt: 10_000,
+    };
+    const swarmAndTimerGoal = {
+      ...timerGoal,
+      mode: 'swarm' as const,
+      goalTitle: 'Upgrade Go2 USD',
+      phaseLabel: 'Swarm 协作中 · 1/2 成员',
+      swarmInfo: { title: 'Upgrade Go2 USD', activeWorkers: 1, totalWorkers: 2, postCount: 8 },
+    };
+
+    // Poll 1: Swarm + 3h timer both active
+    const p1 = evaluatePaneTransition({
+      hostId: '4090-133-97dd5d',
+      hostName: '4090_133',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '已派出 worker 处理。\n> ',
+      native: {
+        conversationTitle: 'go2 skill moe',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 100,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '重构并提交',
+        lastPromptAtMs: 5_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: true,
+        swarmConcluded: false,
+        latestReply: { format: 'markdown', preview: '已派出 worker', fullText: '已派出 worker', capturedAt: 8_000 },
+        goalProgress: swarmAndTimerGoal,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 10_000,
+    });
+    expect(p1.pane.status).toBe('monitoring');
+    expect(p1.pane.unread).toBe(false);
+
+    // Poll 2: Swarm concludes ([done], swarmConcluded=true, dispatchedWorkInCurrentTurn=false) while 3h timer stays active
+    const p2 = evaluatePaneTransition({
+      hostId: '4090-133-97dd5d',
+      hostName: '4090_133',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'Swarm 全部任务已完成并 push。\n> ',
+      native: {
+        conversationTitle: 'go2 skill moe',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 112,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '重构并提交',
+        lastPromptAtMs: 5_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: false,
+        swarmConcluded: true,
+        latestReply: { format: 'markdown', preview: 'Swarm 全部任务已完成并 push', fullText: 'Swarm 全部任务已完成并 push', capturedAt: 20_000 },
+        goalProgress: timerGoal,
+        source: 'hybrid',
+      },
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 21_000,
+    });
+    expect(p2.pane.status).toBe('monitoring');
+    expect(p2.pane.unread).toBe(true);
+    expect(p2.pane.monitoringReplyUnread).toBe(true);
+    expect(p2.emittedEvent).toBe('completed');
+    expect(buildAttentionQueue([p2.pane]).map((q) => [q.paneKey, q.bucket])).toEqual([
+      ['4090-133-97dd5d::%32', 'unread_completed'],
+    ]);
+
+    // User reads it, then a routine 3h timer check-in fires and completes -> MUST stay pure monitoring (no false unread)!
+    const readRuntime = {
+      ...p2.runtime,
+      unread: false,
+      monitoringReplyUnread: false,
+      lastReadAt: 25_000,
+    };
+    const p3RoutineRun = evaluatePaneTransition({
+      hostId: '4090-133-97dd5d',
+      hostName: '4090_133',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '巡检中...',
+      native: {
+        conversationTitle: 'go2 skill moe',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 115,
+        isRunning: true,
+        isMonitoring: false,
+        latestPrompt: '重构并提交',
+        lastPromptAtMs: 5_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: false,
+        swarmConcluded: true,
+        latestReply: p2.pane.latestReply,
+        goalProgress: timerGoal,
+        source: 'hybrid',
+      },
+      prev: readRuntime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 50_000,
+    });
+    const p4RoutineDone = evaluatePaneTransition({
+      hostId: '4090-133-97dd5d',
+      hostName: '4090_133',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '定时巡检正常。\n> ',
+      native: {
+        conversationTitle: 'go2 skill moe',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 118,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '重构并提交',
+        lastPromptAtMs: 5_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: false,
+        swarmConcluded: true,
+        latestReply: { format: 'markdown', preview: '定时巡检正常', fullText: '定时巡检正常', capturedAt: 52_000 },
+        goalProgress: timerGoal,
+        source: 'hybrid',
+      },
+      prev: p3RoutineRun.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 53_000,
+    });
+    expect(p4RoutineDone.pane.status).toBe('monitoring');
+    expect(p4RoutineDone.pane.unread).toBe(false);
+    expect(p4RoutineDone.pane.monitoringReplyUnread).toBeUndefined();
+    expect(p4RoutineDone.emittedEvent).toBeNull();
+  });
+
+  it('recovers a completion missed during a server restart gap into 待看 (unread=true) on hydration without resurrecting already-read or stale replies', () => {
+    const raw = makeRawPane({ paneId: 'sock:trainmon_site_ai:%0', sessionName: 'trainmon_site_ai' });
+    const convId = '057e773e-2764-4978-93bb-cfefad990575';
+    const now = 1_000_000;
+
+    // Exact trainmon_site_ai:%0 restart scenario:
+    // Persisted DB had unread=false (cleared while running at now-20s), old reply at now-35s, lastReadAt 4h ago;
+    // Agent finished a brand-new final reply at now-3s during the server restart window.
+    const recovered = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '已全部清理并同步完成。\n> ',
+      native: {
+        conversationTitle: 'training pulse',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 540,
+        isRunning: false,
+        isMonitoring: false,
+        latestPrompt: '清理已完训任务',
+        lastPromptAtMs: now - 120_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: {
+          format: 'markdown',
+          preview: '已全部清理并同步完成。',
+          fullText: '已全部清理并同步完成（config.json 已更新）。',
+          capturedAt: now - 14_000,
+        },
+        lastModifiedMs: now - 3_000,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: {
+        paneKey: 'local::sock:trainmon_site_ai:%0',
+        unread: false,
+        pinned: false,
+        customAlias: 'training pulse',
+        lastCompletedAt: now - 28_000,
+        lastReadAt: now - 4 * 3600_000,
+        latestReply: {
+          format: 'markdown',
+          preview: '正在等待卡片刷新...',
+          fullText: '正在等待卡片刷新，完成后即刻汇总。',
+          capturedAt: now - 35_000,
+        },
+        updatedAt: now - 20_000,
+      },
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now,
+    });
+    expect(recovered.pane.status).toBe('completed');
+    expect(recovered.pane.unread).toBe(true);
+    expect(recovered.pane.lastCompletedAt).toBe(now - 3_000);
+    expect(recovered.shouldPersist).toBe(true);
+    expect(recovered.emittedEvent).toBeNull();
+    expect(buildAttentionQueue([recovered.pane]).map((q) => [q.paneKey, q.bucket])).toEqual([
+      ['local::sock:trainmon_site_ai:%0', 'unread_completed'],
+    ]);
+
+    // Negative guard: already read AFTER the new reply -> MUST stay idle / unread=false
+    const alreadyRead = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '已全部清理并同步完成。\n> ',
+      native: {
+        conversationTitle: 'training pulse',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 540,
+        isRunning: false,
+        isMonitoring: false,
+        latestPrompt: '清理已完训任务',
+        lastPromptAtMs: now - 120_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: {
+          format: 'markdown',
+          preview: '已全部清理并同步完成。',
+          fullText: '已全部清理并同步完成（config.json 已更新）。',
+          capturedAt: now - 14_000,
+        },
+        lastModifiedMs: now - 10_000,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: {
+        paneKey: 'local::sock:trainmon_site_ai:%0',
+        unread: false,
+        pinned: false,
+        customAlias: 'training pulse',
+        lastCompletedAt: now - 10_000,
+        lastReadAt: now - 5_000,
+        latestReply: {
+          format: 'markdown',
+          preview: '正在等待卡片刷新...',
+          fullText: '正在等待卡片刷新，完成后即刻汇总。',
+          capturedAt: now - 35_000,
+        },
+        updatedAt: now - 20_000,
+      },
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now,
+    });
+    expect(alreadyRead.pane.status).toBe('idle');
+    expect(alreadyRead.pane.unread).toBe(false);
+  });
 });

@@ -55,6 +55,8 @@ export interface StandaloneAgentSession {
   latestPrompt: string | null;
   latestReply: LatestReplySummary | null;
   hasReplyForLatestPrompt: boolean;
+  dispatchedWorkInCurrentTurn?: boolean;
+  swarmConcluded?: boolean;
   currentProgress: string | null;
   goalProgress: GoalProgress | null;
   stepCount: number | null;

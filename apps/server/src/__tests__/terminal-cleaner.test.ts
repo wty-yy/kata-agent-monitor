@@ -9,6 +9,7 @@ import {
   extractTerminalPromptAndProgress,
   extractTerminalReply,
   formatToolCallProgress,
+  isTerminalSwarmBannerDone,
   isTerminalTranscriptBrowsing,
   stripAnsi,
 } from '../enrichment/terminal-cleaner.js';
@@ -296,5 +297,69 @@ describe('Terminal ANSI cleaner & Approval detector', () => {
     ].join('\n');
 
     expect(extractTerminalLiveFooterActivity(idleWithQuotedTimerProse, 4000)).toBeNull();
+
+    // 5. Concluded Swarm (`Done ·`) where unkilled `Swarm Worker (monitor)` wakes up briefly:
+    //    must NOT trigger live footer monitoring (exact local::%61 JQ regression).
+    const monitorWakeupAfterDone = [
+      '  三、动笔前需你拍板 3 个小问题（确认后立即全套生成 V3）',
+      '────────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────────',
+      '  ● Swarm(V3 B.x Streamline & Diagram Plan)  Done · 48 posts · alt+s board · alt+x dismiss',
+      '  ● Agent(worker: Swarm Worker (monitor))  Checking board · 5s',
+      '────────────────────────────────────────────────────────────────────────────',
+      '-- INSERT -- ? for shortcuts                 Gemini Neon · xhigh · 1 subagents · /agents',
+    ].join('\n');
+
+    expect(isTerminalSwarmBannerDone(monitorWakeupAfterDone)).toBe(true);
+    expect(extractTerminalLiveFooterActivity(monitorWakeupAfterDone, 5000)).toBeNull();
+
+    // 6. Compact terminal hiding `● Agent(...)` row with `Swarm(...) Done` + `1 subagent · /agents`
+    const compactMonitorWakeup = [
+      '  全部代码切换、验证、commit 与 push 已完成。',
+      '────────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────────',
+      '  ● Swarm(Go2 collision URDF/USD upgrade and verification)  Done · 19 posts · alt+s board · alt+x dismiss',
+      '────────────────────────────────────────────────────────────────────────────',
+      '-- INSERT -- ? for shortcuts                 Gemini Neon · xhigh · 1 subagent · /agents',
+    ].join('\n');
+    expect(isTerminalSwarmBannerDone(compactMonitorWakeup)).toBe(true);
+    expect(extractTerminalLiveFooterActivity(compactMonitorWakeup, 6000)).toBeNull();
+
+    // 7. Active Swarm with 2 real workers + 1 monitor worker -> reports only the 2 real workers
+    const mixedWithMonitor = [
+      '  已派出 2 位 worker 并行工作。',
+      '────────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────────',
+      '  ● Swarm(Active Task)  coordinator: @worker-a … · 12 posts · alt+s board · alt+x dismiss',
+      '  ● Agent(worker: Swarm Worker (worker-a))  Editing files · 1m',
+      '  ● Agent(worker: Swarm Worker (worker-b))  Running tests · 45s',
+      '  ● Agent(worker: Swarm Worker (monitor))  Watching board · 5s',
+      '────────────────────────────────────────────────────────────────────────────',
+      '-- INSERT -- ? for shortcuts                 Gemini Neon · xhigh · 3 subagents · /agents',
+    ].join('\n');
+    expect(isTerminalSwarmBannerDone(mixedWithMonitor)).toBe(false);
+    const mixedFooter = extractTerminalLiveFooterActivity(mixedWithMonitor, 7000);
+    expect(mixedFooter).not.toBeNull();
+    expect(mixedFooter!.mode).toBe('swarm');
+    expect(mixedFooter!.swarmInfo?.activeWorkers).toBe(2);
+
+    // 8. Real non-monitor subagent below `Swarm(...) Done` is STILL detected as active
+    const realSubagentAfterDone = [
+      '  启动独立探索子代理。',
+      '────────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────────',
+      '  ● Swarm(Previous Swarm)  Done · 19 posts · alt+s board · alt+x dismiss',
+      '  ● Agent(explore: Search codebase)  Reading files · 8s',
+      '────────────────────────────────────────────────────────────────────────────',
+      '-- INSERT -- ? for shortcuts                 Gemini Neon · xhigh · 1 subagent · /agents',
+    ].join('\n');
+    const subFooter = extractTerminalLiveFooterActivity(realSubagentAfterDone, 8000);
+    expect(subFooter).not.toBeNull();
+    expect(subFooter!.active).toBe(true);
+    expect(subFooter!.mode).toBe('background');
   });
 });

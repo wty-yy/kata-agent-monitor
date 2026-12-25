@@ -1662,6 +1662,221 @@ describe('Native Agent Enrichers (Agy, Claude, Codex)', () => {
       enricher.close();
     }
   });
+
+  it('drops swarmActive immediately and clears dispatchedWorkInCurrentTurn when coordinator concludes with [done] and swarm(kill) (exact %703 Upgrade Go2 USD & %61 JQ lifecycle)', () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'am-agy-swarm-done-kill-'));
+    dirs.push(baseDir);
+
+    const dbPath = path.join(baseDir, 'conversation_summaries.db');
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        not_fully_idle INTEGER NOT NULL DEFAULT 0,
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time TEXT NOT NULL DEFAULT '',
+        last_user_input_time TEXT NOT NULL DEFAULT ''
+      );
+    `);
+
+    const nowMs = Date.parse('2026-12-25T09:48:45.000Z');
+    const promptIso = '2026-12-25T09:42:58.375Z';
+    const dispatchIso = '2026-12-25T09:46:57.000Z';
+    const doneIso = '2026-12-25T09:48:27.000Z';
+    const idleIso = '2026-12-25T09:48:42.900Z';
+
+    const go2CoordId = 'd6ed6f26-8c89-458c-b4b4-94e81fdaec5a';
+    const collisionAuthorId = '7422949a-104a-41ba-8517-e884d06aead9';
+    const verifierId = 'ce381316-b622-4032-a5c3-abd433b7e270';
+    const monitorId = '40a7086e-bcf2-4b4e-bcc7-a9636ec7dc0b';
+
+    const unkilledCoordId = '7b2762ea-4c9a-402e-86dc-7f58dc55b004';
+    const staleWorkerId = '7b2762ea-1111-2222-3333-444444444444';
+
+    const killedNoDoneCoordId = '99990001-1111-4222-8333-000000000001';
+    const killedOnlyWorkerId = '99990002-1111-4222-8333-000000000002';
+
+    const insert = db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    // Case 1 (%703): coordinator dispatched @collision-author earlier in the SAME turn, then posted [done],
+    // killed collision-author & verifier, and emitted final reply; monitor briefly runs causing not_fully_idle=1
+    insert.run(go2CoordId, 'Check mixed and skill MoE USDs', '全部完成', 'CASCADE_RUN_STATUS_IDLE', 1, 236, idleIso, promptIso);
+    insert.run(collisionAuthorId, '', '', 'CASCADE_RUN_STATUS_IDLE', 0, 171, doneIso, '');
+    insert.run(verifierId, '', '', 'CASCADE_RUN_STATUS_IDLE', 0, 170, dispatchIso, '');
+    insert.run(monitorId, '', '', 'CASCADE_RUN_STATUS_RUNNING', 1, 114, idleIso, '');
+
+    // Case 2 (%61 / stale wake_mode): coordinator posted [done] without killing workers; worker still has stale wake_mode="working"
+    insert.run(unkilledCoordId, 'V3 B.x Streamline', '3个小问题', 'CASCADE_RUN_STATUS_IDLE', 1, 239, idleIso, promptIso);
+    insert.run(staleWorkerId, '', '', 'CASCADE_RUN_STATUS_IDLE', 0, 53, doneIso, '');
+
+    // Case 3: coordinator killed all non-monitor workers WITHOUT posting [done] on board
+    insert.run(killedNoDoneCoordId, 'All Killed Swarm', 'Done', 'CASCADE_RUN_STATUS_IDLE', 1, 40, idleIso, promptIso);
+    insert.run(killedOnlyWorkerId, '', '', 'CASCADE_RUN_STATUS_IDLE', 0, 15, doneIso, '');
+    db.close();
+
+    // Setup Case 1 (%703)
+    const go2SwarmDir = path.join(baseDir, 'brain', go2CoordId, '.system_generated', 'swarm');
+    fs.mkdirSync(go2SwarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(go2SwarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Go2 collision URDF/USD upgrade and verification',
+        members: {
+          coordinator: { conversation_id: go2CoordId, role: 'coordinator', phase: 'RUNNING', wake_mode: 'mentions', killed: false },
+          'collision-author': { conversation_id: collisionAuthorId, role: 'worker', phase: 'KILLED', wake_mode: 'working', killed: true },
+          verifier: { conversation_id: verifierId, role: 'worker', phase: 'KILLED', wake_mode: 'working', killed: true },
+          monitor: { conversation_id: monitorId, role: 'worker', phase: 'RUNNING', wake_mode: 'anything', killed: false },
+        },
+      })
+    );
+    const go2BoardPath = path.join(go2SwarmDir, 'board.jsonl');
+    fs.writeFileSync(
+      go2BoardPath,
+      [
+        JSON.stringify({ seq: 17, agent: 'coordinator', text: '@collision-author Please commit and push' }),
+        JSON.stringify({ seq: 18, agent: 'collision-author', text: '@coordinator [done] Committed 2f0e6fa' }),
+        JSON.stringify({ seq: 19, agent: 'coordinator', text: '[done] Switched all codebase defaults to go2_collision and committed/pushed 2f0e6fa' }),
+      ].join('\n') + '\n'
+    );
+    const recentBoardDate = new Date(nowMs - 15_000);
+    fs.utimesSync(go2BoardPath, recentBoardDate, recentBoardDate);
+
+    const go2LogsDir = path.join(baseDir, 'brain', go2CoordId, '.system_generated', 'logs');
+    fs.mkdirSync(go2LogsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(go2LogsDir, 'transcript.jsonl'),
+      [
+        {
+          step_index: 210,
+          type: 'USER_INPUT',
+          status: 'DONE',
+          created_at: promptIso,
+          content: '<USER_REQUEST>\n完成后将对应的模型先进行一次commit和push\n</USER_REQUEST>',
+        },
+        {
+          step_index: 223,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: dispatchIso,
+          tool_calls: [
+            { name: 'post_message', args: { text: '@collision-author Please execute scoped commit and push' } },
+            { name: 'swarm_wait', args: { mentions_only: true, since: 16 } },
+          ],
+        },
+        {
+          step_index: 231,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: doneIso,
+          tool_calls: [
+            { name: 'post_message', args: { text: '[done] Switched all codebase defaults and pushed 2f0e6fa' } },
+            { name: 'swarm', args: { action: 'kill', name: 'collision-author' } },
+            { name: 'swarm', args: { action: 'kill', name: 'verifier' } },
+          ],
+        },
+        {
+          step_index: 235,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: doneIso,
+          content: '全部代码切换、验证、commit 与 push 已完成：Commit 2f0e6fa。',
+        },
+      ].map((e) => JSON.stringify(e)).join('\n') + '\n'
+    );
+
+    // Setup Case 2 (concluded [done] with unkilled worker holding stale wake_mode="working")
+    const unkilledSwarmDir = path.join(baseDir, 'brain', unkilledCoordId, '.system_generated', 'swarm');
+    fs.mkdirSync(unkilledSwarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(unkilledSwarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'V3 B.x Streamline & Diagram Plan',
+        members: {
+          coordinator: { conversation_id: unkilledCoordId, role: 'coordinator', phase: 'RUNNING', wake_mode: 'mentions', killed: false },
+          'v3-analyst': { conversation_id: staleWorkerId, role: 'worker', phase: 'RUNNING', wake_mode: 'working', killed: false },
+          monitor: { conversation_id: monitorId, role: 'worker', phase: 'RUNNING', wake_mode: 'anything', killed: false },
+        },
+      })
+    );
+    const unkilledBoardPath = path.join(unkilledSwarmDir, 'board.jsonl');
+    fs.writeFileSync(
+      unkilledBoardPath,
+      [
+        JSON.stringify({ seq: 46, agent: 'v3-analyst', text: '@coordinator [done] Audit complete' }),
+        JSON.stringify({ seq: 48, agent: 'coordinator', text: '[done] Completed B.x audit; presenting 3 questions' }),
+      ].join('\n') + '\n'
+    );
+    fs.utimesSync(unkilledBoardPath, recentBoardDate, recentBoardDate);
+    const unkilledLogsDir = path.join(baseDir, 'brain', unkilledCoordId, '.system_generated', 'logs');
+    fs.mkdirSync(unkilledLogsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(unkilledLogsDir, 'transcript.jsonl'),
+      [
+        { step_index: 215, type: 'USER_INPUT', status: 'DONE', created_at: promptIso, content: '<USER_REQUEST>精简 V3</USER_REQUEST>' },
+        { step_index: 219, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: dispatchIso, tool_calls: [{ name: 'swarm', args: { action: 'add', name: 'v3-analyst', brief: 'audit' } }] },
+        { step_index: 236, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: doneIso, tool_calls: [{ name: 'post_message', args: { text: '[done] Completed B.x audit' } }] },
+        { step_index: 238, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: doneIso, content: '动笔前需你拍板 3 个小问题。' },
+      ].map((e) => JSON.stringify(e)).join('\n') + '\n'
+    );
+
+    // Setup Case 3 (all non-monitor workers killed without a [done] post on board)
+    const killedSwarmDir = path.join(baseDir, 'brain', killedNoDoneCoordId, '.system_generated', 'swarm');
+    fs.mkdirSync(killedSwarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(killedSwarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Quick Swarm',
+        members: {
+          coordinator: { conversation_id: killedNoDoneCoordId, role: 'coordinator', phase: 'RUNNING', killed: false },
+          worker1: { conversation_id: killedOnlyWorkerId, role: 'worker', phase: 'KILLED', wake_mode: 'working', killed: true },
+          monitor: { conversation_id: monitorId, role: 'worker', phase: 'RUNNING', wake_mode: 'anything', killed: false },
+        },
+      })
+    );
+    fs.writeFileSync(
+      path.join(killedSwarmDir, 'board.jsonl'),
+      JSON.stringify({ seq: 2, agent: 'worker1', text: '@coordinator [done] Fixed' }) + '\n'
+    );
+    const killedLogsDir = path.join(baseDir, 'brain', killedNoDoneCoordId, '.system_generated', 'logs');
+    fs.mkdirSync(killedLogsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(killedLogsDir, 'transcript.jsonl'),
+      [
+        { step_index: 38, type: 'USER_INPUT', status: 'DONE', created_at: promptIso, content: '<USER_REQUEST>清理 worker</USER_REQUEST>' },
+        { step_index: 39, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: doneIso, tool_calls: [{ name: 'swarm', args: { action: 'kill', name: 'worker1' } }, { name: 'swarm', args: { action: 'title', title: 'Done' } }] },
+        { step_index: 40, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: doneIso, content: '已清理完毕。' },
+      ].map((e) => JSON.stringify(e)).join('\n') + '\n'
+    );
+
+    const enricher = new AgyEnricher(baseDir);
+    try {
+      const go2Res = enricher.enrich(go2CoordId, nowMs)!;
+      expect(go2Res.isRunning).toBe(false);
+      expect(go2Res.isMonitoring).toBe(false);
+      expect(go2Res.swarmConcluded).toBe(true);
+      expect(go2Res.dispatchedWorkInCurrentTurn).toBe(false);
+      expect(go2Res.goalProgress).toBeNull();
+      expect(go2Res.hasReplyForLatestPrompt).toBe(true);
+
+      const unkilledRes = enricher.enrich(unkilledCoordId, nowMs)!;
+      expect(unkilledRes.isRunning).toBe(false);
+      expect(unkilledRes.isMonitoring).toBe(false);
+      expect(unkilledRes.swarmConcluded).toBe(true);
+      expect(unkilledRes.dispatchedWorkInCurrentTurn).toBe(false);
+      expect(unkilledRes.goalProgress).toBeNull();
+
+      const killedOnlyRes = enricher.enrich(killedNoDoneCoordId, nowMs)!;
+      expect(killedOnlyRes.isRunning).toBe(false);
+      expect(killedOnlyRes.isMonitoring).toBe(false);
+      expect(killedOnlyRes.swarmConcluded).toBe(true);
+      expect(killedOnlyRes.dispatchedWorkInCurrentTurn).toBe(false);
+      expect(killedOnlyRes.goalProgress).toBeNull();
+    } finally {
+      enricher.close();
+    }
+  });
 });
 
 describe('Agent Detector remote patterns', () => {
