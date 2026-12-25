@@ -3166,6 +3166,79 @@ export class AltScrollStitcher {
     };
   }
 
+  /**
+   * Collapses giant vertical layout spacer runs (`>= 3` consecutive blank visual rows) emitted
+   * by tall desktop full-screen AI CLIs (`agy`, `claude`, `codex` on e.g. `213x56` panes) when
+   * rendering in `'inline'` mobile mode, so short conversations never push real messages off the
+   * top of a 33-row phone screen behind 25+ empty rows.
+   *
+   * Strictly render-time only: preserves original `this.body`, `lineId`s, `logicalLine` mappings,
+   * 1–2 line normal paragraph spacing, any cursor/anchor row, and desktop `'pinned'` mode.
+   */
+  private compactInlineSpacerUnits(
+    bodyUnits: readonly VisualUnit[],
+    hasTopUnits: boolean
+  ): VisualUnit[] {
+    const len = bodyUnits.length;
+    if (len < 3) return [...bodyUnits];
+
+    const cursorBodyIdx =
+      this.cursorY >= this.prevBodyTop && this.cursorY <= this.prevBodyBottom
+        ? this.remoteWindowStart + (this.cursorY - this.prevBodyTop)
+        : -1;
+    const anchor = this.anchor;
+
+    const isProtected = (u: VisualUnit): boolean => {
+      if (cursorBodyIdx >= 0 && u.sourceKind === 'body' && u.sourceIdx === cursorBodyIdx) {
+        return true;
+      }
+      if (anchor && u.lineId === anchor.lineId && u.subRow === anchor.subRow) {
+        return true;
+      }
+      return false;
+    };
+
+    const isBlankUnit = (u: VisualUnit): boolean => stripAnsiPlain(u.text).trim().length === 0;
+
+    const out: VisualUnit[] = [];
+    let i = 0;
+    while (i < len) {
+      if (!isBlankUnit(bodyUnits[i])) {
+        out.push(bodyUnits[i]);
+        i += 1;
+        continue;
+      }
+
+      let j = i + 1;
+      while (j < len && isBlankUnit(bodyUnits[j])) {
+        j += 1;
+      }
+      const runLen = j - i;
+      if (runLen < 3) {
+        for (let k = i; k < j; k++) {
+          out.push(bodyUnits[k]);
+        }
+      } else {
+        const isLeadingSpacer = i === 0 && !hasTopUnits;
+        let keptAny = false;
+        if (!isLeadingSpacer) {
+          // Keep 1 crisp blank separator row between content blocks / above status or composer
+          out.push(bodyUnits[i]);
+          keptAny = true;
+        }
+        // Always retain any cursor or scroll-anchor unit inside the run
+        for (let k = keptAny ? i + 1 : i; k < j; k++) {
+          if (isProtected(bodyUnits[k])) {
+            out.push(bodyUnits[k]);
+          }
+        }
+      }
+      i = j;
+    }
+
+    return out;
+  }
+
   private buildLayout(options: AltScrollViewportOptions): {
     rows: number;
     wrapCols: number | null;
@@ -3202,8 +3275,13 @@ export class AltScrollStitcher {
       bottomUnits.length
     );
 
+    const inlineBodyUnits =
+      effectiveMode === 'inline' && bottomUnits.length > 0
+        ? this.compactInlineSpacerUnits(bodyUnits, topUnits.length > 0)
+        : bodyUnits;
+
     const scrollableUnits =
-      effectiveMode === 'pinned' ? bodyUnits : [...topUnits, ...bodyUnits, ...bottomUnits];
+      effectiveMode === 'pinned' ? bodyUnits : [...topUnits, ...inlineBodyUnits, ...bottomUnits];
 
     const scrollableViewportRows =
       effectiveMode === 'pinned'

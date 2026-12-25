@@ -1703,6 +1703,8 @@ export function attachTerminalClipboardController(
     onSelectionMutated?: () => void;
     /** Optional visual row mapping from `adaptAnsiLinesToCols` so zoomed-font soft wraps copy without spurious `\n`. */
     getVisualRowMap?: () => readonly VisualRowMapping[] | null;
+    /** Optional predicate controlling whether mouseup selection refocuses `.xterm-helper-textarea` (false on mobile composer mode). */
+    shouldFocusOnPointerSelect?: () => boolean;
   },
 ): TerminalClipboardController {
   let pointerSelecting = false;
@@ -1787,8 +1789,11 @@ export function attachTerminalClipboardController(
         if (sel && sel.trim().length > 0) {
           copySelection(tGlobal('common.copied'), true);
         }
-        // Keep keyboard focus on terminal so immediate Ctrl+X / Ctrl+C / Ctrl+V works even if mouseup drifted outside hostEl
-        focusTerminalTextarea();
+        // Keep keyboard focus on terminal on desktop so immediate Ctrl+X / Ctrl+C / Ctrl+V works
+        // even if mouseup drifted outside hostEl (never steal focus into xterm textarea on mobile).
+        if (options.shouldFocusOnPointerSelect ? options.shouldFocusOnPointerSelect() : true) {
+          focusTerminalTextarea();
+        }
       }
       options.onPointerSelectEnd?.();
     }, 15);

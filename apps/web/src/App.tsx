@@ -116,8 +116,8 @@ export function App() {
     height: number;
     keyboardOpen: boolean;
   } | null>(null);
-  const mobileMaxHeightRef = useRef<{ orient: 'port' | 'land'; maxH: number }>({
-    orient: 'port',
+  const mobileMaxHeightRef = useRef<{ width: number; maxH: number }>({
+    width: 0,
     maxH: 0,
   });
 
@@ -130,15 +130,24 @@ export function App() {
     const syncViewport = () => {
       const nextTop = Math.max(0, Math.round(vv.offsetTop));
       const nextHeight = Math.max(180, Math.round(vv.height));
-      const orient: 'port' | 'land' = window.innerWidth > window.innerHeight ? 'land' : 'port';
+      const curWidth = Math.round(vv.width || window.innerWidth);
       const baseline = mobileMaxHeightRef.current;
-      if (baseline.orient !== orient) {
-        mobileMaxHeightRef.current = { orient, maxH: Math.max(nextHeight, window.innerHeight) };
+      // Only reset the baseline max height when viewport width genuinely changes (device rotation
+      // or window resize), NEVER when a tall soft keyboard shrinks portrait height below width
+      // (e.g. 390x370 / 412x390), which would falsely flip orientation and re-show bottom tabs!
+      if (baseline.width === 0 || Math.abs(baseline.width - curWidth) > 40) {
+        mobileMaxHeightRef.current = {
+          width: curWidth,
+          maxH: Math.max(nextHeight, window.innerHeight),
+        };
       } else if (nextHeight > baseline.maxH) {
         baseline.maxH = nextHeight;
       }
       const refMax = Math.max(mobileMaxHeightRef.current.maxH, window.innerHeight);
       const keyboardOpen = refMax - nextHeight > 110;
+      if (!keyboardOpen && window.scrollY !== 0) {
+        window.scrollTo(0, 0);
+      }
       setMobileViewport((prev) =>
         prev &&
         prev.top === nextTop &&
@@ -151,10 +160,12 @@ export function App() {
     syncViewport();
     vv.addEventListener('resize', syncViewport);
     vv.addEventListener('scroll', syncViewport);
+    window.addEventListener('resize', syncViewport);
     window.addEventListener('orientationchange', syncViewport);
     return () => {
       vv.removeEventListener('resize', syncViewport);
       vv.removeEventListener('scroll', syncViewport);
+      window.removeEventListener('resize', syncViewport);
       window.removeEventListener('orientationchange', syncViewport);
     };
   }, [isMobile]);

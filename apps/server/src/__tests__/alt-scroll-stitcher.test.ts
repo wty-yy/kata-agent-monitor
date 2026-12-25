@@ -2342,6 +2342,152 @@ describe('AltScrollStitcher', () => {
     const rAdj = detectAltScreenOverlayRegions(linesAdjacentTurn, 52, 80);
     expect(rAdj.bottomChromeStart).toBe(51);
   });
+
+  it('collapses tall desktop blank vertical layout spacers in mobile inline mode while keeping desktop pinned mode and 1-2 blank-line paragraph spacing intact', () => {
+    const WIDTH = 213;
+    const HEIGHT = 56;
+    const DIV = '─'.repeat(WIDTH);
+
+    // Reproduce 213x56 agy pane: 10 conversation lines at top, 39 blank layout spacer rows,
+    // followed by '⡇ Reading file...' + '└ Tip: ...' + composer box at rows 49..55.
+    const lines: string[] = [
+      '\x1b[1m\x1b[34m> Check Colab L4 GPU host config\x1b[0m',
+      '', // 1-line normal paragraph break (must stay!)
+      'Inspecting holomotion workspace files:',
+      '',
+      '', // 2-line normal section break (must stay!)
+      '  ✓ Checked GPU memory: NVIDIA L4 24GB',
+      '  ✓ Read configs/train_l4.yaml',
+    ];
+    while (lines.length < 49) {
+      lines.push('');
+    }
+    lines.push(
+      '\x1b[36m⡇\x1b[0m Reading file...',
+      '\x1b[90m└ Tip: Use /settings to configure your environment.\x1b[0m',
+      DIV,
+      '> ',
+      DIV,
+      `esc to cancel${' '.repeat(180)}Gemini Neon · xhigh`,
+      ''
+    );
+    expect(lines).toHaveLength(HEIGHT);
+
+    const stitcher = new AltScrollStitcher();
+    stitcher.ingestFrame({
+      paneKey: 'hongjun::%12',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: lines.slice(0, 55),
+      cursorX: 2,
+      cursorY: 52,
+      cursorVisible: true,
+      alternateOn: true,
+    });
+
+    // 1. Mobile inline mode (49 cols, 33 visible rows, overscanRows=10):
+    // Giant 42-row blank spacer collapses to 1 separator row so ALL conversation lines + Reading file... + composer fit cleanly!
+    const mobileVp = stitcher.renderViewport({
+      viewportRows: 33,
+      wrapCols: 49,
+      chromeMode: 'inline',
+      overscanRows: 10,
+    });
+    const visibleMobile = mobileVp.lines.slice(10, 10 + 33);
+    expect(visibleMobile.some((l) => l.includes('Check Colab L4 GPU host config'))).toBe(true);
+    expect(visibleMobile.some((l) => l.includes('Checked GPU memory'))).toBe(true);
+    expect(visibleMobile.some((l) => l.includes('Reading file...'))).toBe(true);
+    expect(visibleMobile.some((l) => l.includes('esc to cancel'))).toBe(true);
+    // Normal 1-row and 2-row paragraph spacing between conversation lines stays preserved
+    const firstIdx = visibleMobile.findIndex((l) => l.includes('Check Colab L4 GPU host config'));
+    const inspectIdx = visibleMobile.findIndex((l) => l.includes('Inspecting holomotion'));
+    const gpuIdx = visibleMobile.findIndex((l) => l.includes('Checked GPU memory'));
+    expect(inspectIdx - firstIdx).toBe(2); // 1 blank line preserved
+    expect(gpuIdx - inspectIdx).toBe(3); // 2 blank lines preserved
+    // Leading visible rows have ZERO giant blank void
+    expect(firstIdx).toBe(0);
+    // Cursor maps accurately onto the '> ' row inside the visible window
+    expect(mobileVp.cursorInViewport).toBe(true);
+    expect(mobileVp.lines[mobileVp.cursorViewportRow]).toContain('>');
+    expect(mobileVp.visualRowMap[mobileVp.cursorViewportRow].logicalLine).toBe(52);
+    // Logical line mapping for 'Reading file...' stays exact (row 49)
+    const readingIdx = mobileVp.lines.findIndex((l) => l.includes('Reading file...'));
+    expect(mobileVp.visualRowMap[readingIdx].logicalLine).toBe(49);
+
+    // 2. Desktop pinned mode (213 cols, 55 rows): 100% untouched (original 51 body rows preserved!)
+    const desktopVp = stitcher.renderViewport({
+      viewportRows: 55,
+      wrapCols: null,
+      chromeMode: 'pinned',
+    });
+    expect(desktopVp.effectiveChromeMode).toBe('pinned');
+    expect(desktopVp.lines).toHaveLength(55);
+    expect(desktopVp.lines[0]).toContain('Check Colab L4 GPU host config');
+    expect(desktopVp.lines[49]).toContain('Reading file...');
+
+    // 3. Fresh /clear session with 49 leading blank rows above 'Reading file...':
+    // Leading blank spacer collapses to 0 rows in mobile inline mode (no top blank void!)
+    const freshLines: string[] = Array.from({ length: 49 }, () => '');
+    freshLines.push(
+      '⡇ Reading file...',
+      '└ Tip: Use /settings to configure your environment.',
+      DIV,
+      '> ',
+      DIV,
+      'esc to cancel'
+    );
+    const freshStitcher = new AltScrollStitcher();
+    freshStitcher.ingestFrame({
+      paneKey: 'hongjun::%99',
+      width: WIDTH,
+      height: 55,
+      lines: freshLines,
+      cursorX: 2,
+      cursorY: 52,
+      cursorVisible: true,
+      alternateOn: true,
+    });
+    const freshMobileVp = freshStitcher.renderViewport({
+      viewportRows: 33,
+      wrapCols: 49,
+      chromeMode: 'inline',
+      overscanRows: 10,
+    });
+    expect(freshMobileVp.lines[10]).toContain('Reading file...');
+    expect(freshMobileVp.cursorInViewport).toBe(true);
+
+    // 4. Non-composer alt-screen app (bottomUnits.length === 0, e.g. vim/custom TUI): untouched!
+    const vimLines: string[] = [
+      'line 1',
+      '',
+      '',
+      '',
+      '',
+      '',
+      'line 7',
+      '~',
+      '~',
+      '~',
+    ];
+    const vimStitcher = new AltScrollStitcher();
+    vimStitcher.ingestFrame({
+      paneKey: 'local::%vim',
+      width: 80,
+      height: 10,
+      lines: vimLines,
+      cursorX: 0,
+      cursorY: 0,
+      cursorVisible: true,
+      alternateOn: true,
+    });
+    const vimVp = vimStitcher.renderViewport({
+      viewportRows: 10,
+      wrapCols: 49,
+      chromeMode: 'inline',
+    });
+    expect(vimVp.lines).toHaveLength(10);
+    expect(vimVp.lines[6]).toBe('line 7');
+  });
 });
 
 describe('pane-term-delta signed screenShift (-12..+12)', () => {

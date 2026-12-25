@@ -363,12 +363,20 @@
   overflow: hidden !important;
 }
 
-/* Mobile phone-width auto-wrap mode: lock exact viewport height with GPU-clipped overscan cushion */
+/* Mobile phone-width auto-wrap mode: lock exact viewport height with GPU-clipped overscan cushion.
+   Use `overflow: clip` (with `overflow: hidden` fallback) so Blink/WebKit can never treat `.xterm`
+   or the wrapped host as a scroll container and drift `scrollTop` during IME focus/resize. */
+.am-xterm-host-mobile-wrap {
+  overflow: hidden;
+  overflow: clip;
+}
+
 .am-xterm-host-mobile-wrap .xterm {
   width: 100%;
   height: 100%;
   padding: 4px 6px;
   overflow: hidden;
+  overflow: clip;
   clip-path: inset(4px 0 4px 0);
 }
 
@@ -376,6 +384,7 @@
   height: 100%;
   padding: 4px 6px;
   overflow: hidden;
+  overflow: clip;
   clip-path: inset(4px 0 4px 0);
 }
 

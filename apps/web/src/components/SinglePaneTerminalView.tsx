@@ -473,6 +473,9 @@ export function SinglePaneTerminalView({
   const disableAutoShrink = isMobile || isCoarsePointer;
   const disableAutoShrinkRef = useRef(disableAutoShrink);
   disableAutoShrinkRef.current = disableAutoShrink;
+  const isMobileTouchComposerMode = disableAutoShrink && showMobileKeybar;
+  const mobileComposerOnlyRef = useRef(isMobileTouchComposerMode);
+  mobileComposerOnlyRef.current = isMobileTouchComposerMode;
   const [mobileWrap, setMobileWrap] = useState<boolean>(() => readStoredMobileWrap());
   const mobileWrapRef = useRef(mobileWrap);
   mobileWrapRef.current = mobileWrap;
@@ -721,6 +724,7 @@ export function SinglePaneTerminalView({
   resetModifiersRef.current = resetModifiers;
 
   const focusTerminalKeepingKeyboard = useCallback(() => {
+    if (mobileComposerOnlyRef.current) return;
     const term = termRef.current;
     const ta = term?.textarea;
     if (ta) {
@@ -849,7 +853,7 @@ export function SinglePaneTerminalView({
       }
     }
 
-    if (options?.refocus && term) {
+    if (options?.refocus && term && !mobileComposerOnlyRef.current) {
       const ta = term.textarea;
       if (ta) {
         try {
@@ -995,9 +999,28 @@ export function SinglePaneTerminalView({
     };
   }, [selectMode, exitSelectMode]);
 
+  const resetMobileContainerScroll = useCallback(() => {
+    const hostEl = containerRef.current;
+    if (!hostEl) return;
+    if (hostEl.scrollTop !== 0) {
+      hostEl.scrollTop = 0;
+    }
+    const xtermEl = hostEl.querySelector('.xterm') as HTMLElement | null;
+    if (xtermEl && xtermEl.scrollTop !== 0) {
+      xtermEl.scrollTop = 0;
+    }
+    if (activeOverscanRowsRef.current > 0) {
+      const vpEl = hostEl.querySelector('.xterm-viewport') as HTMLElement | null;
+      if (vpEl && vpEl.scrollTop !== 0) {
+        vpEl.scrollTop = 0;
+      }
+    }
+  }, []);
+
   const applySubRowTransform = useCallback(() => {
     const hostEl = containerRef.current;
     if (!hostEl) return;
+    resetMobileContainerScroll();
     const screenEl = hostEl.querySelector('.xterm-screen') as HTMLElement | null;
     if (!screenEl) return;
     const overscan = activeOverscanRowsRef.current;
@@ -1012,7 +1035,7 @@ export function SinglePaneTerminalView({
     const yPx = -overscan * cellH + subRowPxRef.current;
     screenEl.style.transform = `translate3d(0, ${yPx.toFixed(2)}px, 0)`;
     screenEl.style.willChange = 'transform';
-  }, []);
+  }, [resetMobileContainerScroll]);
 
   const cancelScheduledAltSliceDraw = useCallback(() => {
     if (altSliceDrawRafRef.current !== null) {
@@ -1089,11 +1112,13 @@ export function SinglePaneTerminalView({
       overscanRows: number = 0,
     ) => {
       const currentFontSize = term.options.fontSize ?? appliedFontSizeRef.current;
-      if (Math.abs(currentFontSize - nextFontSize) >= 0.25) {
+      const fontSizeChanged = Math.abs(currentFontSize - nextFontSize) >= 0.25;
+      if (fontSizeChanged) {
         term.options.fontSize = nextFontSize;
       }
       const currentLineHeight = term.options.lineHeight ?? appliedLineHeightRef.current;
-      if (Math.abs(currentLineHeight - nextLineHeight) >= 0.015) {
+      const lineHeightChanged = Math.abs(currentLineHeight - nextLineHeight) >= 0.015;
+      if (lineHeightChanged) {
         term.options.lineHeight = nextLineHeight;
       }
       const actualApplied = term.options.fontSize ?? nextFontSize;
@@ -1104,7 +1129,9 @@ export function SinglePaneTerminalView({
         Math.abs(prev - actualApplied) >= 0.05 ? actualApplied : prev,
       );
 
-      const altRows = Math.max(5, effectiveAltRows ?? frame.height ?? 5);
+      const minMobileRows = disableAutoShrinkRef.current ? 4 : 5;
+      const minNormalRows = disableAutoShrinkRef.current ? 4 : 10;
+      const altRows = Math.max(minMobileRows, effectiveAltRows ?? frame.height ?? minMobileRows);
       const wrapMode =
         typeof overrideCols === 'number' && overrideCols >= 20 && overrideCols < frame.width;
       const visualAltRows = wrapMode
@@ -1114,7 +1141,7 @@ export function SinglePaneTerminalView({
       let visibleRows =
         frame.alternateOn && frame.height > 0
           ? visualAltRows
-          : Math.max(10, term.rows || 28);
+          : Math.max(minNormalRows, term.rows || 28);
 
       if (fit) {
         try {
@@ -1140,10 +1167,10 @@ export function SinglePaneTerminalView({
               // as older history stitches in beyond 1 screen.
               visibleRows =
                 disableAutoShrinkRef.current && overscanRows > 0
-                  ? Math.max(5, proposed.rows)
-                  : Math.max(5, Math.min(proposed.rows, visualAltRows));
+                  ? Math.max(minMobileRows, proposed.rows)
+                  : Math.max(minMobileRows, Math.min(proposed.rows, visualAltRows));
             } else {
-              visibleRows = Math.max(10, proposed.rows);
+              visibleRows = Math.max(minNormalRows, proposed.rows);
             }
           }
         } catch {
@@ -1159,13 +1186,19 @@ export function SinglePaneTerminalView({
       visibleAltRowsRef.current = visibleRows;
       activeOverscanRowsRef.current = safeOverscan;
       const targetRows = visibleRows + 2 * safeOverscan;
+      const didResize = term.cols !== targetCols || term.rows !== targetRows;
 
-      if (prevOverscan !== safeOverscan) {
+      if (prevOverscan !== safeOverscan || didResize) {
         subRowPxRef.current = 0;
         pendingTransformRebaseRef.current = null;
+        pendingRebaseOverflowPxRef.current = 0;
+        if (rebaseFallbackRafRef.current !== null) {
+          window.cancelAnimationFrame(rebaseFallbackRafRef.current);
+          rebaseFallbackRafRef.current = null;
+        }
       }
 
-      if (term.cols !== targetCols || term.rows !== targetRows) {
+      if (didResize) {
         try {
           // Suppress transient xterm onScroll events triggered by resize so altLocalViewportOffsetRef
           // and stickToBottomRef are never corrupted when toggling fullscreen or opening the keyboard.
@@ -1179,9 +1212,12 @@ export function SinglePaneTerminalView({
 
       const estCellH = Math.max(6, actualApplied * charHeightRatioRef.current * actualLineHeight);
       const screenElNow = containerRef.current?.querySelector('.xterm-screen') as HTMLElement | null;
-      if (screenElNow && term.rows > 0) {
+      // Only divide DOM `.xterm-screen` height by `term.rows` when rows/font/lineHeight did NOT
+      // just change synchronously; immediately after `term.resize()`, DomRenderer still holds the
+      // previous row count's height until the next frame, which would severely corrupt `translate3d`.
+      if (!didResize && !fontSizeChanged && !lineHeightChanged && screenElNow && term.rows > 0) {
         const measuredH = screenElNow.getBoundingClientRect().height / term.rows;
-        if (measuredH >= 4 && measuredH <= 48) {
+        if (measuredH >= 4 && measuredH <= 48 && Math.abs(measuredH - estCellH) <= estCellH * 0.45) {
           actualCellHeightPxRef.current = measuredH;
         } else {
           actualCellHeightPxRef.current = estCellH;
@@ -1269,8 +1305,15 @@ export function SinglePaneTerminalView({
         cellRatioRef.current = Math.max(MIN_CELL_RATIO, Math.min(MAX_CELL_RATIO, rawRatio));
       }
 
+      const estCellH = Math.max(6, appliedSize * charHeightRatioRef.current * appliedLh);
       const measuredCellH = term.rows > 0 && screenRect.height > 0 ? screenRect.height / term.rows : 0;
-      if (measuredCellH >= 4 && measuredCellH <= 48 && appliedSize > 0 && appliedLh > 0) {
+      if (
+        measuredCellH >= 4 &&
+        measuredCellH <= 48 &&
+        appliedSize > 0 &&
+        appliedLh > 0 &&
+        Math.abs(measuredCellH - estCellH) <= estCellH * 0.45
+      ) {
         if (Math.abs(actualCellHeightPxRef.current - measuredCellH) >= 0.05) {
           actualCellHeightPxRef.current = measuredCellH;
           applySubRowTransform();
@@ -1281,6 +1324,7 @@ export function SinglePaneTerminalView({
           Math.min(MAX_CHAR_HEIGHT_RATIO, rawHRatio),
         );
       }
+      resetMobileContainerScroll();
 
       // Mobile exact-viewport vertical calibration (works both with keyboard closed AND open):
       // 1) Eliminates 1px DPR overflow if xterm cell height quantized slightly taller than estimated,
@@ -1708,6 +1752,13 @@ export function SinglePaneTerminalView({
           maxFailedMobileLhRef.current = null;
           lockedMaxFontRef.current = null;
           lockedWrapColsRef.current = null;
+          if (
+            !prevCtx ||
+            Math.abs(prevCtx.hostWidth - hostWidth) >= 4 ||
+            Math.abs(prevCtx.hostHeight - hostHeight) >= 4
+          ) {
+            lastPaintedRowsRef.current = null;
+          }
           if (mobileGeometryChanged && !activelyScrolling) {
             lockedMobileFitRef.current = null;
           } else if (
@@ -2116,6 +2167,7 @@ export function SinglePaneTerminalView({
           } else {
             altLocalViewportOffsetRef.current = 0;
             term.scrollToBottom();
+            resetMobileContainerScroll();
           }
           if (pendingWritesRef.current === 0 && activeSavedSelectionRef.current) {
             const saved = activeSavedSelectionRef.current;
@@ -2715,6 +2767,38 @@ export function SinglePaneTerminalView({
     });
 
     term.open(hostEl);
+    // On mobile touch devices with the WeChat bottom composer, lock xterm's hidden helper
+    // textarea against accidental focus/IME popups so tapping the upper terminal never summons
+    // the system keyboard or triggers browser focus-scroll inside `.xterm`.
+    const syncXtermTextareaMobileLock = () => {
+      const ta = term.textarea;
+      if (!ta) return;
+      if (mobileComposerOnlyRef.current) {
+        ta.setAttribute('inputmode', 'none');
+        ta.readOnly = true;
+        ta.tabIndex = -1;
+        ta.setAttribute('aria-hidden', 'true');
+        if (document.activeElement === ta) {
+          ta.blur();
+        }
+      } else {
+        ta.removeAttribute('inputmode');
+        ta.readOnly = false;
+        ta.tabIndex = 0;
+        ta.removeAttribute('aria-hidden');
+      }
+    };
+    syncXtermTextareaMobileLock();
+    const onXtermTextareaFocus = () => {
+      if (!mobileComposerOnlyRef.current) return;
+      try {
+        term.textarea?.blur();
+      } catch {
+        // ignore
+      }
+      resetMobileContainerScroll();
+    };
+    term.textarea?.addEventListener('focus', onXtermTextareaFocus);
     // Mark xterm.js coreService.isCursorInitialized = true without focusing the textarea,
     // so unfocused mobile panes immediately display the inferred INSERT/NORMAL/REPLACE cursor
     // without unexpectedly popping up the soft keyboard.
@@ -2881,6 +2965,7 @@ export function SinglePaneTerminalView({
       onRawCtrlVFallback: handleRawCtrlVFallback,
       onFeedback: showClipboardHud,
       getVisualRowMap: () => visualRowMapRef.current,
+      shouldFocusOnPointerSelect: () => !mobileComposerOnlyRef.current,
       onSelectionMutated: () => {
         selectionMutationSeqRef.current += 1;
         activeSavedSelectionRef.current = null;
@@ -3926,6 +4011,15 @@ export function SinglePaneTerminalView({
     // focus/refresh during mousedown, which detaches the mousedown target and causes browsers
     // to suppress the synthetic DOM `click` event right on the input box.
     const onMouseDown = (ev: MouseEvent) => {
+      if (mobileComposerOnlyRef.current) {
+        mouseDownPointRef.current = null;
+        // Stop propagation in capture phase BEFORE xterm.js's bubble mousedown listener on
+        // `.xterm-screen` runs `e.preventDefault(); this.focus()`, which would steal focus into
+        // `.xterm-helper-textarea`, summon the mobile soft keyboard, and prevent dismissing the
+        // WeChat composer keyboard when tapping the upper terminal.
+        ev.stopPropagation();
+        return;
+      }
       if (
         ev.button === 0 &&
         ev.detail <= 1 &&
@@ -3943,7 +4037,7 @@ export function SinglePaneTerminalView({
     const onMouseUp = (ev: MouseEvent) => {
       const downPt = mouseDownPointRef.current;
       mouseDownPointRef.current = null;
-      if (disposed || !downPt || ev.button !== 0 || selectModeRef.current) {
+      if (disposed || !downPt || ev.button !== 0 || selectModeRef.current || mobileComposerOnlyRef.current) {
         return;
       }
       const now = performance.now();
@@ -4619,9 +4713,30 @@ export function SinglePaneTerminalView({
         const moveDist = Math.hypot(endTouch.clientX - touchStartX, endTouch.clientY - touchStartY);
         if (moveDist < 12) {
           lastTapClickHandledAtRef.current = now;
-          const frame = lastFrameRef.current;
-          if (frame && frame.mouseEnabled) {
-            emitRemoteClick(endTouch.clientX, endTouch.clientY, frame);
+          // If the mobile WeChat composer is currently focused (soft keyboard open), tapping the
+          // upper terminal cleanly dismisses the keyboard without firing a stray remote TUI click.
+          if (mobileComposerOnlyRef.current) {
+            const activeEl = document.activeElement as HTMLElement | null;
+            const isComposerActive =
+              composerFocusedRef.current ||
+              Boolean(activeEl?.getAttribute?.('data-mobile-composer-input'));
+            if (isComposerActive) {
+              try {
+                activeEl?.blur();
+              } catch {
+                // ignore
+              }
+            } else {
+              const frame = lastFrameRef.current;
+              if (frame && frame.mouseEnabled) {
+                emitRemoteClick(endTouch.clientX, endTouch.clientY, frame);
+              }
+            }
+          } else {
+            const frame = lastFrameRef.current;
+            if (frame && frame.mouseEnabled) {
+              emitRemoteClick(endTouch.clientX, endTouch.clientY, frame);
+            }
           }
         }
       }
@@ -4727,6 +4842,27 @@ export function SinglePaneTerminalView({
     const scrollDisp = term.onScroll(handleScrollCheck);
     const renderDisp = term.onRender(() => {
       renderObservedForTokenRef.current = rebaseTokenRef.current;
+      if (activeOverscanRowsRef.current > 0 && term.rows > 0) {
+        const screenElNow = hostEl.querySelector('.xterm-screen') as HTMLElement | null;
+        if (screenElNow) {
+          const measuredH = screenElNow.getBoundingClientRect().height / term.rows;
+          const estCellH = Math.max(
+            6,
+            (appliedFontSizeRef.current || fontSizeRef.current) *
+              charHeightRatioRef.current *
+              (appliedLineHeightRef.current || DEFAULT_LINE_HEIGHT),
+          );
+          if (
+            measuredH >= 4 &&
+            measuredH <= 48 &&
+            Math.abs(measuredH - estCellH) <= estCellH * 0.45 &&
+            Math.abs(measuredH - actualCellHeightPxRef.current) >= 0.05
+          ) {
+            actualCellHeightPxRef.current = measuredH;
+            applySubRowTransform();
+          }
+        }
+      }
       commitPendingTransformRebase();
     });
     const selectionDisp = term.onSelectionChange(() => {
@@ -5078,14 +5214,16 @@ export function SinglePaneTerminalView({
     connectSocket(false);
 
     let resizeTimer: number | null = null;
-    const ro = new ResizeObserver(() => {
+    const scheduleHostResync = () => {
       if (disposed) return;
       // Ignore browser scrollTop clamping events triggered synchronously by container height resize
       // (e.g. toggling fullscreen or opening/closing mobile keyboard) so user scroll position stays intact.
       ignoreScrollUntilRef.current = performance.now() + 220;
+      resetMobileContainerScroll();
       if (resizeTimer) window.clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => {
         if (disposed) return;
+        resetMobileContainerScroll();
         if (selectModeRef.current || clipboardCtrl?.isPointerSelecting()) {
           if (lastFrameRef.current) {
             pendingFrameRef.current = lastFrameRef.current;
@@ -5095,6 +5233,7 @@ export function SinglePaneTerminalView({
         }
         const frame = lastFrameRef.current;
         if (frame && (frame.alternateOn || stickToBottomRef.current)) {
+          lastPaintedRowsRef.current = null;
           renderFrameToXterm(frame);
         } else if (frame) {
           verifyPassCountRef.current = 0;
@@ -5150,8 +5289,23 @@ export function SinglePaneTerminalView({
           }
         }
       }, 70);
-    });
+    };
+    const ro = new ResizeObserver(scheduleHostResync);
     ro.observe(hostEl);
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    const onVisualViewportSync = () => {
+      if (disposed || !disableAutoShrinkRef.current) return;
+      resetMobileContainerScroll();
+      const prevCtx = lastFitContextRef.current;
+      if (
+        !prevCtx ||
+        Math.abs(prevCtx.hostHeight - hostEl.clientHeight) >= 4 ||
+        Math.abs(prevCtx.hostWidth - hostEl.clientWidth) >= 4
+      ) {
+        scheduleHostResync();
+      }
+    };
+    vv?.addEventListener('resize', onVisualViewportSync);
 
     return () => {
       disposed = true;
@@ -5201,6 +5355,8 @@ export function SinglePaneTerminalView({
       isTouchDraggingRef.current = false;
       isMomentumActiveRef.current = false;
       ro.disconnect();
+      vv?.removeEventListener('resize', onVisualViewportSync);
+      term.textarea?.removeEventListener('focus', onXtermTextareaFocus);
       clipboardCtrl?.dispose();
       clipboardCtrlRef.current = null;
       activeSavedSelectionRef.current = null;
@@ -5262,6 +5418,26 @@ export function SinglePaneTerminalView({
     if (!term) return;
     term.options.theme = getXtermTheme(terminalTheme);
   }, [terminalTheme]);
+
+  // Keep `.xterm-helper-textarea` mobile IME lock synchronized if viewport/pointer mode changes
+  useEffect(() => {
+    const ta = termRef.current?.textarea;
+    if (!ta) return;
+    if (isMobileTouchComposerMode) {
+      ta.setAttribute('inputmode', 'none');
+      ta.readOnly = true;
+      ta.tabIndex = -1;
+      ta.setAttribute('aria-hidden', 'true');
+      if (document.activeElement === ta) {
+        ta.blur();
+      }
+    } else {
+      ta.removeAttribute('inputmode');
+      ta.readOnly = false;
+      ta.tabIndex = 0;
+      ta.removeAttribute('aria-hidden');
+    }
+  }, [isMobileTouchComposerMode]);
 
   // Reset alt-screen stitcher & refresh frame cleanly when tmux zoom state toggles
   useEffect(() => {
