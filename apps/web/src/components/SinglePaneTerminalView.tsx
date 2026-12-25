@@ -3944,21 +3944,34 @@ export function SinglePaneTerminalView({
         <TerminalPinchZoomBadge fontSize={pinchHudSize} />
         <TerminalClipboardBadge label={pinchHudSize === null ? clipboardHudLabel : null} />
 
-        {/* Floating "Back to bottom" pill when user scrolls up into history */}
+        {/* Floating compact "Back to bottom" icon button when user scrolls up into history */}
         <AnimatePresence>
           {!isAtBottom && !selectMode && (
             <motion.button
               type="button"
-              initial={{ opacity: 0, y: 10, scale: 0.94 }}
+              initial={{ opacity: 0, y: 10, scale: 0.92 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 8, scale: 0.94 }}
+              exit={{ opacity: 0, y: 8, scale: 0.92 }}
+              whileTap={{ scale: 0.92 }}
               transition={{ duration: 0.16, ease: 'easeOut' }}
               onClick={handleScrollToBottom}
-              className="absolute right-5 bottom-4 z-10 inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-hover)] bg-[var(--bg-elevated)] px-3.5 text-[12px] font-medium text-[var(--text-primary)] hover:border-[var(--color-accent)]"
+              title={hasUnseenOutput ? t('term.newOutputScrollBottom') : t('term.scrollBottom')}
+              aria-label={hasUnseenOutput ? t('term.newOutputScrollBottom') : t('term.scrollBottom')}
+              className={clsx(
+                'absolute right-3.5 bottom-3.5 z-10 inline-flex h-[34px] w-[34px] items-center justify-center rounded-full border bg-[var(--bg-elevated)]/90 text-[var(--text-primary)] backdrop-blur-sm transition-colors hover:border-[var(--color-accent)] hover:bg-[var(--bg-elevated)] hover:text-[var(--color-accent)]',
+                hasUnseenOutput
+                  ? 'border-[var(--border-accent)]'
+                  : 'border-[var(--border-hover)]',
+              )}
               style={{ boxShadow: 'var(--shadow-floating)' }}
             >
-              <ArrowDown className="h-3.5 w-3.5" />
-              <span>{hasUnseenOutput ? t('term.newOutputScrollBottom') : t('term.scrollBottom')}</span>
+              <ArrowDown className="h-4 w-4" strokeWidth={2.1} aria-hidden="true" />
+              {hasUnseenOutput && (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute top-0 right-0 h-2.5 w-2.5 rounded-full bg-[var(--color-accent)] ring-2 ring-[var(--bg-elevated)]"
+                />
+              )}
             </motion.button>
           )}
         </AnimatePresence>

@@ -762,20 +762,23 @@ export function StandaloneConversationView({
         </div>
       </div>
 
-      {/* Floating Scroll-to-Bottom Pill */}
+      {/* Floating compact Scroll-to-Bottom icon button */}
       <AnimatePresence>
         {showScrollBottom && (
           <motion.button
             type="button"
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 8 }}
-            transition={{ duration: 0.14 }}
+            initial={{ opacity: 0, y: 10, scale: 0.92 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 8, scale: 0.92 }}
+            whileTap={{ scale: 0.92 }}
+            transition={{ duration: 0.16, ease: 'easeOut' }}
             onClick={() => scrollToBottom(true)}
-            className="absolute right-5 bottom-16 z-10 inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-hover)] bg-[var(--bg-elevated)] px-3.5 text-[12px] font-medium text-[var(--text-primary)] shadow-md hover:border-[var(--color-accent)]"
+            title={t('term.scrollBottom')}
+            aria-label={t('term.scrollBottom')}
+            className="absolute right-4 bottom-16 z-10 inline-flex h-[34px] w-[34px] items-center justify-center rounded-full border border-[var(--border-hover)] bg-[var(--bg-elevated)]/90 text-[var(--text-primary)] backdrop-blur-sm transition-colors hover:border-[var(--color-accent)] hover:bg-[var(--bg-elevated)] hover:text-[var(--color-accent)]"
+            style={{ boxShadow: 'var(--shadow-floating)' }}
           >
-            <ArrowDown className="h-3.5 w-3.5" />
-            <span>{t('term.scrollBottom')}</span>
+            <ArrowDown className="h-4 w-4" strokeWidth={2.1} aria-hidden="true" />
           </motion.button>
         )}
       </AnimatePresence>
