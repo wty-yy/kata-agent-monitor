@@ -29,8 +29,12 @@ export function getTerminalFontAutoFitStorageKey(isMobile = false): string {
   return isMobile ? MOBILE_TERMINAL_FONT_AUTOFIT_STORAGE_KEY : TERMINAL_FONT_AUTOFIT_STORAGE_KEY;
 }
 
+// Keep symbol-complete 1-cell monospace fallbacks (Menlo / DejaVu Sans Mono / Liberation Mono /
+// Consolas / Noto Sans Mono / Courier New) strictly BEFORE CJK fonts so East-Asian-Ambiguous
+// 1-cell terminal glyphs (≥, ≤, ≠, ±, ↔, ∈, arrows, math/set operators, box drawing, bullets)
+// never fall into 2-cell full-width CJK glyphs and collide with the next cell in xterm.js.
 export const TERMINAL_FONT_FAMILY =
-  "'CaskaydiaCove Nerd Font', 'CaskaydiaCove NFM', 'CaskaydiaCove Nerd Font Mono', 'JetBrains Mono', 'Fira Code', 'Cascadia Mono', 'Noto Sans Mono CJK SC', 'Sarasa Mono SC', 'PingFang SC', 'Microsoft YaHei', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
+  "'CaskaydiaCove Nerd Font Mono', 'CaskaydiaCove NFM', 'CaskaydiaCove Nerd Font', 'JetBrains Mono', 'Fira Code', 'Cascadia Mono', 'Cascadia Code', ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, 'DejaVu Sans Mono', 'Liberation Mono', Consolas, 'Ubuntu Mono', 'Roboto Mono', 'Droid Sans Mono', 'Noto Sans Mono', 'Courier New', 'AM Terminal Symbols', 'Noto Sans Mono CJK SC', 'Sarasa Mono SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', monospace";
 
 export function clampTerminalFontSize(
   size: number,

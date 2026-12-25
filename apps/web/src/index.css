@@ -2,12 +2,22 @@
 @import '@xterm/xterm/css/xterm.css';
 @import './styles/theme.css';
 
+/* Local 1-cell monospace fallback strictly scoped to technical TUI symbols (⎿ U+23BF, ⏺ U+23FA)
+   and Braille spinners (U+2800-28FF) without hijacking color emoji presentation codepoints. */
+@font-face {
+  font-family: 'AM Terminal Symbols';
+  src: local('FreeMono');
+  font-weight: 100 900;
+  font-style: normal;
+  unicode-range: U+2300-2319, U+231C-2328, U+232B-23CF, U+23FA, U+2800-28FF;
+}
+
 @layer base {
   :root {
     --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC',
       'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
-    --font-mono: 'JetBrains Mono', 'Geist Mono', 'SFMono-Regular', Menlo, Monaco, Consolas,
-      'Liberation Mono', monospace;
+    --font-mono: 'JetBrains Mono', 'Geist Mono', 'SFMono-Regular', Menlo, Monaco,
+      'DejaVu Sans Mono', Consolas, 'Liberation Mono', monospace;
   }
 
   *,
@@ -312,7 +322,7 @@
 .am-xterm-host .composition-view {
   font-kerning: none;
   font-variant-ligatures: none;
-  font-feature-settings: "chws" 0, "vchw" 0, "halt" 0, "palt" 0, "kern" 0;
+  font-feature-settings: "chws" 0, "vchw" 0, "halt" 0, "palt" 0, "kern" 0, "liga" 0, "calt" 0;
   text-spacing-trim: space-all;
 }
 
