@@ -636,8 +636,7 @@ export function PriorityQueueSection({
         <div
           role="tablist"
           aria-label={t('queue.tablistAria')}
-          style={{ scrollbarWidth: 'none' }}
-          className="inline-flex h-7 min-w-0 items-center gap-0.5 overflow-x-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-inset)] p-0.5"
+          className="no-scrollbar inline-flex h-[26px] min-w-0 items-center gap-0.5 overflow-x-auto overflow-y-hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-inset)] p-[2px]"
         >
           <button
             type="button"
@@ -646,7 +645,7 @@ export function PriorityQueueSection({
             aria-selected={activeTab === 'attention'}
             onClick={() => setActiveTab('attention')}
             className={clsx(
-              'relative inline-flex h-[22px] shrink-0 items-center rounded-[4px] whitespace-nowrap transition-colors active:scale-[0.97]',
+              'relative inline-flex h-[20px] shrink-0 items-center rounded-[4px] whitespace-nowrap transition-colors active:scale-[0.97]',
               narrow ? 'px-1 text-[11px]' : 'px-1.5 text-[11.5px]',
               activeTab === 'attention'
                 ? 'font-semibold text-[var(--text-primary)]'
@@ -689,7 +688,7 @@ export function PriorityQueueSection({
             title={t('queue.activeTabTitle')}
             onClick={() => setActiveTab('active')}
             className={clsx(
-              'relative inline-flex h-[22px] shrink-0 items-center rounded-[4px] whitespace-nowrap transition-colors active:scale-[0.97]',
+              'relative inline-flex h-[20px] shrink-0 items-center rounded-[4px] whitespace-nowrap transition-colors active:scale-[0.97]',
               narrow ? 'px-1 text-[11px]' : 'px-1.5 text-[11.5px]',
               activeTab === 'active'
                 ? 'font-semibold text-[var(--text-primary)]'
@@ -739,7 +738,7 @@ export function PriorityQueueSection({
             aria-selected={activeTab === 'recent'}
             onClick={() => setActiveTab('recent')}
             className={clsx(
-              'relative inline-flex h-[22px] shrink-0 items-center rounded-[4px] whitespace-nowrap transition-colors active:scale-[0.97]',
+              'relative inline-flex h-[20px] shrink-0 items-center rounded-[4px] whitespace-nowrap transition-colors active:scale-[0.97]',
               narrow ? 'px-1 text-[11px]' : 'px-1.5 text-[11.5px]',
               activeTab === 'recent'
                 ? 'font-semibold text-[var(--text-primary)]'
