@@ -150,9 +150,9 @@ const MIN_MOBILE_WRAP_COLS = 24;
 const MAX_NATIVE_ALT_VISUAL_ROWS = 600;
 const MAX_VERIFY_PASSES = 4;
 const MOBILE_WRAP_STORAGE_KEY = 'am-term-mobile-wrap-v1';
-const ALT_OVERSCAN_ROWS = 6;
-const ALT_PREFETCH_THRESHOLD_ROWS = 20;
-const ALT_EDGE_PREFETCH_COOLDOWN_MS = 75;
+const ALT_OVERSCAN_ROWS = 10;
+const ALT_PREFETCH_THRESHOLD_ROWS = 36;
+const ALT_EDGE_PREFETCH_COOLDOWN_MS = 60;
 const DESKTOP_LOCAL_ROW_PX = 18;
 const DESKTOP_REMOTE_WHEEL_PX = 100;
 
@@ -527,6 +527,8 @@ export function SinglePaneTerminalView({
     nextRowsBelow: number;
   } | null>(null);
   const rebaseTokenRef = useRef<number>(0);
+  const renderObservedForTokenRef = useRef<number>(0);
+  const pendingRebaseOverflowPxRef = useRef<number>(0);
   const rebaseFallbackRafRef = useRef<number | null>(null);
   const onAfterRebaseCommitRef = useRef<(() => void) | null>(null);
   const isTouchDraggingRef = useRef(false);
@@ -981,6 +983,7 @@ export function SinglePaneTerminalView({
 
   const resetOverscanTransform = useCallback(() => {
     pendingTransformRebaseRef.current = null;
+    pendingRebaseOverflowPxRef.current = 0;
     if (rebaseFallbackRafRef.current !== null) {
       window.cancelAnimationFrame(rebaseFallbackRafRef.current);
       rebaseFallbackRafRef.current = null;
@@ -1017,17 +1020,17 @@ export function SinglePaneTerminalView({
       if (rebaseFallbackRafRef.current !== null) {
         window.cancelAnimationFrame(rebaseFallbackRafRef.current);
       }
+      // Single RAF fallback: `term.write`'s callback runs only after buffer parse completes,
+      // so the very next animation frame already has the repainted DOM ready.
       rebaseFallbackRafRef.current = window.requestAnimationFrame(() => {
-        rebaseFallbackRafRef.current = window.requestAnimationFrame(() => {
-          rebaseFallbackRafRef.current = null;
-          if (
-            !disposedRef.current &&
-            pendingTransformRebaseRef.current?.token === token &&
-            pendingTransformRebaseRef.current.ready
-          ) {
-            commitPendingTransformRebase();
-          }
-        });
+        rebaseFallbackRafRef.current = null;
+        if (
+          !disposedRef.current &&
+          pendingTransformRebaseRef.current?.token === token &&
+          pendingTransformRebaseRef.current.ready
+        ) {
+          commitPendingTransformRebase();
+        }
       });
     },
     [commitPendingTransformRebase],
@@ -1092,7 +1095,13 @@ export function SinglePaneTerminalView({
             if (frame.alternateOn && frame.height > 0) {
               // Fit alt-screen TUI panes to exact viewport height on BOTH desktop and mobile
               // so `baseY === 0` (zero vertical overflow, zero vertical scrollbar).
-              visibleRows = Math.max(5, Math.min(proposed.rows, visualAltRows));
+              // On mobile overscan mode, keep the full viewport row capacity (`proposed.rows`)
+              // so short split panes (e.g. 106x18) never trigger a mid-scroll `term.resize()`
+              // as older history stitches in beyond 1 screen.
+              visibleRows =
+                disableAutoShrinkRef.current && overscanRows > 0
+                  ? Math.max(5, proposed.rows)
+                  : Math.max(5, Math.min(proposed.rows, visualAltRows));
             } else {
               visibleRows = Math.max(10, proposed.rows);
             }
@@ -1835,8 +1844,10 @@ export function SinglePaneTerminalView({
           prefetchThresholdRows: ALT_PREFETCH_THRESHOLD_ROWS,
         });
         const totalStitchedVisualRows = vp.totalScrollableRows + vp.topChromeRows + vp.bottomChromeRows;
+        // Always enable symmetric overscan on mobile inline alt-screen panes so short split panes
+        // (e.g. 106x18) never toggle overscan / trigger a mid-swipe resize once remote history loads.
         const desiredOverscan =
-          disableAutoShrinkRef.current && altChromeMode === 'inline' && totalStitchedVisualRows > probeVisibleRows
+          disableAutoShrinkRef.current && altChromeMode === 'inline'
             ? ALT_OVERSCAN_ROWS
             : 0;
 
@@ -1994,7 +2005,11 @@ export function SinglePaneTerminalView({
           ignoreScrollUntilRef.current = performance.now() + 80;
           if (pendingTransformRebaseRef.current?.token === writeToken) {
             pendingTransformRebaseRef.current.ready = true;
-            scheduleRebaseFallbackCommit(writeToken);
+            if (renderObservedForTokenRef.current >= writeToken) {
+              commitPendingTransformRebase();
+            } else {
+              scheduleRebaseFallbackCommit(writeToken);
+            }
           }
           const hostElToggle = containerRef.current;
           const baseY = term.buffer.active.baseY;
@@ -2267,7 +2282,11 @@ export function SinglePaneTerminalView({
         ignoreScrollUntilRef.current = performance.now() + 60;
         if (pendingTransformRebaseRef.current?.token === writeToken) {
           pendingTransformRebaseRef.current.ready = true;
-          scheduleRebaseFallbackCommit(writeToken);
+          if (renderObservedForTokenRef.current >= writeToken) {
+            commitPendingTransformRebase();
+          } else {
+            scheduleRebaseFallbackCommit(writeToken);
+          }
         }
         if (term.buffer.active.baseY === 0) {
           term.scrollToBottom();
@@ -2442,8 +2461,11 @@ export function SinglePaneTerminalView({
     lastAltRenderMetaRef.current = null;
     lastPaintedRowsRef.current = null;
     pendingRemoteScrollUpRef.current = null;
+    visibleAltRowsRef.current = 30;
     activeOverscanRowsRef.current = 0;
     subRowPxRef.current = 0;
+    pendingRebaseOverflowPxRef.current = 0;
+    renderObservedForTokenRef.current = 0;
     renderedScrollBoundsRef.current = { rowsAbove: 0, rowsBelow: 0 };
     pendingTransformRebaseRef.current = null;
     if (rebaseFallbackRafRef.current !== null) {
@@ -2973,9 +2995,21 @@ export function SinglePaneTerminalView({
     };
     syncRemoteToBottomRef.current = syncRemoteToBottom;
 
-    // Proactive edge prefetch: start prefetching ~20 rows ahead of the cached edge (and send
-    // 2 coalesced ticks when <= 8 rows remain) so stitched history stays comfortably ahead of
-    // fast thumb flicks & SSH latency without hitting the wall.
+    // Scale remote wheel burst size to the pane's scrollable body height so tall panes (213x56)
+    // preload 2-3x faster over SSH while tiny split panes (106x18, ~8-12 body rows) always
+    // preserve >=60% frame overlap for lossless AltScrollStitcher alignment.
+    const getMaxSafeRemoteWheelTicks = (vp: AltScrollViewportResult | null): number => {
+      const bodyH = vp
+        ? Math.max(1, vp.remoteBodyRowRange.endRow0 - vp.remoteBodyRowRange.startRow0 + 1)
+        : 24;
+      if (bodyH <= 14) return 1;
+      if (bodyH <= 24) return 2;
+      return MAX_REMOTE_WHEEL_BURST;
+    };
+
+    // Proactive edge prefetch: start prefetching ~36 rows ahead of the cached edge (and send
+    // 2-3 safe ticks based on body height) so stitched history stays well ahead of fast thumb
+    // flicks & 300ms+ SSH latency without hitting the top wall.
     let lastEdgePrefetchAt = 0;
     let lastEdgePrefetchDir: 'up' | 'down' | null = null;
     const maybeTriggerEdgePrefetch = (
@@ -3000,7 +3034,8 @@ export function SinglePaneTerminalView({
       lastEdgePrefetchDir = dir;
       const remaining =
         dir === 'up' ? vp.edgePrefetch.rowsAboveViewport : vp.edgePrefetch.rowsBelowViewport;
-      const ticks = remaining <= 8 ? 2 : 1;
+      const safeMax = getMaxSafeRemoteWheelTicks(vp);
+      const ticks = remaining <= 16 ? safeMax : Math.min(2, safeMax);
       queueRemoteWheel(dir, ticks, clientX, clientY);
     };
 
@@ -3017,7 +3052,7 @@ export function SinglePaneTerminalView({
       const bounds = renderedScrollBoundsRef.current;
       const maxUpPx = Math.min(overscan, bounds.rowsAbove) * cellH;
       const minDownPx = -Math.min(overscan, bounds.rowsBelow) * cellH;
-      const rebaseTriggerPx = cellH * 1.5;
+      const rebaseTriggerPx = cellH * 2.0;
       const atCushionLimit =
         (curSub > 0 && curSub >= maxUpPx - 0.5 && bounds.rowsAbove > overscan) ||
         (curSub < 0 && curSub <= minDownPx + 0.5 && bounds.rowsBelow > overscan);
@@ -3048,15 +3083,7 @@ export function SinglePaneTerminalView({
       }
     };
 
-    onAfterRebaseCommitRef.current = () => {
-      if (disposed || activeOverscanRowsRef.current <= 0) return;
-      const curSub = subRowPxRef.current;
-      if (Math.abs(curSub) >= Math.max(8, actualCellHeightPxRef.current) * 1.5) {
-        triggerOverscanRebaseIfNeeded(curSub > 0 ? 'up' : 'down');
-      }
-    };
-
-    // Sub-pixel 120Hz GPU compositor scroll inside the 6-row overscan cushion:
+    // Sub-pixel 120Hz GPU compositor scroll inside the 10-row overscan cushion:
     // Every 1px of finger motion translates `.xterm-screen` by 1px with 0ms lag & 0 DOM writes,
     // rebasing cleanly in the background inside `term.onRender` with 0.0px twitch.
     const scrollAltPixels = (
@@ -3114,12 +3141,35 @@ export function SinglePaneTerminalView({
         Boolean(pendingTransformRebaseRef.current) &&
         hasMoreLocalBeyondCushion;
 
+      if (waitingForRebase) {
+        // Bank overflow pixels while the rebase finishes instead of discarding them on fast flicks
+        const maxBank = cellH * 4;
+        pendingRebaseOverflowPxRef.current = Math.max(
+          -maxBank,
+          Math.min(maxBank, pendingRebaseOverflowPxRef.current + remainingPx),
+        );
+      }
+
       return {
         consumedPx,
         remainingPx: waitingForRebase ? 0 : remainingPx,
         viewport: latestVp,
         waitingForRebase,
       };
+    };
+
+    onAfterRebaseCommitRef.current = () => {
+      if (disposed || activeOverscanRowsRef.current <= 0) return;
+      const banked = pendingRebaseOverflowPxRef.current;
+      if (Math.abs(banked) >= 0.5) {
+        pendingRebaseOverflowPxRef.current = 0;
+        scrollAltPixels(banked);
+        return;
+      }
+      const curSub = subRowPxRef.current;
+      if (Math.abs(curSub) >= Math.max(8, actualCellHeightPxRef.current) * 2.0) {
+        triggerOverscanRebaseIfNeeded(curSub > 0 ? 'up' : 'down');
+      }
     };
 
     const recordPendingRemoteScrollUp = (wantedVisualRows: number) => {
@@ -3319,9 +3369,10 @@ export function SinglePaneTerminalView({
               )
             : deltaPx;
 
+        const maxSafeTicks = getMaxSafeRemoteWheelTicks(latestVp);
         wheelRemoteAccumPx += remoteDeltaPx;
         let remoteTicks = Math.min(
-          2,
+          Math.min(2, maxSafeTicks),
           Math.floor(Math.abs(wheelRemoteAccumPx) / DESKTOP_REMOTE_WHEEL_PX),
         );
         if (remoteTicks > 0) {
@@ -3425,8 +3476,15 @@ export function SinglePaneTerminalView({
     let touchAccumPx = 0;
     let altSliceAccumPx = 0;
     let lastTouchScrollMode: 'none' | 'alt_slice' | 'local' | 'remote' = 'none';
-    const TOUCH_REMOTE_STEP_PX = 48;
+    const TOUCH_REMOTE_STEP_PX = 38;
     const TOUCH_LOCK_THRESHOLD_PX = 5;
+    let cleanupDetachedTouchGuard: (() => void) | null = null;
+    const detachTouchTargetGuard = () => {
+      if (cleanupDetachedTouchGuard) {
+        cleanupDetachedTouchGuard();
+        cleanupDetachedTouchGuard = null;
+      }
+    };
 
     const recordTouchSampleY = (y: number, now: number) => {
       touchSamplesY.push({ y, t: now });
@@ -3554,6 +3612,7 @@ export function SinglePaneTerminalView({
         remoteMomentumTimer = null;
       }
       cancelDesktopWheelGlide();
+      pendingRebaseOverflowPxRef.current = 0;
       isMomentumActiveRef.current = false;
     };
     cancelAllMomentumRef.current = cancelAllMomentum;
@@ -3826,6 +3885,7 @@ export function SinglePaneTerminalView({
     };
 
     const onTouchStart = (ev: TouchEvent) => {
+      detachTouchTargetGuard();
       if (selectModeRef.current || touchSelectCtrl?.isDraggingSelection()) {
         touchStartX = null;
         touchStartY = null;
@@ -3863,6 +3923,35 @@ export function SinglePaneTerminalView({
       touchAccumPx = 0;
       altSliceAccumPx = 0;
       lastTouchScrollMode = 'none';
+
+      // Defense-in-depth for tablets/touchscreens where a transient xterm.js <span> may still
+      // receive touchstart: if DomRenderer detaches that node mid-swipe, W3C Touch Events fire
+      // touchmove/touchend ONLY on the detached node, never reaching hostEl. Forward them seamlessly.
+      const startTarget = ev.target;
+      if (startTarget instanceof Node && startTarget !== hostEl) {
+        const onDetachedMove = (e: Event) => {
+          if (!startTarget.isConnected) {
+            onTouchMove(e as TouchEvent);
+          }
+        };
+        const onDetachedEnd = (e: Event) => {
+          const wasDetached = !startTarget.isConnected;
+          if ((e as TouchEvent).touches.length === 0) {
+            detachTouchTargetGuard();
+          }
+          if (wasDetached) {
+            onTouchEnd(e as TouchEvent);
+          }
+        };
+        startTarget.addEventListener('touchmove', onDetachedMove, { passive: false });
+        startTarget.addEventListener('touchend', onDetachedEnd, { passive: true });
+        startTarget.addEventListener('touchcancel', onDetachedEnd, { passive: true });
+        cleanupDetachedTouchGuard = () => {
+          startTarget.removeEventListener('touchmove', onDetachedMove);
+          startTarget.removeEventListener('touchend', onDetachedEnd);
+          startTarget.removeEventListener('touchcancel', onDetachedEnd);
+        };
+      }
     };
 
     const onTouchMove = (ev: TouchEvent) => {
@@ -4050,8 +4139,11 @@ export function SinglePaneTerminalView({
         lastTouchScrollMode = 'remote';
         if (touchAccumPx * remainingDy < 0) touchAccumPx = 0;
         touchAccumPx += remainingDy;
+        const maxSafeSteps = frame.alternateOn
+          ? getMaxSafeRemoteWheelTicks(lastAltViewportRef.current)
+          : MAX_REMOTE_WHEEL_BURST;
         const steps = Math.min(
-          MAX_REMOTE_WHEEL_BURST,
+          maxSafeSteps,
           Math.floor(Math.abs(touchAccumPx) / TOUCH_REMOTE_STEP_PX),
         );
         if (steps > 0) {
@@ -4128,6 +4220,7 @@ export function SinglePaneTerminalView({
 
       if (ev.touches.length === 0) {
         touchHadMultiTouch = false;
+        detachTouchTargetGuard();
       }
       touchStartX = null;
       touchStartY = null;
@@ -4199,6 +4292,7 @@ export function SinglePaneTerminalView({
     const binDisp = term.onBinary((data) => sendInput(data));
     const scrollDisp = term.onScroll(handleScrollCheck);
     const renderDisp = term.onRender(() => {
+      renderObservedForTokenRef.current = rebaseTokenRef.current;
       commitPendingTransformRebase();
     });
     const selectionDisp = term.onSelectionChange(() => {
@@ -4686,6 +4780,7 @@ export function SinglePaneTerminalView({
       hostEl.removeEventListener('touchmove', onTouchMove, true);
       hostEl.removeEventListener('touchend', onTouchEnd, true);
       hostEl.removeEventListener('touchcancel', onTouchEnd, true);
+      detachTouchTargetGuard();
       viewportEl?.removeEventListener('scroll', handleScrollCheck);
       dataDisp.dispose();
       binDisp.dispose();

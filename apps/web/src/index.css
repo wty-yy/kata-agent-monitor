@@ -374,6 +374,14 @@
   backface-visibility: hidden;
 }
 
+/* Prevent transient xterm.js DomRenderer <span> replacement from detaching the active touchstart
+   target mid-swipe (per W3C Touch Events, detached targets stop delivering touchmove/touchend to
+   hostEl after ~1 row). Touch hit-testing lands cleanly on the permanently mounted .xterm-screen. */
+.am-xterm-host-mobile .xterm-rows,
+.am-xterm-host-mobile .xterm-rows * {
+  pointer-events: none;
+}
+
 /* Mobile normal-buffer scrollback: let capture-phase JS touch controller own both axes without compositor fighting */
 .am-xterm-host-js-touch {
   touch-action: none;
