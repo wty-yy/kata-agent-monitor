@@ -3,6 +3,7 @@ const ANSI_TOKEN_RE =
 
 const PURE_RULE_RE = /^[\s─━═┄┅┈┉\-_=~•·]+$/;
 const RULE_CHAR_RE = /[─━═┄┅┈┉\-_=~]/g;
+const COMPOSER_PROMPT_PREFIX_RE = /^(\s{0,2}(?:[│┃║|]\s*)?[❯›>➜λ]\s+)/;
 
 const TABLE_RULE_CHARS_RE = /^[\s─━═┌┬┐├┼┤└┴┘╭╮╰╯╔╦╗╠╬╣╚╩╝]+$/;
 const TABLE_JUNCTION_RE = /[┼┬┴╬╦╩]/;
@@ -10,11 +11,32 @@ const TABLE_VBAR_SET = new Set(['│', '┃', '║']);
 const TABLE_LEFT_BORDER_SET = new Set(['┌', '├', '└', '╭', '╰', '╔', '╠', '╚']);
 const TABLE_RIGHT_BORDER_SET = new Set(['┐', '┤', '┘', '╮', '╯', '╗', '╣', '╝']);
 
+export interface VisualRowSegment {
+  /** Starting visual column on this rendered row (inclusive, 0-indexed). */
+  visualStartCol: number;
+  /** Ending visual column on this rendered row (exclusive, 0-indexed). */
+  visualEndCol: number;
+  /** Original logical line index in the input lines array (or raw remote screen row). */
+  logicalLine: number;
+  /** Starting logical column on `logicalLine` corresponding to `visualStartCol`. */
+  logicalStartCol: number;
+}
+
 export interface VisualRowMapping {
   logicalLine: number;
   colOffset: number;
   /** True when this visual row is a soft-wrap continuation of the preceding visual row (never set on reflowed table rows). */
   softWrapped?: boolean;
+  /**
+   * Optional fine-grained column mapping when a single visual row spans characters joined
+   * across multiple soft-wrapped raw logical lines (e.g., TUI composer input reflow).
+   */
+  segments?: VisualRowSegment[];
+}
+
+export interface AdaptAnsiLinesOptions {
+  /** Optional raw remote pane width in columns used to unwrap soft-wrapped composer input. */
+  sourceWidth?: number | null;
 }
 
 export interface ReflowSelectionBufferLine {
@@ -1254,6 +1276,492 @@ function renderReflowedTableBlock(
   return { lines: outLines, visualRowMap: outMap };
 }
 
+// ---------- Composer Soft-Wrap Unwrapping & Provenance Re-Wrapping ----------
+
+type ProvenanceToken =
+  | { kind: 'esc'; raw: string }
+  | { kind: 'char'; raw: string; width: number; logicalLine: number; logicalCol: number };
+
+interface ComposerLineMeta {
+  logicalLine: number;
+  rawTokens: AnsiToken[];
+  trimmed: AnsiToken[];
+  trimmedWidth: number;
+  plain: string;
+  leadSpaces: number;
+  rawHadSingleTrailingSpace: boolean;
+}
+
+function measurePlainWidth(text: string): number {
+  let w = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp !== undefined) w += getCharDisplayWidth(cp);
+  }
+  return w;
+}
+
+function detectComposerDividerWidth(line: string): number {
+  const tokens = tokenizeAnsiLine(line);
+  const trimmed = trimTrailingSpaces(tokens);
+  if (trimmed.length === 0) return 0;
+  const plain = tokensPlainText(trimmed);
+  if (/^\s{2,}/.test(plain)) return 0;
+  if (TABLE_JUNCTION_RE.test(plain)) return 0;
+  if (!PURE_RULE_RE.test(plain)) return 0;
+  const ruleCount = plain.match(/[─━═\-]/g)?.length ?? 0;
+  if (ruleCount < 20) return 0;
+  return tokensDisplayWidth(trimmed);
+}
+
+function measureFirstBreakableUnitWidth(plain: string): { width: number; firstCharWidth: number } {
+  let firstCharWidth = 0;
+  let asciiWordWidth = 0;
+  for (const ch of plain) {
+    const cp = ch.codePointAt(0) ?? 0;
+    const w = getCharDisplayWidth(cp);
+    if (w === 0) continue;
+    if (firstCharWidth === 0) {
+      firstCharWidth = w;
+      if (w >= 2 || ch === ' ' || ch === '\t') {
+        return { width: w, firstCharWidth };
+      }
+      asciiWordWidth = w;
+      continue;
+    }
+    if (w >= 2 || ch === ' ' || ch === '\t') {
+      break;
+    }
+    asciiWordWidth += w;
+  }
+  return { width: asciiWordWidth, firstCharWidth };
+}
+
+function lastVisibleCharWidth(plain: string): number {
+  let lastW = 0;
+  for (const ch of plain) {
+    const cp = ch.codePointAt(0) ?? 0;
+    const w = getCharDisplayWidth(cp);
+    if (w > 0) lastW = w;
+  }
+  return lastW;
+}
+
+function analyzeComposerLine(line: string, logicalLine: number): ComposerLineMeta {
+  const rawTokens = tokenizeAnsiLine(line);
+  const trimmed = trimTrailingSpaces(rawTokens);
+  const trimmedWidth = tokensDisplayWidth(trimmed);
+  const rawWidth = tokensDisplayWidth(rawTokens);
+  const plain = tokensPlainText(trimmed);
+
+  let leadSpaces = 0;
+  for (const t of trimmed) {
+    if (t.kind === 'esc') continue;
+    if (t.raw === ' ') {
+      leadSpaces += t.width;
+    } else {
+      break;
+    }
+  }
+
+  const rawHadSingleTrailingSpace =
+    trimmedWidth > 0 && rawWidth === trimmedWidth + 1 && !plain.endsWith(' ');
+
+  return {
+    logicalLine,
+    rawTokens,
+    trimmed,
+    trimmedWidth,
+    plain,
+    leadSpaces,
+    rawHadSingleTrailingSpace,
+  };
+}
+
+function findComposerInputBlock(
+  lines: readonly string[],
+  topDivIdx: number,
+  targetCols: number,
+  explicitSourceWidth: number | null,
+): { inputStart: number; inputEnd: number; sourceWidth: number; promptPrefixWidth: number } | null {
+  const topDivW = detectComposerDividerWidth(lines[topDivIdx]);
+  if (topDivW === 0) return null;
+
+  const firstIdx = topDivIdx + 1;
+  if (firstIdx + 2 >= lines.length) return null; // need >= 2 input lines + bottom divider
+
+  const firstMeta = analyzeComposerLine(lines[firstIdx], firstIdx);
+  const promptMatch = COMPOSER_PROMPT_PREFIX_RE.exec(firstMeta.plain);
+  if (!promptMatch) return null;
+  const promptPrefixWidth = measurePlainWidth(promptMatch[1]);
+  if (promptPrefixWidth < 2) return null;
+
+  const maxSearchEnd = Math.min(lines.length - 1, topDivIdx + 25);
+  let botDivIdx = -1;
+  let botDivW = 0;
+  for (let k = firstIdx + 1; k <= maxSearchEnd; k++) {
+    const divW = detectComposerDividerWidth(lines[k]);
+    if (divW > 0) {
+      botDivIdx = k;
+      botDivW = divW;
+      break;
+    }
+  }
+  if (botDivIdx < firstIdx + 2) return null; // 1-line composer or no closing divider
+  if (Math.abs(botDivW - topDivW) > 2) return null;
+
+  const sourceWidth =
+    explicitSourceWidth !== null && explicitSourceWidth > 0
+      ? Math.floor(explicitSourceWidth)
+      : Math.max(topDivW, botDivW);
+  if (sourceWidth <= targetCols) return null;
+
+  return {
+    inputStart: firstIdx,
+    inputEnd: botDivIdx - 1,
+    sourceWidth,
+    promptPrefixWidth,
+  };
+}
+
+function wrapProvenanceTokensToVisualRows(
+  tokens: readonly ProvenanceToken[],
+  maxCols: number,
+  fallbackLogicalLine: number,
+): { lines: string[]; visualRowMap: VisualRowMapping[] } {
+  const safeMax = Math.max(1, maxCols);
+  const outLines: string[] = [];
+  const outMap: VisualRowMapping[] = [];
+
+  let activeSgr = '';
+  let curOut = '';
+  let curWidth = 0;
+  let curSegments: VisualRowSegment[] = [];
+
+  const flushRow = (softWrapped: boolean) => {
+    outLines.push(curOut + (activeSgr ? '\x1b[0m' : ''));
+    const firstSeg = curSegments[0];
+    const mapping: VisualRowMapping = {
+      logicalLine: firstSeg ? firstSeg.logicalLine : fallbackLogicalLine,
+      colOffset: firstSeg ? firstSeg.logicalStartCol : 0,
+      ...(softWrapped ? { softWrapped: true } : {}),
+      ...(curSegments.length > 0 ? { segments: curSegments } : {}),
+    };
+    outMap.push(mapping);
+  };
+
+  let rowIdx = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t.kind === 'esc') {
+      curOut += t.raw;
+      activeSgr = updateSgrState(activeSgr, t.raw);
+      continue;
+    }
+
+    const w = t.width;
+    if (w === 0) {
+      curOut += t.raw;
+      continue;
+    }
+
+    if (curWidth + w > safeMax && curWidth > 0) {
+      flushRow(rowIdx > 0);
+      rowIdx += 1;
+      curOut = activeSgr;
+      curWidth = 0;
+      curSegments = [];
+    }
+
+    curOut += t.raw;
+    const prevSeg = curSegments[curSegments.length - 1];
+    if (
+      prevSeg &&
+      prevSeg.logicalLine === t.logicalLine &&
+      prevSeg.visualEndCol === curWidth &&
+      prevSeg.logicalStartCol + (prevSeg.visualEndCol - prevSeg.visualStartCol) === t.logicalCol
+    ) {
+      prevSeg.visualEndCol += w;
+    } else {
+      curSegments.push({
+        visualStartCol: curWidth,
+        visualEndCol: curWidth + w,
+        logicalLine: t.logicalLine,
+        logicalStartCol: t.logicalCol,
+      });
+    }
+    curWidth += w;
+  }
+
+  flushRow(rowIdx > 0);
+  return { lines: outLines, visualRowMap: outMap };
+}
+
+function reflowComposerInputBlock(
+  lines: readonly string[],
+  inputStart: number,
+  inputEnd: number,
+  targetCols: number,
+  sourceWidth: number,
+  promptPrefixWidth: number,
+): { lines: string[]; visualRowMap: VisualRowMapping[] } {
+  const metas: ComposerLineMeta[] = [];
+  for (let k = inputStart; k <= inputEnd; k++) {
+    metas.push(analyzeComposerLine(lines[k], k));
+  }
+
+  const outLines: string[] = [];
+  const outMap: VisualRowMapping[] = [];
+
+  let idx = 0;
+  while (idx < metas.length) {
+    const group: Array<{ meta: ComposerLineMeta; contStrip: number; insertSpace: boolean }> = [
+      { meta: metas[idx], contStrip: 0, insertSpace: false },
+    ];
+
+    let cur = idx;
+    while (cur + 1 < metas.length) {
+      const a = metas[cur];
+      const b = metas[cur + 1];
+      if (a.trimmedWidth === 0 || b.trimmedWidth === 0) break;
+      if (b.leadSpaces < promptPrefixWidth && COMPOSER_PROMPT_PREFIX_RE.test(b.plain)) break;
+
+      const marginSlack = sourceWidth >= 40 ? 4 : 2;
+      const isNearRightMargin = a.trimmedWidth >= sourceWidth - marginSlack;
+      let contStrip = -1;
+      if (b.leadSpaces >= promptPrefixWidth) {
+        contStrip = promptPrefixWidth;
+      } else if (b.leadSpaces === 0 && a.trimmedWidth >= sourceWidth - 2) {
+        contStrip = 0;
+      }
+      if (contStrip < 0) break;
+
+      const plainBContent = b.plain.slice(contStrip);
+      if (plainBContent.trim().length === 0) break;
+
+      const { width: firstUnitW, firstCharWidth } = measureFirstBreakableUnitWidth(plainBContent);
+      const isWordWrap =
+        !isNearRightMargin &&
+        b.leadSpaces === promptPrefixWidth &&
+        firstUnitW > 1 &&
+        a.trimmedWidth >= Math.max(promptPrefixWidth + 4, Math.floor(sourceWidth * 0.4)) &&
+        a.trimmedWidth + 1 + firstUnitW > sourceWidth - 2;
+
+      if (!isNearRightMargin && !isWordWrap) break;
+
+      // Determine exact join spacing: preserve zero-space CJK/mid-token joins and single-space English word-wraps
+      const lastW = lastVisibleCharWidth(a.plain);
+      const startsWithSpace = plainBContent.startsWith(' ');
+      let insertSpace = false;
+      if (!startsWithSpace) {
+        if (a.rawHadSingleTrailingSpace) {
+          insertSpace = true;
+        } else if (isWordWrap) {
+          insertSpace = true;
+        } else if (lastW === 1 && firstCharWidth === 1) {
+          // ASCII + ASCII at right margin: word-wrap leaves space if lineA didn't fill to sourceWidth,
+          // or if lineA filled exactly to sourceWidth ending on a normal space-delimited word (not a
+          // giant unbroken URL/path/CJK+identifier token that had to be hard-split mid-token).
+          const aBodyText =
+            cur === idx
+              ? a.plain.slice(promptPrefixWidth)
+              : a.plain.slice(Math.min(a.leadSpaces, promptPrefixWidth));
+          if (a.trimmedWidth < sourceWidth) {
+            insertSpace = true;
+          } else {
+            const lastSpaceIdx = aBodyText.lastIndexOf(' ');
+            if (lastSpaceIdx >= 0) {
+              const tailToken = aBodyText.slice(lastSpaceIdx + 1);
+              if (
+                tailToken.length > 0 &&
+                !tailToken.includes('/') &&
+                !tailToken.includes('\\') &&
+                measurePlainWidth(tailToken) < Math.floor(sourceWidth * 0.5)
+              ) {
+                insertSpace = true;
+              }
+            }
+          }
+        }
+      }
+
+      group.push({ meta: b, contStrip, insertSpace });
+      cur += 1;
+    }
+
+    if (group.length === 1) {
+      // Unmerged standalone composer line (e.g. explicit Shift+Enter hard newline) -> standard wrap
+      const m = group[0].meta;
+      const adapted = adaptAnsiLineToCols(lines[m.logicalLine], targetCols);
+      for (let r = 0; r < adapted.lines.length; r++) {
+        outLines.push(adapted.lines[r]);
+        outMap.push(
+          r > 0
+            ? { logicalLine: m.logicalLine, colOffset: adapted.rowOffsets[r] ?? 0, softWrapped: true }
+            : { logicalLine: m.logicalLine, colOffset: adapted.rowOffsets[r] ?? 0 },
+        );
+      }
+      idx += 1;
+      continue;
+    }
+
+    // Build continuous provenance-tagged token stream across the soft-wrapped paragraph
+    const provTokens: ProvenanceToken[] = [];
+    let emittedSgr = '';
+    for (let g = 0; g < group.length; g++) {
+      const { meta, contStrip, insertSpace } = group[g];
+      if (g > 0 && insertSpace) {
+        const prevMeta = group[g - 1].meta;
+        provTokens.push({
+          kind: 'char',
+          raw: ' ',
+          width: 1,
+          logicalLine: prevMeta.logicalLine,
+          logicalCol: prevMeta.trimmedWidth,
+        });
+      }
+
+      let logicalCol = 0;
+      let skippedSpaces = 0;
+      let leadingSgrOnLine = '';
+      let startedContent = g === 0;
+
+      for (const tok of meta.trimmed) {
+        if (!startedContent) {
+          if (tok.kind === 'esc') {
+            leadingSgrOnLine = updateSgrState(leadingSgrOnLine, tok.raw);
+            continue;
+          }
+          if (tok.raw === ' ' && skippedSpaces < contStrip) {
+            skippedSpaces += tok.width;
+            logicalCol += tok.width;
+            continue;
+          }
+          // Transition into continuation line content with clean SGR sync
+          startedContent = true;
+          if (leadingSgrOnLine !== emittedSgr) {
+            if (emittedSgr) {
+              provTokens.push({ kind: 'esc', raw: '\x1b[0m' });
+              emittedSgr = '';
+            }
+            if (leadingSgrOnLine) {
+              provTokens.push({ kind: 'esc', raw: leadingSgrOnLine });
+              emittedSgr = leadingSgrOnLine;
+            }
+          }
+        }
+
+        if (tok.kind === 'esc') {
+          provTokens.push({ kind: 'esc', raw: tok.raw });
+          emittedSgr = updateSgrState(emittedSgr, tok.raw);
+        } else {
+          provTokens.push({
+            kind: 'char',
+            raw: tok.raw,
+            width: tok.width,
+            logicalLine: meta.logicalLine,
+            logicalCol,
+          });
+          logicalCol += tok.width;
+        }
+      }
+    }
+
+    const wrapped = wrapProvenanceTokensToVisualRows(provTokens, targetCols, group[0].meta.logicalLine);
+    for (let r = 0; r < wrapped.lines.length; r++) {
+      outLines.push(wrapped.lines[r]);
+      outMap.push(wrapped.visualRowMap[r]);
+    }
+    idx = cur + 1;
+  }
+
+  return { lines: outLines, visualRowMap: outMap };
+}
+
+/**
+ * Resolves a 0-indexed visual column on a reflowed row back to its exact original
+ * `{ logicalLine, logicalCol }`, honoring fine-grained `segments` when multiple soft-wrapped
+ * raw composer lines were joined onto the same visual row.
+ */
+export function resolveVisualCellToLogical(
+  mapping: VisualRowMapping,
+  visualCol: number,
+): { logicalLine: number; logicalCol: number } {
+  const safeCol = Math.max(0, Math.floor(visualCol));
+  const segs = mapping.segments;
+  if (segs && segs.length > 0) {
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i];
+      if (safeCol < seg.visualEndCol) {
+        const clamped = Math.max(seg.visualStartCol, safeCol);
+        return {
+          logicalLine: seg.logicalLine,
+          logicalCol: seg.logicalStartCol + (clamped - seg.visualStartCol),
+        };
+      }
+    }
+    const last = segs[segs.length - 1];
+    return {
+      logicalLine: last.logicalLine,
+      logicalCol: last.logicalStartCol + (safeCol - last.visualStartCol),
+    };
+  }
+  return {
+    logicalLine: mapping.logicalLine,
+    logicalCol: mapping.colOffset + safeCol,
+  };
+}
+
+/**
+ * Projects a raw `(logicalLine, logicalCol)` cursor onto a `visualRowMap` containing fine-grained
+ * `segments`. Returns `null` if no segmented row references `logicalLine`.
+ */
+export function locateLogicalCursorInVisualRowMap(
+  visualRowMap: readonly VisualRowMapping[],
+  logicalLine: number,
+  logicalCol: number,
+  maxCols: number,
+): { row: number; col: number } | null {
+  const safeMax = Math.max(1, Math.floor(maxCols));
+  const targetX = Math.max(0, Math.floor(logicalCol));
+  const matches: Array<{ row: number; seg: VisualRowSegment }> = [];
+
+  for (let r = 0; r < visualRowMap.length; r++) {
+    const segs = visualRowMap[r]?.segments;
+    if (!segs) continue;
+    for (let s = 0; s < segs.length; s++) {
+      if (segs[s].logicalLine === logicalLine) {
+        matches.push({ row: r, seg: segs[s] });
+      }
+    }
+  }
+
+  if (matches.length === 0) return null;
+
+  for (let i = 0; i < matches.length; i++) {
+    const { row, seg } = matches[i];
+    const segLogicalEnd = seg.logicalStartCol + (seg.visualEndCol - seg.visualStartCol);
+    if (targetX >= seg.logicalStartCol && targetX < segLogicalEnd) {
+      const col = seg.visualStartCol + (targetX - seg.logicalStartCol);
+      return { row, col: Math.max(0, Math.min(safeMax - 1, col)) };
+    }
+  }
+
+  let bestBefore: { row: number; seg: VisualRowSegment } | null = null;
+  for (let i = 0; i < matches.length; i++) {
+    if (matches[i].seg.logicalStartCol <= targetX) {
+      bestBefore = matches[i];
+    }
+  }
+  if (bestBefore) {
+    const col = bestBefore.seg.visualStartCol + (targetX - bestBefore.seg.logicalStartCol);
+    return { row: bestBefore.row, col: Math.max(0, Math.min(safeMax - 1, col)) };
+  }
+
+  const first = matches[0];
+  return { row: first.row, col: Math.max(0, Math.min(safeMax - 1, first.seg.visualStartCol)) };
+}
+
 // ---------- Single-line Adaptation & Full-Frame Entry Point ----------
 
 export function adaptAnsiLineToCols(
@@ -1323,8 +1831,15 @@ export function adaptAnsiLinesToCols(
   targetCols: number,
   cursorLogicalLine: number,
   cursorLogicalCol: number,
+  options?: AdaptAnsiLinesOptions,
 ): AdaptedTerminalLines {
   const safeCols = Math.max(20, Math.floor(targetCols));
+  const explicitSourceWidth =
+    typeof options?.sourceWidth === 'number' &&
+    Number.isFinite(options.sourceWidth) &&
+    options.sourceWidth > 0
+      ? Math.floor(options.sourceWidth)
+      : null;
   const outLines: string[] = [];
   const visualRowMap: VisualRowMapping[] = [];
 
@@ -1393,6 +1908,78 @@ export function adaptAnsiLinesToCols(
           continue;
         }
       }
+    }
+
+    // Detect divider-enclosed multi-line TUI composer input block and continuously re-wrap
+    // remote soft-wrapped paragraphs to `safeCols` instead of breaking early at `sourceWidth`.
+    const composerBlock = findComposerInputBlock(lines, i, safeCols, explicitSourceWidth);
+    if (composerBlock) {
+      // Emit top divider line normally
+      const topDivRow = outLines.length;
+      const adaptedTopDiv = adaptAnsiLineToCols(lines[i], safeCols);
+      for (let r = 0; r < adaptedTopDiv.lines.length; r++) {
+        outLines.push(adaptedTopDiv.lines[r]);
+        visualRowMap.push({ logicalLine: i, colOffset: adaptedTopDiv.rowOffsets[r] ?? 0 });
+      }
+      if (i === clampedCursorLine) {
+        cursorVisualRow = topDivRow;
+        cursorVisualCol = Math.max(0, Math.min(safeCols - 1, cursorLogicalCol));
+      }
+
+      const blockStartVisualRow = outLines.length;
+      const reflowedComposer = reflowComposerInputBlock(
+        lines,
+        composerBlock.inputStart,
+        composerBlock.inputEnd,
+        safeCols,
+        composerBlock.sourceWidth,
+        composerBlock.promptPrefixWidth,
+      );
+      for (let r = 0; r < reflowedComposer.lines.length; r++) {
+        outLines.push(reflowedComposer.lines[r]);
+        visualRowMap.push(reflowedComposer.visualRowMap[r]);
+      }
+
+      if (
+        clampedCursorLine >= composerBlock.inputStart &&
+        clampedCursorLine <= composerBlock.inputEnd
+      ) {
+        const segHit = locateLogicalCursorInVisualRowMap(
+          reflowedComposer.visualRowMap,
+          clampedCursorLine,
+          cursorLogicalCol,
+          safeCols,
+        );
+        if (segHit) {
+          cursorVisualRow = blockStartVisualRow + segHit.row;
+          cursorVisualCol = segHit.col;
+        } else {
+          // Standalone unmerged line inside composer block
+          const targetX = Math.max(0, cursorLogicalCol);
+          let chosenRel = -1;
+          for (let r = 0; r < reflowedComposer.visualRowMap.length; r++) {
+            const m = reflowedComposer.visualRowMap[r];
+            if (m.logicalLine === clampedCursorLine) {
+              if (chosenRel < 0 || targetX >= m.colOffset) {
+                chosenRel = r;
+              } else {
+                break;
+              }
+            }
+          }
+          if (chosenRel >= 0) {
+            cursorVisualRow = blockStartVisualRow + chosenRel;
+            const offsetInSubRow = Math.max(
+              0,
+              targetX - reflowedComposer.visualRowMap[chosenRel].colOffset,
+            );
+            cursorVisualCol = Math.max(0, Math.min(safeCols - 1, offsetInSubRow));
+          }
+        }
+      }
+
+      i = composerBlock.inputEnd + 1;
+      continue;
     }
 
     // Standard non-table line

@@ -2,6 +2,7 @@ import {
   adaptAnsiLineToCols,
   adaptAnsiLinesToCols,
   getCharDisplayWidth,
+  locateLogicalCursorInVisualRowMap,
   type VisualRowMapping,
 } from './terminal-reflow.js';
 
@@ -14,9 +15,20 @@ const ANSI_STRIP_RE =
 const PURE_RULE_RE = /^[\s─━═┄┅┈┉\-_=~•·╭╮╰╯┌┐└┘┬┴┼├┤╔╗╚╝╦╩╬╠╣]+$/;
 const HORIZONTAL_DIVIDER_RE = /^\s*[╭┌╔]?[─━═\-]{6,}[╮┐╗]?\s*$/;
 const BOTTOM_BORDER_RE = /^\s*[╰└╚]?[─━═\-]{6,}[╯┘╝]?\s*$/;
+const COL0_WIDE_DIVIDER_RE = /^[─━═]{20,}$/;
 const PROMPT_LINE_RE = /^\s*(?:[│┃║|]\s*)?[❯›>➜λ](?:\s.*)?$/;
+const STICKY_PROMPT_START_RE = /^[❯›>]\s+\S/;
 const TUI_FOOTER_HINT_RE =
   /(?:--\s*(?:INSERT(?:\s*\([^)]*\))?|NORMAL|VISUAL(?:\s+(?:LINE|BLOCK))?|V-LINE|V-BLOCK|(?:V-)?REPLACE|SELECT|COMMAND)\s*--|^\s*(?:INSERT|NORMAL|VISUAL|REPLACE)\s*[│|]|\?\s+for\s+shortcuts|esc(?:ape)?\s+to\s+(?:interrupt|cancel)|shift\+tab\s+to\s+cycle|ctrl\+[a-z]\s+to\b)/i;
+
+const SCROLL_DEPTH_OVERLAY_RE =
+  /^\s*([↓↑▼▲])\s*(\d+)\s+lines?(?:\s*[·•,|]\s*\d+\s+turns?|\s*[·•,|]\s*[^·•\n]{1,24})?(?:\s*…)?\s*$/i;
+const COMPOSER_MEDIA_ATTACHED_RE =
+  /^\s*[▸▾►▼]\s*(?:📎\s*)?\d+\s+(?:media|files?|images?|attachments?)\s+attached\b/i;
+const COMPOSER_EXPANDED_ATTACHMENT_RE =
+  /^\s*[▾▼]\s*(?:📎\s*)?\d+\s+(?:media|files?|images?|attachments?)\s+attached\b/i;
+const GENERIC_ATTACHMENT_PILL_RE =
+  /^\s*[▸▾►▼]\s*📎\s*\d+\s+(?:media|files?|images?|attachments?)\b/i;
 
 const RIGHT_SCROLLBAR_RE = /[█▓▒░│┃║▎▍▌▋▊▉▐╽╿╷╵]+\s*$/;
 const TABLE_CANDIDATE_RE = /[│┃║┌┬┐├┼┤└┴┘╭╮╰╯╔╦╗╠╬╣╚╩╝]/;
@@ -192,6 +204,26 @@ export interface AltScrollStitcherSnapshot {
   isPinnedToBottom: boolean;
   hasUnseenOutput: boolean;
   anchor: AltScrollAnchor | null;
+  headStickyPrompt?: string | null;
+}
+
+export interface AltScrollFrameOverlayRegions {
+  stickyTopCount: number;
+  stickyTopPromptRaw: string | null;
+  stickyTopPromptNorm: string | null;
+  stickyTopDividerRaw: string | null;
+  bodyStart: number;
+  bodyEndExclusive: number;
+  ephemeralBottomCount: number;
+  ephemeralBottomScrollDir: 'down' | 'up' | null;
+  ephemeralBottomScrollCount: number;
+  bottomChromeStart: number;
+}
+
+interface StickyPromptHeader {
+  promptRaw: string;
+  promptNorm: string;
+  dividerRaw: string | null;
 }
 
 interface WrappedSingleCacheEntry {
@@ -218,6 +250,7 @@ interface VisualUnit {
 
 interface ShiftAlignmentMatch {
   shift: number;
+  bodyDelta: number;
   score: number;
   matchedCount: number;
   matchedNonBlank: number;
@@ -277,29 +310,258 @@ function isPureRuleOrBorder(normLine: string): boolean {
   return trimmed.length > 0 && PURE_RULE_RE.test(trimmed);
 }
 
+function parseScrollDepthOverlay(
+  normLine: string
+): { direction: 'down' | 'up'; count: number } | null {
+  const m = SCROLL_DEPTH_OVERLAY_RE.exec(normLine);
+  if (!m) return null;
+  const arrow = m[1];
+  const count = Number.parseInt(m[2], 10);
+  if (!Number.isFinite(count) || count < 0) return null;
+  return {
+    direction: arrow === '↓' || arrow === '▼' ? 'down' : 'up',
+    count,
+  };
+}
+
+function isCol0WideDivider(normLine: string, paneWidth?: number): boolean {
+  if (!COL0_WIDE_DIVIDER_RE.test(normLine)) return false;
+  const minWidth =
+    typeof paneWidth === 'number' && paneWidth >= 30
+      ? Math.max(20, Math.floor(paneWidth * 0.65))
+      : 20;
+  return measurePlainDisplayWidth(normLine) >= minWidth;
+}
+
 /**
- * Heuristic detector for fixed TUI top/bottom chrome (e.g. `─` divider + `>` input prompt +
- * `-- INSERT --` / `? for shortcuts` status footer) on a single frame.
+ * Inspects ANSI SGR state active at the first visible character of `rawLine` to distinguish
+ * styled `agy` user prompt rows (bold + blue/accent, e.g. `\x1b[1m\x1b[34m> ...`) from
+ * dim/gray/italic assistant Markdown blockquotes (`\x1b[90m> ...`, `\x1b[2m> ...`, `\x1b[3m> ...`).
  */
-export function detectAltScreenChromeBounds(
-  rawLines: readonly string[],
-  cursorY: number,
-  paneWidth?: number
-): { topChromeCount: number; bottomChromeStart: number } {
-  const H = rawLines.length;
-  if (H < 6) {
-    return { topChromeCount: 0, bottomChromeStart: H };
+function inspectLeadingPromptAnsi(rawLine: string): {
+  hasAnsi: boolean;
+  isBoldAccent: boolean;
+  isBlockquoteStyled: boolean;
+} {
+  let hasAnsi = false;
+  let bold = false;
+  let dim = false;
+  let italic = false;
+  let accentFg = false;
+  let grayFg = false;
+
+  let idx = 0;
+  while (idx < rawLine.length) {
+    if (rawLine[idx] === '\x1b') {
+      ANSI_STRIP_RE.lastIndex = idx;
+      const m = ANSI_STRIP_RE.exec(rawLine);
+      if (m && m.index === idx) {
+        hasAnsi = true;
+        const seq = m[0];
+        if (seq.startsWith('\x1b[') && seq.endsWith('m')) {
+          const body = seq.slice(2, -1);
+          const parts = body.length === 0 ? [0] : body.split(';').map((p) => Number.parseInt(p, 10));
+          for (let k = 0; k < parts.length; k++) {
+            const code = Number.isFinite(parts[k]) ? parts[k] : 0;
+            if (code === 0) {
+              bold = false;
+              dim = false;
+              italic = false;
+              accentFg = false;
+              grayFg = false;
+            } else if (code === 1) {
+              bold = true;
+              dim = false;
+            } else if (code === 2) {
+              dim = true;
+              bold = false;
+            } else if (code === 3) {
+              italic = true;
+            } else if (code === 22) {
+              bold = false;
+              dim = false;
+            } else if (code === 23) {
+              italic = false;
+            } else if (code === 39) {
+              accentFg = false;
+              grayFg = false;
+            } else if (code === 90 || code === 37) {
+              grayFg = true;
+              accentFg = false;
+            } else if (
+              code === 34 ||
+              code === 94 ||
+              code === 36 ||
+              code === 96 ||
+              code === 32 ||
+              code === 92 ||
+              code === 35 ||
+              code === 95
+            ) {
+              accentFg = true;
+              grayFg = false;
+            } else if (code === 38) {
+              const mode = parts[k + 1];
+              if (mode === 5 && k + 2 < parts.length) {
+                const c = parts[k + 2];
+                // Grayscale ramp 232..255 or standard gray 7/8
+                if (c === 7 || c === 8 || (c >= 232 && c <= 255)) {
+                  grayFg = true;
+                  accentFg = false;
+                } else {
+                  accentFg = true;
+                  grayFg = false;
+                }
+                k += 2;
+              } else if (mode === 2 && k + 4 < parts.length) {
+                const r = parts[k + 2];
+                const g = parts[k + 3];
+                const b = parts[k + 4];
+                const spread = Math.max(r, g, b) - Math.min(r, g, b);
+                if (spread < 24) {
+                  grayFg = true;
+                  accentFg = false;
+                } else {
+                  accentFg = true;
+                  grayFg = false;
+                }
+                k += 4;
+              }
+            }
+          }
+        }
+        idx += seq.length;
+        continue;
+      }
+    }
+    break;
   }
 
-  const norm = rawLines.map((l) => normalizeAltScrollLineForMatch(l, paneWidth));
+  return {
+    hasAnsi,
+    isBoldAccent: bold && accentFg && !dim && !grayFg,
+    isBlockquoteStyled: dim || italic || grayFg,
+  };
+}
 
-  // Scan bottom region (at most 40% of screen height, capped at 12 rows)
-  const maxBottomRows = Math.min(12, Math.floor(H * 0.4));
+/**
+ * Truncates a raw ANSI line to fit strictly within `maxCols` display cells on a single visual
+ * row (CJK double-width and ANSI SGR safe), appending `…` when clipped so sticky headers never
+ * wrap or jitter in height.
+ */
+function truncateAnsiToSingleRow(rawLine: string, maxCols: number): string {
+  const safeMax = Math.max(8, Math.floor(maxCols));
+  interface Token {
+    kind: 'esc' | 'char';
+    raw: string;
+    width: number;
+  }
+  const tokens: Token[] = [];
+  ANSI_STRIP_RE.lastIndex = 0;
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = ANSI_STRIP_RE.exec(rawLine)) !== null) {
+    if (m.index > lastIdx) {
+      for (const ch of rawLine.slice(lastIdx, m.index)) {
+        const cp = ch.codePointAt(0) ?? 0;
+        tokens.push({ kind: 'char', raw: ch, width: getCharDisplayWidth(cp) });
+      }
+    }
+    tokens.push({ kind: 'esc', raw: m[0], width: 0 });
+    lastIdx = m.index + m[0].length;
+  }
+  if (lastIdx < rawLine.length) {
+    for (const ch of rawLine.slice(lastIdx)) {
+      const cp = ch.codePointAt(0) ?? 0;
+      tokens.push({ kind: 'char', raw: ch, width: getCharDisplayWidth(cp) });
+    }
+  }
+
+  // Trim trailing whitespace chars while retaining trailing SGR resets
+  let lastNonSpace = -1;
+  for (let i = tokens.length - 1; i >= 0; i--) {
+    if (tokens[i].kind === 'char' && tokens[i].raw !== ' ' && tokens[i].raw !== '\t') {
+      lastNonSpace = i;
+      break;
+    }
+  }
+  if (lastNonSpace < 0) return '';
+
+  const trimmed: Token[] = tokens.slice(0, lastNonSpace + 1);
+  for (let i = lastNonSpace + 1; i < tokens.length; i++) {
+    if (tokens[i].kind === 'esc') trimmed.push(tokens[i]);
+  }
+
+  let totalW = 0;
+  for (const t of trimmed) {
+    if (t.kind === 'char') totalW += t.width;
+  }
+  if (totalW <= safeMax) {
+    let out = '';
+    for (const t of trimmed) out += t.raw;
+    return out;
+  }
+
+  const limit = Math.max(1, safeMax - 1);
+  let col = 0;
+  let out = '';
+  for (const t of trimmed) {
+    if (t.kind === 'esc') {
+      out += t.raw;
+      continue;
+    }
+    if (col + t.width > limit) break;
+    out += t.raw;
+    col += t.width;
+  }
+  return `${out}…\x1b[0m`;
+}
+
+function formatStickyDividerRow(dividerRaw: string | null, maxCols: number): string {
+  const safeCols = Math.max(8, Math.floor(maxCols));
+  const rule = '─'.repeat(safeCols);
+  if (dividerRaw) {
+    ANSI_STRIP_RE.lastIndex = 0;
+    const lead = ANSI_STRIP_RE.exec(dividerRaw);
+    if (lead && lead.index === 0) {
+      return `${lead[0]}${rule}\x1b[39m`;
+    }
+    if (!dividerRaw.includes('\x1b')) {
+      return rule;
+    }
+  }
+  return `\x1b[90m${rule}\x1b[39m`;
+}
+
+function detectAltScreenFrameRegions(
+  rawLines: readonly string[],
+  normLines: readonly string[],
+  cursorY: number,
+  paneWidth?: number
+): AltScrollFrameOverlayRegions {
+  const H = rawLines.length;
+  if (H < 6) {
+    return {
+      stickyTopCount: 0,
+      stickyTopPromptRaw: null,
+      stickyTopPromptNorm: null,
+      stickyTopDividerRaw: null,
+      bodyStart: 0,
+      bodyEndExclusive: H,
+      ephemeralBottomCount: 0,
+      ephemeralBottomScrollDir: null,
+      ephemeralBottomScrollCount: 0,
+      bottomChromeStart: H,
+    };
+  }
+
+  // Scan bottom region (at most 45% of screen height, capped at 14 rows)
+  const maxBottomRows = Math.min(14, Math.floor(H * 0.45));
   const searchMin = Math.max(2, H - maxBottomRows);
 
   // Ignore trailing purely empty rows when inspecting footer structure
   let lastVisible = H - 1;
-  while (lastVisible > searchMin && norm[lastVisible].trim().length === 0) {
+  while (lastVisible > searchMin && normLines[lastVisible].trim().length === 0) {
     lastVisible -= 1;
   }
 
@@ -308,7 +570,7 @@ export function detectAltScreenChromeBounds(
   // 1. Check for a TUI prompt/input box in the bottom region
   let promptRow = -1;
   for (let r = lastVisible; r >= searchMin; r--) {
-    if (PROMPT_LINE_RE.test(norm[r])) {
+    if (PROMPT_LINE_RE.test(normLines[r])) {
       promptRow = r;
       break;
     }
@@ -318,17 +580,17 @@ export function detectAltScreenChromeBounds(
   if (promptRow < 0 && cursorY >= searchMin && cursorY <= lastVisible) {
     let hasDividerAbove = false;
     for (let r = cursorY - 1; r >= Math.max(1, searchMin - 2); r--) {
-      if (isHorizontalDivider(norm[r])) {
+      if (isHorizontalDivider(normLines[r])) {
         hasDividerAbove = true;
         break;
       }
-      if (norm[r].trim().length > 0 && !/^\s*[│┃║|]/.test(norm[r])) {
+      if (normLines[r].trim().length > 0 && !/^\s*[│┃║|]/.test(normLines[r])) {
         break;
       }
     }
     let hasFooterOrDividerBelow = false;
     for (let r = cursorY + 1; r <= lastVisible; r++) {
-      if (isHorizontalDivider(norm[r]) || TUI_FOOTER_HINT_RE.test(norm[r])) {
+      if (isHorizontalDivider(normLines[r]) || TUI_FOOTER_HINT_RE.test(normLines[r])) {
         hasFooterOrDividerBelow = true;
         break;
       }
@@ -339,17 +601,13 @@ export function detectAltScreenChromeBounds(
   }
 
   if (promptRow >= searchMin) {
-    // Require confirmation that this prompt belongs to a TUI composer (divider above/below,
-    // footer hint below, or cursor sitting at/below the prompt) so normal prose starting with `>`
-    // (e.g. Markdown blockquote near bottom) is never misclassified as fixed input chrome.
     let dividerAbove = -1;
     for (let r = promptRow - 1; r >= Math.max(1, promptRow - 4); r--) {
-      if (isHorizontalDivider(norm[r])) {
+      if (isHorizontalDivider(normLines[r])) {
         dividerAbove = r;
         break;
       }
-      // Allow multi-line wrapped input or empty spacing inside box, but stop on unrelated body prose
-      const trimmed = norm[r].trim();
+      const trimmed = normLines[r].trim();
       if (trimmed.length > 0 && !/^[│┃║|]/.test(trimmed) && r < promptRow - 1) {
         break;
       }
@@ -357,7 +615,7 @@ export function detectAltScreenChromeBounds(
 
     let hasConfirmBelow = cursorY >= promptRow && cursorY <= lastVisible;
     for (let r = promptRow + 1; r <= lastVisible && !hasConfirmBelow; r++) {
-      if (isHorizontalDivider(norm[r]) || TUI_FOOTER_HINT_RE.test(norm[r])) {
+      if (isHorizontalDivider(normLines[r]) || TUI_FOOTER_HINT_RE.test(normLines[r])) {
         hasConfirmBelow = true;
       }
     }
@@ -369,17 +627,17 @@ export function detectAltScreenChromeBounds(
     }
   }
 
-  // 2. Fallback: standalone status/mode footer bar at the bottom (e.g. divider + `-- INSERT --` / `? for shortcuts`)
+  // 2. Fallback: standalone status/mode footer bar at the bottom
   if (bottomChromeStart === H && lastVisible >= searchMin) {
     let footerTop = H;
     for (let r = lastVisible; r >= Math.max(searchMin, lastVisible - 3); r--) {
-      const text = norm[r].trim();
+      const text = normLines[r].trim();
       if (!text) continue;
       if (TUI_FOOTER_HINT_RE.test(text)) {
         footerTop = r;
         continue;
       }
-      if (footerTop < H && isHorizontalDivider(norm[r])) {
+      if (footerTop < H && isHorizontalDivider(normLines[r])) {
         footerTop = r;
         break;
       }
@@ -390,12 +648,173 @@ export function detectAltScreenChromeBounds(
     }
   }
 
-  // Keep at least 3 body rows
-  if (bottomChromeStart < 3) {
-    bottomChromeStart = H;
+  // 3. Detect composer attachment bar(s) directly above the composer's top divider AND any
+  // ephemeral scroll-depth indicator row (`↓ N lines · M turns`, `↑ N lines ...`) sitting
+  // directly above the composer / attachment bar.
+  let bodyEndExclusive = bottomChromeStart;
+  let ephemeralBottomCount = 0;
+  let ephemeralBottomScrollDir: 'down' | 'up' | null = null;
+  let ephemeralBottomScrollCount = 0;
+
+  if (bottomChromeStart < H && bottomChromeStart >= 4) {
+    const composerAnchor = bottomChromeStart;
+    // 3a. Absorb explicit composer media attachment rows directly above the composer top divider
+    let scanR = bottomChromeStart - 1;
+    let absorbedComposerRows = 0;
+    while (scanR >= 3 && absorbedComposerRows < 4) {
+      const nLine = normLines[scanR];
+      if (COMPOSER_MEDIA_ATTACHED_RE.test(nLine)) {
+        bottomChromeStart = scanR;
+        scanR -= 1;
+        absorbedComposerRows += 1;
+        continue;
+      }
+      if (
+        GENERIC_ATTACHMENT_PILL_RE.test(nLine) &&
+        scanR >= 4 &&
+        parseScrollDepthOverlay(normLines[scanR - 1]) !== null
+      ) {
+        bottomChromeStart = scanR;
+        scanR -= 1;
+        absorbedComposerRows += 1;
+        continue;
+      }
+      // Expanded attachment list (`▾ 📎 1 media attached ...` followed by 1..3 indented rows)
+      if (absorbedComposerRows === 0 && /^\s{2,}\S/.test(nLine) && !isHorizontalDivider(nLine)) {
+        let expandedHeader = -1;
+        for (let k = scanR - 1; k >= Math.max(3, scanR - 3); k--) {
+          if (COMPOSER_EXPANDED_ATTACHMENT_RE.test(normLines[k])) {
+            expandedHeader = k;
+            break;
+          }
+          if (!/^\s{2,}\S/.test(normLines[k]) || isHorizontalDivider(normLines[k])) {
+            break;
+          }
+        }
+        if (expandedHeader >= 3) {
+          absorbedComposerRows += scanR - expandedHeader + 1;
+          bottomChromeStart = expandedHeader;
+          scanR = expandedHeader - 1;
+          continue;
+        }
+      }
+      break;
+    }
+
+    // 3b. Look directly above `bottomChromeStart` (and up to 2 rows further when a composer
+    // pill sits between `↓ N lines` and the composer's top divider) for an ephemeral
+    // scroll-depth badge (`↓ N lines · M turns` / `↑ N lines`).
+    bodyEndExclusive = bottomChromeStart;
+    const minBadgeRow = Math.max(3, bottomChromeStart - 3);
+    for (let k = bottomChromeStart - 1; k >= minBadgeRow; k--) {
+      const parsed = parseScrollDepthOverlay(normLines[k]);
+      if (parsed) {
+        // Any non-empty rows sandwiched between `↓ N lines` (k) and the composer's top divider
+        // (`composerAnchor`) belong to the composer UI (e.g. attachment bar), never body.
+        let sandwichedValid = true;
+        for (let s = k + 1; s < bottomChromeStart; s++) {
+          const st = normLines[s].trim();
+          if (st.length === 0 || isHorizontalDivider(normLines[s]) || PROMPT_LINE_RE.test(normLines[s])) {
+            sandwichedValid = false;
+            break;
+          }
+        }
+        if (k === bottomChromeStart - 1 || (sandwichedValid && isHorizontalDivider(normLines[composerAnchor]))) {
+          bottomChromeStart = k + 1;
+          bodyEndExclusive = k;
+          ephemeralBottomCount = 1;
+          ephemeralBottomScrollDir = parsed.direction;
+          ephemeralBottomScrollCount = parsed.count;
+          break;
+        }
+      }
+    }
   }
 
-  return { topChromeCount: 0, bottomChromeStart };
+  // Keep at least 3 body rows
+  if (bodyEndExclusive < 3) {
+    bottomChromeStart = H;
+    bodyEndExclusive = H;
+    ephemeralBottomCount = 0;
+    ephemeralBottomScrollDir = null;
+    ephemeralBottomScrollCount = 0;
+  }
+
+  // 4. Detect `agy` dynamic sticky top prompt overlay at rows `0..stickyEnd`:
+  // col-0 `> <prompt>` + optional wrapped continuation / `▸ 📎 ...` rows + col-0 wide `────` divider.
+  let stickyTopCount = 0;
+  let stickyTopPromptRaw: string | null = null;
+  let stickyTopPromptNorm: string | null = null;
+  let stickyTopDividerRaw: string | null = null;
+
+  if (
+    bodyEndExclusive >= 5 &&
+    STICKY_PROMPT_START_RE.test(normLines[0]) &&
+    !inspectLeadingPromptAnsi(rawLines[0]).isBlockquoteStyled
+  ) {
+    const maxDividerRow = Math.min(5, bodyEndExclusive - 4);
+    for (let d = 1; d <= maxDividerRow; d++) {
+      if (isCol0WideDivider(normLines[d], paneWidth)) {
+        stickyTopCount = d + 1;
+        stickyTopPromptRaw = rawLines[0];
+        stickyTopPromptNorm = normLines[0];
+        stickyTopDividerRaw = rawLines[d];
+        break;
+      }
+      const mid = normLines[d].trim();
+      const isAttachmentLine =
+        GENERIC_ATTACHMENT_PILL_RE.test(normLines[d]) ||
+        COMPOSER_MEDIA_ATTACHED_RE.test(normLines[d]);
+      if (
+        mid.length === 0 ||
+        isHorizontalDivider(normLines[d]) ||
+        (!isAttachmentLine && TUI_FOOTER_HINT_RE.test(normLines[d])) ||
+        parseScrollDepthOverlay(normLines[d]) !== null
+      ) {
+        break;
+      }
+    }
+  }
+
+  return {
+    stickyTopCount,
+    stickyTopPromptRaw,
+    stickyTopPromptNorm,
+    stickyTopDividerRaw,
+    bodyStart: stickyTopCount,
+    bodyEndExclusive,
+    ephemeralBottomCount,
+    ephemeralBottomScrollDir,
+    ephemeralBottomScrollCount,
+    bottomChromeStart,
+  };
+}
+
+/**
+ * Inspects a single raw alt-screen frame and classifies `agy` dynamic sticky top prompt overlay,
+ * scrollable body rows, ephemeral bottom scroll-depth badge (`↓ N lines · M turns`), and fixed
+ * bottom chrome (including any composer attachment pill bar).
+ */
+export function detectAltScreenOverlayRegions(
+  rawLines: readonly string[],
+  cursorY: number,
+  paneWidth?: number
+): AltScrollFrameOverlayRegions {
+  const normLines = rawLines.map((l) => normalizeAltScrollLineForMatch(l, paneWidth));
+  return detectAltScreenFrameRegions(rawLines, normLines, cursorY, paneWidth);
+}
+
+/**
+ * Heuristic detector for fixed TUI top/bottom chrome (e.g. `─` divider + `>` input prompt +
+ * `-- INSERT --` / `? for shortcuts` status footer) on a single frame.
+ */
+export function detectAltScreenChromeBounds(
+  rawLines: readonly string[],
+  cursorY: number,
+  paneWidth?: number
+): { topChromeCount: number; bottomChromeStart: number } {
+  const regions = detectAltScreenOverlayRegions(rawLines, cursorY, paneWidth);
+  return { topChromeCount: 0, bottomChromeStart: regions.bottomChromeStart };
 }
 
 function buildLineWeights(
@@ -513,7 +932,9 @@ function findBestBodyShiftAlignment(
   prevSearchStart: number,
   prevSearchEnd: number,
   nextSearchStart: number,
-  nextSearchEnd: number
+  nextSearchEnd: number,
+  allowStaticTopChrome = true,
+  allowStaticBottomChrome = true
 ): { best: ShiftAlignmentMatch | null; zeroScore: number; zeroMatchedNonBlank: number } {
   const prevLen = Math.max(0, prevSearchEnd - prevSearchStart);
   const nextLen = Math.max(0, nextSearchEnd - nextSearchStart);
@@ -632,7 +1053,7 @@ function findBestBodyShiftAlignment(
         let rCount = run.count;
         let rNonBlank = run.nonBlank;
 
-        while (rStart <= rEnd) {
+        while (allowStaticTopChrome && rStart <= rEnd) {
           const absNext = nextSearchStart + rStart;
           const absPrev = prevSearchStart + rStart;
           const isStationary =
@@ -658,7 +1079,7 @@ function findBestBodyShiftAlignment(
         // Trim trailing stationary pure-rule rows ONLY when they sit directly above an already
         // strictly stationary substantive footer within the search window (never trim blank lines
         // or rows sitting above heuristic bottom chrome).
-        while (rEnd >= rStart) {
+        while (allowStaticBottomChrome && rEnd >= rStart) {
           const absNext = nextSearchStart + rEnd;
           const absPrev = prevSearchStart + rEnd;
           const isStationary =
@@ -699,7 +1120,9 @@ function findBestBodyShiftAlignment(
         }
 
         const absShift = d + (nextSearchStart - prevSearchStart);
-        if (absShift === 0) {
+        // Allow `absShift === 0` ONLY when search starts shifted (dynamic sticky top overlay
+        // appeared/disappeared/resized in-place while underlying body rows stayed stationary).
+        if (absShift === 0 && nextSearchStart === prevSearchStart) {
           continue;
         }
         const absMStart = nextSearchStart + rStart;
@@ -712,8 +1135,8 @@ function findBestBodyShiftAlignment(
         // Validate topChrome strictly: rows `0..k-1` may ONLY be classified as fixed topChrome
         // when EVERY row in `0..k-1` is strictly stationary across the shift, contains substantive
         // non-rule text, stays bounded, and is not merely scrolling body content with a dirty top edge.
-        let bodyTop = 0;
-        if (rawBodyTop > 0) {
+        let bodyTop = allowStaticTopChrome ? 0 : nextSearchStart;
+        if (allowStaticTopChrome && rawBodyTop > 0 && absShift !== 0) {
           const maxTopByBody = Math.max(0, nextSearchEnd - 4);
           const candidateTop = computeStationaryTopPrefix(
             normPrev,
@@ -763,7 +1186,7 @@ function findBestBodyShiftAlignment(
         // Validate bottomChrome symmetrically: never promote changing body rows or blank lines
         // into fixed bottomChrome when bottom rows fail to match at shift `absShift`.
         let bodyBottom = nextSearchEnd - 1;
-        if (rawBodyBottom < nextSearchEnd - 1) {
+        if (allowStaticBottomChrome && rawBodyBottom < nextSearchEnd - 1 && absShift !== 0) {
           const candidateBottomStart = computeStationaryBottomSuffixStart(
             normPrev,
             normNext,
@@ -806,6 +1229,7 @@ function findBestBodyShiftAlignment(
 
         const candidate: ShiftAlignmentMatch = {
           shift: absShift,
+          bodyDelta: d,
           score: rScore,
           matchedCount: rCount,
           matchedNonBlank: rNonBlank,
@@ -929,7 +1353,16 @@ export class AltScrollStitcher {
   private prevNormLines: string[] = [];
   private prevBodyTop = 0;
   private prevBodyBottom = -1;
+  private prevBottomChromeStart = 0;
+  private prevStickyTopCount = 0;
+  private prevEphemeralBottomCount = 0;
   private hasEmpiricalChrome = false;
+
+  private remoteHasDownScrollBadge = false;
+  private liveBottomHadStickyOverlay = false;
+  private headStickyHeader: StickyPromptHeader | null = null;
+  private lastStickyDividerRaw: string | null = null;
+  private readonly observedStickyPromptNorms = new Set<string>();
 
   private topChrome: string[] = [];
   private body: AltScrollBodyLine[] = [];
@@ -973,7 +1406,15 @@ export class AltScrollStitcher {
     this.prevNormLines = [];
     this.prevBodyTop = 0;
     this.prevBodyBottom = -1;
+    this.prevBottomChromeStart = 0;
+    this.prevStickyTopCount = 0;
+    this.prevEphemeralBottomCount = 0;
     this.hasEmpiricalChrome = false;
+    this.remoteHasDownScrollBadge = false;
+    this.liveBottomHadStickyOverlay = false;
+    this.headStickyHeader = null;
+    this.lastStickyDividerRaw = null;
+    this.observedStickyPromptNorms.clear();
     this.topChrome = [];
     this.body = [];
     this.bottomChrome = [];
@@ -1000,6 +1441,79 @@ export class AltScrollStitcher {
     this.singleLineWrapCache.delete(id);
   }
 
+  private recordObservedStickyPrompt(norm: string): void {
+    if (!norm) return;
+    if (this.observedStickyPromptNorms.size >= 64 && !this.observedStickyPromptNorms.has(norm)) {
+      const oldest = this.observedStickyPromptNorms.values().next().value;
+      if (oldest !== undefined) this.observedStickyPromptNorms.delete(oldest);
+    }
+    this.observedStickyPromptNorms.add(norm);
+  }
+
+  private isRealUserPromptBodyLine(
+    idx: number,
+    list: readonly AltScrollBodyLine[] = this.body
+  ): boolean {
+    const line = list[idx];
+    if (!line || !STICKY_PROMPT_START_RE.test(line.norm)) return false;
+    const ansi = inspectLeadingPromptAnsi(line.raw);
+    if (ansi.isBlockquoteStyled) return false;
+    if (ansi.isBoldAccent) return true;
+    if (this.observedStickyPromptNorms.has(line.norm)) return true;
+    if (idx > 0 && COL0_WIDE_DIVIDER_RE.test(list[idx - 1].norm)) return true;
+    return false;
+  }
+
+  private updateHeadStickyOnEviction(removed: readonly AltScrollBodyLine[]): void {
+    for (let i = removed.length - 1; i >= 0; i--) {
+      if (this.isRealUserPromptBodyLine(i, removed)) {
+        this.headStickyHeader = {
+          promptRaw: removed[i].raw,
+          promptNorm: removed[i].norm,
+          dividerRaw: this.lastStickyDividerRaw,
+        };
+        return;
+      }
+    }
+  }
+
+  private updateOverlayStateAfterIngest(
+    regions: AltScrollFrameOverlayRegions,
+    prependedLines = 0
+  ): void {
+    this.prevStickyTopCount = regions.stickyTopCount;
+    this.prevEphemeralBottomCount = regions.ephemeralBottomCount;
+    this.remoteHasDownScrollBadge =
+      regions.ephemeralBottomScrollDir === 'down' && regions.ephemeralBottomScrollCount > 0;
+
+    if (regions.stickyTopDividerRaw) {
+      this.lastStickyDividerRaw = regions.stickyTopDividerRaw;
+    }
+    if (regions.stickyTopPromptNorm) {
+      this.recordObservedStickyPrompt(regions.stickyTopPromptNorm);
+    }
+
+    if (!this.isRemoteScrolledUp()) {
+      this.liveBottomHadStickyOverlay = regions.stickyTopCount > 0;
+    }
+
+    if (this.remoteWindowStart === 0) {
+      if (
+        regions.stickyTopCount > 0 &&
+        regions.stickyTopPromptRaw !== null &&
+        regions.stickyTopPromptNorm !== null
+      ) {
+        this.headStickyHeader = {
+          promptRaw: regions.stickyTopPromptRaw,
+          promptNorm: regions.stickyTopPromptNorm,
+          dividerRaw: regions.stickyTopDividerRaw ?? this.lastStickyDividerRaw,
+        };
+      } else if (this.isRemoteScrolledUp() || prependedLines > 0) {
+        this.headStickyHeader = null;
+      }
+    }
+  }
+
   private initFromFrame(frame: AltScrollFrameInput, outcome: 'init' | 'reset'): AltScrollIngestResult {
     this.reset();
     this.initialized = true;
@@ -1012,32 +1526,34 @@ export class AltScrollStitcher {
 
     const rawLines = [...frame.lines];
     const normLines = rawLines.map((l) => normalizeAltScrollLineForMatch(l, frame.width));
-    const bounds = detectAltScreenChromeBounds(rawLines, this.cursorY, frame.width);
+    const regions = detectAltScreenFrameRegions(rawLines, normLines, this.cursorY, frame.width);
 
-    this.topChrome = rawLines.slice(0, bounds.topChromeCount);
-    const bodyRaw = rawLines.slice(bounds.topChromeCount, bounds.bottomChromeStart);
-    this.bottomChrome = rawLines.slice(bounds.bottomChromeStart);
+    this.topChrome = [];
+    const bodyRaw = rawLines.slice(regions.bodyStart, regions.bodyEndExclusive);
+    this.bottomChrome = rawLines.slice(regions.bottomChromeStart);
 
     this.body = bodyRaw.map((raw, idx) =>
-      this.allocBodyLine(raw, normLines[bounds.topChromeCount + idx])
+      this.allocBodyLine(raw, normLines[regions.bodyStart + idx])
     );
     this.prevRawLines = rawLines;
     this.prevNormLines = normLines;
-    this.prevBodyTop = bounds.topChromeCount;
-    this.prevBodyBottom = bounds.bottomChromeStart - 1;
+    this.prevBodyTop = regions.bodyStart;
+    this.prevBodyBottom = regions.bodyEndExclusive - 1;
+    this.prevBottomChromeStart = regions.bottomChromeStart;
     this.remoteWindowStart = 0;
     this.remoteBodyHeight = this.body.length;
     this.evictedNewerCount = 0;
     this.isPinnedToBottom = true;
     this.anchor = null;
     this.unseenOutput = false;
+    this.updateOverlayStateAfterIngest(regions);
 
     return {
       outcome,
       shift: 0,
       prependedLines: 0,
       appendedLines: 0,
-      remoteScrolledUp: false,
+      remoteScrolledUp: this.isRemoteScrolledUp(),
       hasUnseenOutput: false,
       bodyLineCount: this.body.length,
       remoteWindowStart: this.remoteWindowStart,
@@ -1051,7 +1567,11 @@ export class AltScrollStitcher {
   }
 
   public isRemoteScrolledUp(): boolean {
-    return this.getLinesBelowRemoteWindow() > 0 || this.evictedNewerCount > 0;
+    return (
+      this.getLinesBelowRemoteWindow() > 0 ||
+      this.evictedNewerCount > 0 ||
+      this.remoteHasDownScrollBadge
+    );
   }
 
   public isAtLocalBottom(): boolean {
@@ -1073,11 +1593,21 @@ export class AltScrollStitcher {
   public getRemoteBodyRowRange(): AltScrollRemoteBodyRowRange {
     const totalRows = Math.max(
       1,
-      this.prevRawLines.length || this.height || this.topChrome.length + this.remoteBodyHeight + this.bottomChrome.length
+      this.prevRawLines.length ||
+        this.height ||
+        this.prevBodyTop + this.remoteBodyHeight + this.bottomChrome.length
     );
-    const startRow0 = Math.max(0, Math.min(totalRows - 1, this.topChrome.length));
-    const bodyLen = Math.max(1, this.remoteBodyHeight || totalRows - startRow0 - this.bottomChrome.length);
-    const endRow0 = Math.max(startRow0, Math.min(totalRows - 1, startRow0 + bodyLen - 1));
+    const startRow0 = Math.max(0, Math.min(totalRows - 1, this.prevBodyTop));
+    const endRow0 =
+      this.prevBodyBottom >= startRow0
+        ? Math.min(totalRows - 1, this.prevBodyBottom)
+        : Math.max(
+            startRow0,
+            Math.min(
+              totalRows - 1,
+              startRow0 + Math.max(1, this.remoteBodyHeight || totalRows - startRow0 - this.bottomChrome.length) - 1
+            )
+          );
     const midRow0 = Math.floor((startRow0 + endRow0) / 2);
     return {
       startRow0,
@@ -1100,6 +1630,7 @@ export class AltScrollStitcher {
    */
   public markRemoteAtBottom(): void {
     this.evictedNewerCount = 0;
+    this.remoteHasDownScrollBadge = false;
     const remoteEnd = this.remoteWindowStart + this.remoteBodyHeight;
     if (remoteEnd < this.body.length) {
       const removed = this.body.splice(remoteEnd);
@@ -1123,6 +1654,7 @@ export class AltScrollStitcher {
       isPinnedToBottom: this.isPinnedToBottom,
       hasUnseenOutput: this.unseenOutput,
       anchor: this.anchor ? { ...this.anchor } : null,
+      headStickyPrompt: this.headStickyHeader ? this.headStickyHeader.promptRaw : null,
     };
   }
 
@@ -1187,46 +1719,52 @@ export class AltScrollStitcher {
       };
     }
 
-    const nextHeuristic = detectAltScreenChromeBounds(nextRaw, nextCursorY, frame.width);
+    const nextRegions = detectAltScreenFrameRegions(nextRaw, nextNorm, nextCursorY, frame.width);
+    const allowStaticTopChrome = nextRegions.stickyTopCount === 0 && this.prevStickyTopCount === 0;
+    const allowStaticBottomChrome = nextRegions.ephemeralBottomCount === 0;
 
-    // Re-validate any previously detected topChrome on EVERY frame: if rows in `0..prevBodyTop-1`
-    // changed or scrolled, immediately shrink/clear topChrome so scrolling content can never stay
-    // frozen/pinned at the top of the viewport.
-    const confirmedTop =
-      this.hasEmpiricalChrome && this.prevBodyTop > 0
+    // Re-validate any previously detected static topChrome on EVERY frame (only when neither
+    // frame has an `agy` dynamic sticky top overlay): if rows in `0..topChrome.length-1` changed
+    // or scrolled, immediately shrink/clear topChrome so scrolling content never stays pinned.
+    const confirmedStaticTop =
+      allowStaticTopChrome && this.hasEmpiricalChrome && this.topChrome.length > 0
         ? computeStationaryTopPrefix(
             this.prevNormLines,
             nextNorm,
-            Math.min(this.prevBodyTop, Math.max(0, nextHeuristic.bottomChromeStart - 4)),
+            Math.min(this.topChrome.length, Math.max(0, nextRegions.bodyEndExclusive - 4)),
             nextRaw.length
           )
         : 0;
 
     // Re-validate any empirical bottomChrome rows above the heuristic footer boundary on EVERY
-    // frame: if those rows changed (e.g. a taller input box shrank back or a footer scrolled),
-    // immediately release them back into the scrolling body.
-    const confirmedBottomStart =
+    // frame (only when no ephemeral `↓ N lines` scroll-depth overlay separates body from footer).
+    const confirmedBodyEndExclusive =
+      allowStaticBottomChrome &&
       this.hasEmpiricalChrome &&
+      this.prevEphemeralBottomCount === 0 &&
       this.prevBodyBottom >= 0 &&
-      this.prevBodyBottom + 1 < nextHeuristic.bottomChromeStart
+      this.prevBodyBottom + 1 < nextRegions.bodyEndExclusive
         ? computeStationaryBottomSuffixStart(
             this.prevNormLines,
             nextNorm,
-            Math.max(confirmedTop + 4, this.prevBodyBottom + 1),
-            nextHeuristic.bottomChromeStart,
+            Math.max(nextRegions.stickyTopCount + confirmedStaticTop + 4, this.prevBodyBottom + 1),
+            nextRegions.bodyEndExclusive,
             nextRaw.length
           )
-        : nextHeuristic.bottomChromeStart;
+        : nextRegions.bodyEndExclusive;
 
-    // Determine the body search boundaries in `prev` and `next` so fixed input boxes
-    // (including multi-line input boxes that grow/shrink by 1 row) never pollute shift detection.
-    const prevSearchStart = confirmedTop;
-    const nextSearchStart = confirmedTop;
+    // Determine body search boundaries in `prev` and `next`, strictly excluding `agy` dynamic
+    // sticky top prompt overlays and ephemeral bottom `↓ N lines` badges so they never enter
+    // `this.body` or pollute shift alignment.
+    const prevSearchStart =
+      this.prevStickyTopCount > 0 ? this.prevStickyTopCount : confirmedStaticTop;
+    const nextSearchStart =
+      nextRegions.stickyTopCount > 0 ? nextRegions.stickyTopCount : confirmedStaticTop;
     const prevSearchEnd = Math.min(
       this.prevRawLines.length,
       this.prevBodyBottom >= 0 ? this.prevBodyBottom + 1 : this.prevRawLines.length
     );
-    const nextSearchEnd = Math.min(nextRaw.length, confirmedBottomStart);
+    const nextSearchEnd = Math.min(nextRaw.length, confirmedBodyEndExclusive);
 
     let alignment = findBestBodyShiftAlignment(
       this.prevNormLines,
@@ -1234,27 +1772,39 @@ export class AltScrollStitcher {
       prevSearchStart,
       prevSearchEnd,
       nextSearchStart,
-      nextSearchEnd
+      nextSearchEnd,
+      allowStaticTopChrome,
+      allowStaticBottomChrome
     );
 
     // If constrained empirical chrome bounds failed (e.g., chrome changed significantly), retry
-    // against heuristic bounds across the full top-to-bottom body region before giving up.
-    const fallbackPrevEnd = Math.min(this.prevRawLines.length, nextHeuristic.bottomChromeStart);
-    const fallbackNextEnd = Math.min(nextRaw.length, nextHeuristic.bottomChromeStart);
+    // against overlay-stripped heuristic bounds before giving up — never crossing into `agy`
+    // sticky top overlays or ephemeral `↓ N lines` rows.
+    const fallbackPrevStart = this.prevStickyTopCount;
+    const fallbackNextStart = nextRegions.stickyTopCount;
+    const fallbackPrevEnd = Math.min(
+      this.prevRawLines.length,
+      this.prevBottomChromeStart > 0
+        ? Math.max(fallbackPrevStart, this.prevBottomChromeStart - this.prevEphemeralBottomCount)
+        : nextRegions.bodyEndExclusive
+    );
+    const fallbackNextEnd = Math.min(nextRaw.length, nextRegions.bodyEndExclusive);
     if (
       !alignment.best &&
-      (prevSearchStart !== 0 ||
-        nextSearchStart !== 0 ||
+      (prevSearchStart !== fallbackPrevStart ||
+        nextSearchStart !== fallbackNextStart ||
         prevSearchEnd !== fallbackPrevEnd ||
         nextSearchEnd !== fallbackNextEnd)
     ) {
       const fullFallback = findBestBodyShiftAlignment(
         this.prevNormLines,
         nextNorm,
-        0,
+        fallbackPrevStart,
         fallbackPrevEnd,
-        0,
-        fallbackNextEnd
+        fallbackNextStart,
+        fallbackNextEnd,
+        allowStaticTopChrome,
+        allowStaticBottomChrome
       );
       if (fullFallback.best) {
         alignment = fullFallback;
@@ -1266,35 +1816,50 @@ export class AltScrollStitcher {
     this.cursorVisible = nextCursorVisible;
 
     if (alignment.best) {
-      return this.applyShiftedFrame(nextRaw, nextNorm, alignment.best);
+      return this.applyShiftedFrame(nextRaw, nextNorm, alignment.best, nextRegions);
     }
 
     // No reliable vertical shift detected (d === 0): either in-place update or disjoint screen reset
-    return this.applyUnshiftedFrame(nextRaw, nextNorm, confirmedTop, confirmedBottomStart);
+    return this.applyUnshiftedFrame(
+      nextRaw,
+      nextNorm,
+      nextSearchStart,
+      confirmedBodyEndExclusive,
+      nextRegions
+    );
   }
 
   private applyShiftedFrame(
     nextRaw: string[],
     nextNorm: string[],
-    match: ShiftAlignmentMatch
+    match: ShiftAlignmentMatch,
+    nextRegions: AltScrollFrameOverlayRegions
   ): AltScrollIngestResult {
     const d = match.shift;
     const prevTop = this.prevBodyTop;
     const prevBottom = this.prevBodyBottom;
 
-    // Adopt strictly validated chrome bounds derived from what shifted vs remained stationary
-    const nextBodyTop = Math.max(0, Math.min(Math.max(0, nextRaw.length - 1), match.bodyTop));
-    const nextBodyBottom = Math.min(
-      nextRaw.length - 1,
-      Math.max(nextBodyTop, match.bodyBottom)
-    );
+    // Adopt strictly validated chrome bounds derived from what shifted vs remained stationary,
+    // while strictly honoring any `agy` dynamic sticky top overlay and ephemeral bottom badge.
+    const nextBodyTop =
+      nextRegions.stickyTopCount > 0
+        ? nextRegions.stickyTopCount
+        : Math.max(0, Math.min(Math.max(0, nextRaw.length - 1), match.bodyTop));
+    const maxAllowedBodyBottom = Math.max(nextBodyTop, nextRegions.bodyEndExclusive - 1);
+    const nextBodyBottom =
+      nextRegions.ephemeralBottomCount > 0
+        ? maxAllowedBodyBottom
+        : Math.min(maxAllowedBodyBottom, Math.max(nextBodyTop, match.bodyBottom));
+    const nextBottomChromeStart =
+      nextRegions.ephemeralBottomCount > 0
+        ? nextRegions.bottomChromeStart
+        : Math.min(nextRegions.bottomChromeStart, nextBodyBottom + 1);
 
-    // Reconcile any newly discovered fixed topChrome or bottomChrome that had previously
-    // been included inside `this.body` on initial cold-start frames. Only splice rows from
-    // `this.body` when they actually match the newly discovered chrome so real scrolling body
-    // lines are never deleted or duplicated.
+    // Reconcile any newly discovered static fixed topChrome or bottomChrome that had previously
+    // been included inside `this.body` on initial cold-start frames. Never splice when the top
+    // region is an `agy` dynamic sticky prompt overlay.
     let topShiftAdj = nextBodyTop - prevTop;
-    if (nextBodyTop > prevTop) {
+    if (nextRegions.stickyTopCount === 0 && nextBodyTop > prevTop) {
       const trimTop = Math.min(nextBodyTop - prevTop, this.remoteBodyHeight);
       if (trimTop > 0 && this.remoteWindowStart + trimTop <= this.body.length) {
         let matchesNewTopChrome = true;
@@ -1313,14 +1878,14 @@ export class AltScrollStitcher {
       }
     }
 
-    if (prevBottom >= 0 && nextBodyBottom < prevBottom) {
+    if (nextRegions.ephemeralBottomCount === 0 && prevBottom >= 0 && nextBodyBottom < prevBottom) {
       const trimBottom = Math.min(prevBottom - nextBodyBottom, this.remoteBodyHeight);
       if (trimBottom > 0) {
         const removeStart = this.remoteWindowStart + this.remoteBodyHeight - trimBottom;
         if (removeStart >= 0 && removeStart + trimBottom <= this.body.length) {
           let matchesNewBottomChrome = true;
           for (let j = 0; j < trimBottom; j++) {
-            const chromeIdx = nextBodyBottom + 1 + j;
+            const chromeIdx = nextBottomChromeStart + j;
             if (
               chromeIdx >= nextNorm.length ||
               this.body[removeStart + j].norm !== nextNorm[chromeIdx]
@@ -1347,7 +1912,8 @@ export class AltScrollStitcher {
 
     // Unified body index alignment: screen row `nextBodyTop + i` came from `prev` row
     // `nextBodyTop + i - d`, mapping to `this.body[remoteWindowStart + topShiftAdj - d + i]`.
-    // Handles both normal shifts (`topShiftAdj === 0`) and shrinking/un-pinning topChrome (`topShiftAdj < 0`).
+    // Handles normal shifts, shrinking/un-pinning static topChrome, and dynamic sticky overlays
+    // appearing/disappearing/resizing simultaneously with or without vertical scroll.
     const wasAtLiveBottom = !this.isRemoteScrolledUp();
     const rawTargetStart = this.remoteWindowStart + topShiftAdj - d;
 
@@ -1387,7 +1953,7 @@ export class AltScrollStitcher {
       }
     }
 
-    if (d > 0) {
+    if (match.bodyDelta > 0) {
       // Enforce bounded ring buffer by trimming oldest-below-window tail lines
       if (this.body.length > this.maxBodyLines) {
         const excess = this.body.length - this.maxBodyLines;
@@ -1411,23 +1977,26 @@ export class AltScrollStitcher {
         const drop = this.body.length - this.maxBodyLines;
         const removed = this.body.splice(0, drop);
         for (const l of removed) this.evictLineCache(l.id);
+        this.updateHeadStickyOnEviction(removed);
         this.remoteWindowStart = Math.max(0, this.remoteWindowStart - drop);
         this.clampAnchorAfterHeadDrop();
       }
     }
 
     this.remoteBodyHeight = nextBodyHeight;
-    this.topChrome = nextRaw.slice(0, nextBodyTop);
-    this.bottomChrome = nextRaw.slice(nextBodyBottom + 1);
+    this.topChrome = nextRegions.stickyTopCount > 0 ? [] : nextRaw.slice(0, nextBodyTop);
+    this.bottomChrome = nextRaw.slice(nextBottomChromeStart);
     this.prevRawLines = nextRaw;
     this.prevNormLines = nextNorm;
     this.prevBodyTop = nextBodyTop;
     this.prevBodyBottom = nextBodyBottom;
+    this.prevBottomChromeStart = nextBottomChromeStart;
     this.hasEmpiricalChrome = true;
     this.tableBlockWrapCache.clear();
+    this.updateOverlayStateAfterIngest(nextRegions, prependedLines);
 
     return {
-      outcome: d > 0 ? 'scrolled_up' : 'scrolled_down',
+      outcome: d > 0 ? 'scrolled_up' : d < 0 ? 'scrolled_down' : 'updated',
       shift: d,
       prependedLines,
       appendedLines,
@@ -1442,47 +2011,64 @@ export class AltScrollStitcher {
   private applyUnshiftedFrame(
     nextRaw: string[],
     nextNorm: string[],
-    confirmedTop: number,
-    confirmedBottomStart: number
+    nextSearchStart: number,
+    confirmedBodyEndExclusive: number,
+    nextRegions: AltScrollFrameOverlayRegions
   ): AltScrollIngestResult {
-    const nextBodyTop = Math.min(confirmedTop, Math.max(0, nextRaw.length - 1));
+    const nextBodyTop = Math.min(nextSearchStart, Math.max(0, nextRaw.length - 1));
+    const maxAllowedBodyBottom = Math.max(nextBodyTop, nextRegions.bodyEndExclusive - 1);
     const nextBodyBottom = Math.min(
-      nextRaw.length - 1,
-      Math.max(nextBodyTop, confirmedBottomStart - 1)
+      maxAllowedBodyBottom,
+      Math.max(nextBodyTop, confirmedBodyEndExclusive - 1)
     );
+    const nextBottomChromeStart =
+      nextRegions.ephemeralBottomCount > 0
+        ? nextRegions.bottomChromeStart
+        : Math.min(nextRegions.bottomChromeStart, nextBodyBottom + 1);
 
     const nextBodyRaw = nextRaw.slice(nextBodyTop, nextBodyBottom + 1);
     const nextBodyNorm = nextNorm.slice(nextBodyTop, nextBodyBottom + 1);
     const nextBodyHeight = nextBodyRaw.length;
-    const expandTop = Math.max(0, this.prevBodyTop - nextBodyTop);
+    const rawExpandTop = Math.max(0, this.prevBodyTop - nextBodyTop);
 
-    // Check overlap ratio against the currently live remote window to detect disjoint screens
-    // (e.g. opening `/help`, `/model`, `htop`, clearing screen, or switching TUI views).
-    const compareLen = Math.min(
-      this.remoteBodyHeight,
-      Math.max(0, nextBodyHeight - expandTop)
-    );
-    let prevNonBlank = 0;
-    let nextNonBlank = 0;
-    let matchedNonBlank = 0;
+    // Evaluate overlap at both `offset = 0` (body shifted up into space freed by a vanishing
+    // dynamic sticky overlay) and `offset = rawExpandTop` (static topChrome un-pinned in-place,
+    // exposing new rows above the stationary body) so neither case triggers a false disjoint reset.
+    const measureOverlap = (offset: number) => {
+      const compareLen = Math.min(this.remoteBodyHeight, Math.max(0, nextBodyHeight - offset));
+      let prevNonBlank = 0;
+      let nextNonBlank = 0;
+      let matchedNonBlank = 0;
+      for (let i = 0; i < compareLen; i++) {
+        const bIdx = this.remoteWindowStart + i;
+        const pNorm = bIdx < this.body.length ? this.body[bIdx].norm : '';
+        const nNorm = nextBodyNorm[offset + i];
+        const pHas = pNorm.trim().length > 0;
+        const nHas = nNorm.trim().length > 0;
+        if (pHas) prevNonBlank += 1;
+        if (nHas) nextNonBlank += 1;
+        if (pHas && nHas && pNorm === nNorm) {
+          matchedNonBlank += 1;
+        }
+      }
+      return { prevNonBlank, nextNonBlank, matchedNonBlank };
+    };
 
-    for (let i = 0; i < compareLen; i++) {
-      const bIdx = this.remoteWindowStart + i;
-      const pNorm = bIdx < this.body.length ? this.body[bIdx].norm : '';
-      const nNorm = nextBodyNorm[expandTop + i];
-      const pHas = pNorm.trim().length > 0;
-      const nHas = nNorm.trim().length > 0;
-      if (pHas) prevNonBlank += 1;
-      if (nHas) nextNonBlank += 1;
-      if (pHas && nHas && pNorm === nNorm) {
-        matchedNonBlank += 1;
+    const overlapAtExpand = measureOverlap(rawExpandTop);
+    let expandTop = rawExpandTop;
+    let bestOverlap = overlapAtExpand;
+    if (rawExpandTop > 0) {
+      const overlapAtZero = measureOverlap(0);
+      if (overlapAtZero.matchedNonBlank > overlapAtExpand.matchedNonBlank) {
+        expandTop = 0;
+        bestOverlap = overlapAtZero;
       }
     }
 
-    const minNonBlank = Math.min(prevNonBlank, nextNonBlank);
-    const isClearedScreen = prevNonBlank >= 4 && nextNonBlank === 0;
+    const minNonBlank = Math.min(bestOverlap.prevNonBlank, bestOverlap.nextNonBlank);
+    const isClearedScreen = bestOverlap.prevNonBlank >= 4 && bestOverlap.nextNonBlank === 0;
     const isDisjointReplace =
-      isClearedScreen || (minNonBlank >= 4 && matchedNonBlank / minNonBlank < 0.25);
+      isClearedScreen || (minNonBlank >= 4 && bestOverlap.matchedNonBlank / minNonBlank < 0.25);
 
     if (isDisjointReplace) {
       return this.initFromFrame(
@@ -1500,8 +2086,8 @@ export class AltScrollStitcher {
       );
     }
 
-    // If previously pinned topChrome shrank/un-pinned, re-absorb the newly revealed top rows into
-    // `this.body` (reusing matching cached rows right above `remoteWindowStart` when available).
+    // If previously pinned topChrome shrank/un-pinned in-place, re-absorb the newly revealed top
+    // rows into `this.body` (reusing matching cached rows right above `remoteWindowStart`).
     let bodyChanged = false;
     if (expandTop > 0) {
       const absorbCount = Math.min(expandTop, nextBodyHeight);
@@ -1546,13 +2132,11 @@ export class AltScrollStitcher {
       }
     }
 
-    // Handle 1–2 row remote body height adjustment (e.g. bottom input box grew/shrank)
+    // Handle remote body height adjustment (e.g. bottom input box grew/shrank or overlay appeared/vanished)
     let appendedLines = 0;
     if (nextBodyHeight > this.remoteBodyHeight) {
       const extraCount = nextBodyHeight - this.remoteBodyHeight;
       const insertAt = this.remoteWindowStart + this.remoteBodyHeight;
-      // If cached lines already sit right below the remote window and match the newly revealed rows
-      // (e.g., taller input box shrank back after submit), reconcile them in-place without duplicating.
       let matchedCachedTail = false;
       if (insertAt + extraCount <= this.body.length) {
         matchedCachedTail = true;
@@ -1593,15 +2177,16 @@ export class AltScrollStitcher {
       const shrinkCount = this.remoteBodyHeight - nextBodyHeight;
       const removeAt = this.remoteWindowStart + nextBodyHeight;
       const hasCachedBelow = this.remoteWindowStart + this.remoteBodyHeight < this.body.length;
+      const coveredByOverlay =
+        nextRegions.ephemeralBottomCount > 0 ||
+        nextRegions.stickyTopCount > this.prevStickyTopCount;
       if (removeAt < this.body.length) {
-        // Only splice out rows that were actually moved into bottomChrome (or when at live bottom with nothing cached below);
-        // when scrolled up and a growing input box covers real body lines, preserve them below the window so zero lines are lost!
         const firstNewBottomChromeNorm =
-          nextBodyBottom + 1 < nextNorm.length ? nextNorm[nextBodyBottom + 1] : null;
+          nextBottomChromeStart < nextNorm.length ? nextNorm[nextBottomChromeStart] : null;
         const looksLikeChrome =
           firstNewBottomChromeNorm !== null &&
           this.body[removeAt].norm === firstNewBottomChromeNorm;
-        if (!hasCachedBelow || looksLikeChrome) {
+        if ((!hasCachedBelow && !coveredByOverlay) || looksLikeChrome) {
           const removed = this.body.splice(removeAt, shrinkCount);
           for (const l of removed) this.evictLineCache(l.id);
         }
@@ -1617,20 +2202,23 @@ export class AltScrollStitcher {
       const drop = this.body.length - this.maxBodyLines;
       const removed = this.body.splice(0, drop);
       for (const l of removed) this.evictLineCache(l.id);
+      this.updateHeadStickyOnEviction(removed);
       this.remoteWindowStart = Math.max(0, this.remoteWindowStart - drop);
       this.clampAnchorAfterHeadDrop();
     }
 
     this.remoteBodyHeight = nextBodyHeight;
-    this.topChrome = nextRaw.slice(0, nextBodyTop);
-    this.bottomChrome = nextRaw.slice(nextBodyBottom + 1);
+    this.topChrome = nextRegions.stickyTopCount > 0 ? [] : nextRaw.slice(0, nextBodyTop);
+    this.bottomChrome = nextRaw.slice(nextBottomChromeStart);
     this.prevRawLines = nextRaw;
     this.prevNormLines = nextNorm;
     this.prevBodyTop = nextBodyTop;
     this.prevBodyBottom = nextBodyBottom;
+    this.prevBottomChromeStart = nextBottomChromeStart;
     if (bodyChanged) {
       this.tableBlockWrapCache.clear();
     }
+    this.updateOverlayStateAfterIngest(nextRegions);
 
     return {
       outcome: 'updated',
@@ -1690,7 +2278,7 @@ export class AltScrollStitcher {
   }
 
   private mapBodyIdxToRemoteRow(bodyIdx: number): number {
-    const bodyStart = this.topChrome.length;
+    const bodyStart = this.prevBodyTop;
     const maxBodyOffset = Math.max(0, this.remoteBodyHeight - 1);
     const rel = bodyIdx - this.remoteWindowStart;
     return bodyStart + Math.max(0, Math.min(maxBodyOffset, rel));
@@ -1819,7 +2407,13 @@ export class AltScrollStitcher {
     }
 
     const safeCols = Math.max(20, Math.floor(wrapCols));
-    const adapted = adaptAnsiLinesToCols([...chromeLines], safeCols, 0, 0);
+    const adapted = adaptAnsiLinesToCols(
+      [...chromeLines],
+      safeCols,
+      0,
+      0,
+      this.width > 0 ? { sourceWidth: this.width } : undefined
+    );
     const subRowCounter = new Map<number, number>();
     for (let r = 0; r < adapted.lines.length; r++) {
       const m = adapted.visualRowMap[r] ?? { logicalLine: 0, colOffset: 0 };
@@ -1827,6 +2421,10 @@ export class AltScrollStitcher {
       const lineId = idBase - localIdx;
       const subRow = subRowCounter.get(lineId) ?? 0;
       subRowCounter.set(lineId, subRow + 1);
+      const translatedSegments = m.segments?.map((seg) => ({
+        ...seg,
+        logicalLine: remoteStartRow + seg.logicalLine,
+      }));
       units.push({
         lineId,
         subRow,
@@ -1835,6 +2433,7 @@ export class AltScrollStitcher {
           logicalLine: remoteStartRow + localIdx,
           colOffset: m.colOffset,
           ...(m.softWrapped ? { softWrapped: true } : {}),
+          ...(translatedSegments ? { segments: translatedSegments } : {}),
         },
         sourceKind,
         sourceIdx: localIdx,
@@ -1864,22 +2463,8 @@ export class AltScrollStitcher {
     return 'inline';
   }
 
-  private resolveTopVisualRow(
-    scrollableUnits: readonly VisualUnit[],
-    maxTop: number,
-    explicitBottomOffset?: number
-  ): number {
-    if (maxTop <= 0) return 0;
-
-    if (typeof explicitBottomOffset === 'number' && Number.isFinite(explicitBottomOffset)) {
-      const clampedOff = Math.max(0, Math.min(maxTop, Math.floor(explicitBottomOffset)));
-      return maxTop - clampedOff;
-    }
-
-    if (this.isPinnedToBottom || !this.anchor) {
-      return maxTop;
-    }
-
+  private findAnchorIndexInUnits(scrollableUnits: readonly VisualUnit[]): number {
+    if (!this.anchor) return -1;
     const { lineId, subRow } = this.anchor;
     let bestIdx = -1;
     let fallbackLineIdx = -1;
@@ -1896,8 +2481,206 @@ export class AltScrollStitcher {
         }
       }
     }
-    const resolved = bestIdx >= 0 ? bestIdx : fallbackLineIdx >= 0 ? fallbackLineIdx : maxTop;
+    return bestIdx >= 0 ? bestIdx : fallbackLineIdx;
+  }
+
+  private resolveTopVisualRow(
+    scrollableUnits: readonly VisualUnit[],
+    maxTop: number,
+    explicitBottomOffset?: number
+  ): number {
+    if (maxTop <= 0) return 0;
+
+    if (typeof explicitBottomOffset === 'number' && Number.isFinite(explicitBottomOffset)) {
+      const clampedOff = Math.max(0, Math.min(maxTop, Math.floor(explicitBottomOffset)));
+      return maxTop - clampedOff;
+    }
+
+    if (this.isPinnedToBottom || !this.anchor) {
+      return maxTop;
+    }
+
+    const found = this.findAnchorIndexInUnits(scrollableUnits);
+    const resolved = found >= 0 ? found : maxTop;
     return Math.max(0, Math.min(maxTop, resolved));
+  }
+
+  private resolveLocalStickyHeader(
+    firstVisibleBodyIdx: number,
+    isAtLiveBottomCandidate: boolean
+  ): StickyPromptHeader | null {
+    if (this.topChrome.length > 0 || this.body.length === 0) return null;
+    if (isAtLiveBottomCandidate && !this.liveBottomHadStickyOverlay) return null;
+
+    const safeIdx = Math.max(0, Math.min(this.body.length - 1, firstVisibleBodyIdx));
+
+    // Scan strictly ABOVE `firstVisibleBodyIdx` for the latest real in-body user prompt
+    for (let idx = safeIdx - 1; idx >= 0; idx--) {
+      if (this.isRealUserPromptBodyLine(idx)) {
+        return {
+          promptRaw: this.body[idx].raw,
+          promptNorm: this.body[idx].norm,
+          dividerRaw: this.lastStickyDividerRaw,
+        };
+      }
+    }
+
+    // Fallback to `headStickyHeader` ONLY if non-empty AND no real user prompt is sitting right
+    // at `firstVisibleBodyIdx` (and never duplicate a prompt immediately below its turn divider).
+    if (this.headStickyHeader) {
+      if (this.isRealUserPromptBodyLine(safeIdx)) {
+        return null;
+      }
+      if (
+        safeIdx + 1 < this.body.length &&
+        COL0_WIDE_DIVIDER_RE.test(this.body[safeIdx].norm) &&
+        this.isRealUserPromptBodyLine(safeIdx + 1) &&
+        this.body[safeIdx + 1].norm === this.headStickyHeader.promptNorm
+      ) {
+        return null;
+      }
+      return this.headStickyHeader;
+    }
+
+    return null;
+  }
+
+  private buildStickyHeaderVisualUnits(
+    header: StickyPromptHeader,
+    wrapCols: number | null
+  ): VisualUnit[] {
+    const targetCols = Math.max(20, wrapCols ?? (this.width || 80));
+    const promptLine = truncateAnsiToSingleRow(header.promptRaw, targetCols);
+    const dividerLine = formatStickyDividerRow(header.dividerRaw, targetCols);
+    const secondLogicalRow = Math.min(1, Math.max(0, this.height - 1));
+    return [
+      {
+        lineId: -1500,
+        subRow: 0,
+        text: promptLine,
+        mapping: { logicalLine: 0, colOffset: 0 },
+        sourceKind: 'top',
+        sourceIdx: -1,
+      },
+      {
+        lineId: -1501,
+        subRow: 0,
+        text: dividerLine,
+        mapping: { logicalLine: secondLogicalRow, colOffset: 0 },
+        sourceKind: 'top',
+        sourceIdx: -2,
+      },
+    ];
+  }
+
+  private resolveEffectiveViewportLayout(
+    layout: ReturnType<AltScrollStitcher['buildLayout']>,
+    explicitBottomOffset?: number
+  ): {
+    effectiveTopUnits: VisualUnit[];
+    scrollableViewportRows: number;
+    maxTop: number;
+    topVisualRow: number;
+  } {
+    if (layout.effectiveMode !== 'pinned' || layout.topUnits.length > 0) {
+      const topVisualRow = this.resolveTopVisualRow(
+        layout.scrollableUnits,
+        layout.maxTop,
+        explicitBottomOffset
+      );
+      return {
+        effectiveTopUnits: layout.topUnits,
+        scrollableViewportRows: layout.scrollableViewportRows,
+        maxTop: layout.maxTop,
+        topVisualRow,
+      };
+    }
+
+    const totalUnits = layout.scrollableUnits.length;
+    const baseBodyRows = Math.max(1, layout.rows - layout.bottomUnits.length);
+    const canShowSticky = baseBodyRows >= 6 && totalUnits > 0;
+    const maxTop0 = Math.max(0, totalUnits - baseBodyRows);
+    const maxTop2 = canShowSticky ? Math.max(0, totalUnits - (baseBodyRows - 2)) : maxTop0;
+
+    const bodyIdxAt = (visualIdx: number): number => {
+      if (totalUnits === 0) return 0;
+      const clamped = Math.max(0, Math.min(totalUnits - 1, visualIdx));
+      return layout.scrollableUnits[clamped].sourceIdx;
+    };
+
+    const stickyAt = (visualIdx: number, liveBottomCandidate: boolean): StickyPromptHeader | null =>
+      canShowSticky ? this.resolveLocalStickyHeader(bodyIdxAt(visualIdx), liveBottomCandidate) : null;
+
+    const finishWithSticky = (
+      header: StickyPromptHeader | null,
+      topVisualRow: number
+    ): {
+      effectiveTopUnits: VisualUnit[];
+      scrollableViewportRows: number;
+      maxTop: number;
+      topVisualRow: number;
+    } => {
+      if (header) {
+        return {
+          effectiveTopUnits: this.buildStickyHeaderVisualUnits(header, layout.wrapCols),
+          scrollableViewportRows: baseBodyRows - 2,
+          maxTop: maxTop2,
+          topVisualRow: Math.max(0, Math.min(maxTop2, topVisualRow)),
+        };
+      }
+      return {
+        effectiveTopUnits: [],
+        scrollableViewportRows: baseBodyRows,
+        maxTop: maxTop0,
+        topVisualRow: Math.max(0, Math.min(maxTop0, topVisualRow)),
+      };
+    };
+
+    // 1. Explicit bottomOffsetRows override (pure read without mutating internal anchor)
+    if (typeof explicitBottomOffset === 'number' && Number.isFinite(explicitBottomOffset)) {
+      const off = Math.max(0, Math.floor(explicitBottomOffset));
+      const liveBottomCandidate = off === 0 && !this.isRemoteScrolledUp();
+      if (liveBottomCandidate && !this.liveBottomHadStickyOverlay) {
+        return finishWithSticky(null, maxTop0);
+      }
+      const cand2 = Math.max(0, maxTop2 - Math.min(maxTop2, off));
+      const sticky2 = stickyAt(cand2, liveBottomCandidate);
+      if (sticky2) {
+        return finishWithSticky(sticky2, cand2);
+      }
+      const cand0 = Math.max(0, maxTop0 - Math.min(maxTop0, off));
+      const sticky0 = stickyAt(cand0, liveBottomCandidate);
+      if (sticky0) {
+        return finishWithSticky(sticky0, cand0);
+      }
+      return finishWithSticky(null, cand0);
+    }
+
+    // 2. Pinned to local bottom
+    if (this.isPinnedToBottom || !this.anchor) {
+      const liveBottomCandidate = !this.isRemoteScrolledUp();
+      if (liveBottomCandidate && !this.liveBottomHadStickyOverlay) {
+        return finishWithSticky(null, maxTop0);
+      }
+      const sticky = stickyAt(maxTop2, liveBottomCandidate);
+      return sticky ? finishWithSticky(sticky, maxTop2) : finishWithSticky(null, maxTop0);
+    }
+
+    // 3. Locally scrolled up via `(lineId, subRow)` anchor
+    const found = this.findAnchorIndexInUnits(layout.scrollableUnits);
+    const anchorIdx = found >= 0 ? Math.min(maxTop2, found) : maxTop0;
+    const sticky = stickyAt(anchorIdx, false);
+    if (sticky) {
+      return finishWithSticky(sticky, anchorIdx);
+    }
+    const clamped0 = Math.min(maxTop0, anchorIdx);
+    if (clamped0 !== anchorIdx) {
+      const stickyAtClamped = stickyAt(clamped0, false);
+      if (stickyAtClamped) {
+        return finishWithSticky(stickyAtClamped, clamped0);
+      }
+    }
+    return finishWithSticky(null, clamped0);
   }
 
   private locateCursorInUnits(
@@ -1905,25 +2688,57 @@ export class AltScrollStitcher {
     wrapCols: number | null
   ): { row: number; col: number; inViewport: boolean } {
     const safeCols = wrapCols !== null ? Math.max(20, Math.floor(wrapCols)) : Math.max(1, this.width);
-    const targetKind: 'top' | 'body' | 'bottom' =
-      this.cursorY < this.topChrome.length
-        ? 'top'
-        : this.cursorY < this.topChrome.length + this.remoteBodyHeight
-          ? 'body'
-          : 'bottom';
+    let targetKind: 'top' | 'body' | 'bottom' | 'overlay';
+    let targetSourceIdx: number;
 
-    const targetSourceIdx =
-      targetKind === 'top'
-        ? this.cursorY
-        : targetKind === 'body'
-          ? this.remoteWindowStart + (this.cursorY - this.topChrome.length)
-          : this.cursorY - (this.topChrome.length + this.remoteBodyHeight);
+    if (this.cursorY < this.prevBodyTop) {
+      if (this.topChrome.length > 0 && this.cursorY < this.topChrome.length) {
+        targetKind = 'top';
+        targetSourceIdx = this.cursorY;
+      } else {
+        targetKind = 'overlay';
+        targetSourceIdx = -1;
+      }
+    } else if (this.cursorY <= this.prevBodyBottom) {
+      targetKind = 'body';
+      targetSourceIdx = this.remoteWindowStart + (this.cursorY - this.prevBodyTop);
+    } else if (this.cursorY >= this.prevBottomChromeStart) {
+      targetKind = 'bottom';
+      targetSourceIdx = this.cursorY - this.prevBottomChromeStart;
+    } else {
+      targetKind = 'overlay';
+      targetSourceIdx = -1;
+    }
+
+    // Fast path for continuously re-wrapped multi-line composer rows carrying fine-grained segments
+    if (targetKind === 'bottom' || targetKind === 'top') {
+      const kindMaps: VisualRowMapping[] = displayUnits.map((u) =>
+        u.sourceKind === targetKind && u.mapping.segments
+          ? u.mapping
+          : { logicalLine: -1, colOffset: 0 }
+      );
+      const segHit = locateLogicalCursorInVisualRowMap(
+        kindMaps,
+        this.cursorY,
+        this.cursorX,
+        safeCols
+      );
+      if (segHit) {
+        return {
+          row: segHit.row,
+          col: segHit.col,
+          inViewport: true,
+        };
+      }
+    }
 
     const matchingIndices: number[] = [];
-    for (let i = 0; i < displayUnits.length; i++) {
-      const u = displayUnits[i];
-      if (u.sourceKind === targetKind && u.sourceIdx === targetSourceIdx) {
-        matchingIndices.push(i);
+    if (targetKind !== 'overlay') {
+      for (let i = 0; i < displayUnits.length; i++) {
+        const u = displayUnits[i];
+        if (u.sourceKind === targetKind && u.sourceIdx === targetSourceIdx) {
+          matchingIndices.push(i);
+        }
       }
     }
 
@@ -1972,7 +2787,10 @@ export class AltScrollStitcher {
 
     const topUnits = this.buildChromeVisualUnits(this.topChrome, 'top', 0, wrapCols);
     const bodyUnits = this.buildBodyVisualUnits(wrapCols);
-    const bottomRemoteStart = this.topChrome.length + this.remoteBodyHeight;
+    const bottomRemoteStart =
+      this.prevBottomChromeStart > 0
+        ? this.prevBottomChromeStart
+        : this.prevBodyTop + this.remoteBodyHeight;
     const bottomUnits = this.buildChromeVisualUnits(
       this.bottomChrome,
       'bottom',
@@ -2016,14 +2834,13 @@ export class AltScrollStitcher {
    */
   public renderViewport(options: AltScrollViewportOptions): AltScrollViewportResult {
     const layout = this.buildLayout(options);
-    const topVisualRow = this.resolveTopVisualRow(
-      layout.scrollableUnits,
-      layout.maxTop,
-      options.bottomOffsetRows
-    );
+    const resolved = this.resolveEffectiveViewportLayout(layout, options.bottomOffsetRows);
     return this.assembleViewportResult(
       layout,
-      topVisualRow,
+      resolved.effectiveTopUnits,
+      resolved.scrollableViewportRows,
+      resolved.maxTop,
+      resolved.topVisualRow,
       options.prefetchThresholdRows,
       null,
       options.overscanRows
@@ -2045,11 +2862,16 @@ export class AltScrollStitcher {
   ): AltScrollStepResult {
     const layout = this.buildLayout(options);
     const requested = Math.trunc(deltaRows);
-    const curTop = this.resolveTopVisualRow(layout.scrollableUnits, layout.maxTop);
+    const curState = this.resolveEffectiveViewportLayout(layout);
+    const curTop = curState.topVisualRow;
+    const curMaxTop = curState.maxTop;
 
-    if (requested === 0 || layout.maxTop <= 0) {
+    if (requested === 0 || curMaxTop <= 0) {
       const viewport = this.assembleViewportResult(
         layout,
+        curState.effectiveTopUnits,
+        curState.scrollableViewportRows,
+        curMaxTop,
         curTop,
         options.prefetchThresholdRows,
         requested > 0 ? 'up' : requested < 0 ? 'down' : null,
@@ -2063,11 +2885,11 @@ export class AltScrollStitcher {
     }
 
     // Positive deltaRows moves UP (decreases topVisualRow); negative deltaRows moves DOWN (increases topVisualRow)
-    const nextTop = Math.max(0, Math.min(layout.maxTop, curTop - requested));
+    const nextTop = Math.max(0, Math.min(curMaxTop, curTop - requested));
     const consumedRows = curTop - nextTop; // signed matching deltaRows
     const remainingRows = requested - consumedRows;
 
-    if (nextTop >= layout.maxTop) {
+    if (nextTop >= curMaxTop) {
       this.isPinnedToBottom = true;
       this.anchor = null;
       this.unseenOutput = false;
@@ -2081,9 +2903,13 @@ export class AltScrollStitcher {
 
     const scrollDir: 'up' | 'down' | null =
       requested > 0 ? 'up' : requested < 0 ? 'down' : null;
+    const nextState = this.resolveEffectiveViewportLayout(layout);
     const viewport = this.assembleViewportResult(
       layout,
-      nextTop,
+      nextState.effectiveTopUnits,
+      nextState.scrollableViewportRows,
+      nextState.maxTop,
+      nextState.topVisualRow,
       options.prefetchThresholdRows,
       scrollDir,
       options.overscanRows
@@ -2098,6 +2924,9 @@ export class AltScrollStitcher {
 
   private assembleViewportResult(
     layout: ReturnType<AltScrollStitcher['buildLayout']>,
+    effectiveTopUnits: VisualUnit[],
+    scrollableViewportRows: number,
+    maxTop: number,
     topVisualRow: number,
     prefetchThresholdRows?: number,
     scrollDir: 'up' | 'down' | null = null,
@@ -2105,7 +2934,7 @@ export class AltScrollStitcher {
   ): AltScrollViewportResult {
     const sliceEnd = Math.min(
       layout.scrollableUnits.length,
-      topVisualRow + layout.scrollableViewportRows
+      topVisualRow + scrollableViewportRows
     );
     const middleUnits = layout.scrollableUnits.slice(topVisualRow, sliceEnd);
 
@@ -2116,7 +2945,28 @@ export class AltScrollStitcher {
 
     let displayUnits: VisualUnit[];
     if (layout.effectiveMode === 'pinned') {
-      displayUnits = [...layout.topUnits, ...middleUnits, ...layout.bottomUnits];
+      if (
+        middleUnits.length < scrollableViewportRows &&
+        this.body.length > 0 &&
+        layout.bottomUnits.length > 0
+      ) {
+        const padCount = scrollableViewportRows - middleUnits.length;
+        const padLogicalLine = Math.max(0, this.prevBodyBottom);
+        const padUnits: VisualUnit[] = [];
+        for (let p = 0; p < padCount; p++) {
+          padUnits.push({
+            lineId: -9800 - p,
+            subRow: 0,
+            text: '',
+            mapping: { logicalLine: padLogicalLine, colOffset: 0 },
+            sourceKind: 'body',
+            sourceIdx: -1,
+          });
+        }
+        displayUnits = [...effectiveTopUnits, ...middleUnits, ...padUnits, ...layout.bottomUnits];
+      } else {
+        displayUnits = [...effectiveTopUnits, ...middleUnits, ...layout.bottomUnits];
+      }
     } else if (overscan > 0) {
       displayUnits = [];
       for (let i = 0; i < overscan; i++) {
@@ -2162,7 +3012,7 @@ export class AltScrollStitcher {
       (overscan === 0 ||
         (cursorInfo.row >= overscan && cursorInfo.row < overscan + middleUnits.length));
     const rowsAboveViewport = topVisualRow;
-    const rowsBelowViewport = Math.max(0, layout.maxTop - topVisualRow);
+    const rowsBelowViewport = Math.max(0, maxTop - topVisualRow);
     const remoteScrolledUp = this.isRemoteScrolledUp();
     const isAtLocalBottom = rowsBelowViewport === 0;
     const isAtLiveBottom = isAtLocalBottom && !remoteScrolledUp;
@@ -2188,16 +3038,16 @@ export class AltScrollStitcher {
       cursorInViewport: cursorInVisibleWindow,
       cursorVisible: this.cursorVisible && cursorInVisibleWindow,
       totalScrollableRows: layout.scrollableUnits.length,
-      scrollableViewportRows: layout.scrollableViewportRows,
+      scrollableViewportRows,
       topVisualRow,
-      maxTopVisualRow: layout.maxTop,
+      maxTopVisualRow: maxTop,
       bottomOffsetRows: rowsBelowViewport,
       isAtLocalBottom,
       isAtLiveBottom,
       remoteScrolledUp,
       hasUnseenOutput: this.unseenOutput,
       effectiveChromeMode: layout.effectiveMode,
-      topChromeRows: layout.effectiveMode === 'pinned' ? layout.topUnits.length : 0,
+      topChromeRows: layout.effectiveMode === 'pinned' ? effectiveTopUnits.length : 0,
       bottomChromeRows: layout.effectiveMode === 'pinned' ? layout.bottomUnits.length : 0,
       overscanRows: overscan,
       edgePrefetch,

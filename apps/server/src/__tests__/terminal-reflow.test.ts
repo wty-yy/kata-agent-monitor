@@ -6,6 +6,7 @@ import {
   extractReflowAwareSelection,
   getCharDisplayWidth,
   inferTerminalCursorStyle,
+  resolveVisualCellToLogical,
   sliceAltScreenViewportRows,
   type ReflowSelectionBuffer,
   type ReflowSelectionBufferLine,
@@ -658,6 +659,225 @@ describe('ANSI-aware terminal viewport reflow', () => {
       expect(shortPane.cursorViewportRow).toBe(18);
       expect(shortPane.cursorInViewport).toBe(true);
       expect(shortPane.visualRowMap).toBeNull();
+    });
+  });
+
+  describe('composer soft-wrap unwrapping & segment cursor/click mapping (213 -> 171)', () => {
+    function displayWidth(s: string): number {
+      let w = 0;
+      for (const ch of stripAnsi(s)) {
+        w += getCharDisplayWidth(ch.codePointAt(0)!);
+      }
+      return w;
+    }
+
+    it('continuously re-wraps CJK composer input (213 -> 171) into 2 visual rows with exact cursor, click segments, and copy-paste', () => {
+      const PANE_W = 213;
+      const WRAP_COLS = 171;
+      const DIV = `\x1b[90m${'─'.repeat(PANE_W)}\x1b[39m`;
+
+      // Construct exact 212-col raw composer row 0 ending in `中` (212 = 213 - 1 slack for next 2-col CJK char `英`)
+      const prefix = '\x1b[94m>\x1b[39m 这个APP首页'; // 2 + 11 = 13 cols
+      const suffix = '这些删了，上下紧凑一些最好用户打开不用滚轮条，中'; // 24 CJK chars = 48 cols
+      // Remaining middle filler: 212 - 13 - 48 = 151 cols -> 75 CJK chars (150) + 'A' (1) = 151 cols!
+      const filler = `${'测'.repeat(75)}A`;
+      const rawR0 = `${prefix}${filler}${suffix}`;
+      expect(displayWidth(rawR0)).toBe(212);
+      const rawR1 = '  英文'; // 2-space continuation indent + `英文` (cols 2..5, cursor end at col 6)
+
+      const frameLines = [
+        '  assistant reply above composer',
+        DIV, // logicalLine 1
+        rawR0, // logicalLine 2
+        rawR1, // logicalLine 3
+        DIV, // logicalLine 4
+        '\x1b[1m-- INSERT --\x1b[0m \x1b[90m? for shortcuts\x1b[39m', // logicalLine 5
+      ];
+
+      // Cursor at end of `  英文` -> logicalLine 3, logicalCol 6
+      const adapted = adaptAnsiLinesToCols(frameLines, WRAP_COLS, 3, 6, { sourceWidth: PANE_W });
+      // Also verify automatic sourceWidth inference from enclosing 213-col dividers (4-arg call)
+      const adaptedInferred = adaptAnsiLinesToCols(frameLines, WRAP_COLS, 3, 6);
+      expect(adaptedInferred.lines).toEqual(adapted.lines);
+      expect(adaptedInferred.cursorVisualRow).toBe(adapted.cursorVisualRow);
+      expect(adaptedInferred.cursorVisualCol).toBe(adapted.cursorVisualCol);
+
+      // Total visual rows: 1 body + 1 topDiv + 2 composer rows (NOT 3!) + 1 botDiv + 1 footer = 6
+      expect(adapted.lines).toHaveLength(6);
+      const row0Plain = stripAnsi(adapted.lines[2]);
+      const row1Plain = stripAnsi(adapted.lines[3]);
+
+      // Visual row 0 fills up to WRAP_COLS (170 or 171), visual row 1 ends continuously with `...中英文`!
+      expect(displayWidth(row0Plain)).toBeGreaterThanOrEqual(WRAP_COLS - 1);
+      expect(displayWidth(row0Plain)).toBeLessThanOrEqual(WRAP_COLS);
+      expect(row1Plain).toContain('上下紧凑一些最好用户打开不用滚轮条，中英文');
+      expect(row1Plain.endsWith('中英文')).toBe(true);
+      expect(adapted.visualRowMap[3].softWrapped).toBe(true);
+
+      // Cursor at (3, 6) lands on visual row 3 directly after `英文`!
+      const row1Width = displayWidth(row1Plain);
+      expect(adapted.cursorVisualRow).toBe(3);
+      expect(adapted.cursorVisualCol).toBe(row1Width);
+
+      // Cursor on `英` (3, 2), `文` (3, 4), and `中` (2, 210)
+      const cYing = adaptAnsiLinesToCols(frameLines, WRAP_COLS, 3, 2, { sourceWidth: PANE_W });
+      expect(cYing.cursorVisualRow).toBe(3);
+      expect(cYing.cursorVisualCol).toBe(row1Width - 4);
+
+      const cWen = adaptAnsiLinesToCols(frameLines, WRAP_COLS, 3, 4, { sourceWidth: PANE_W });
+      expect(cWen.cursorVisualRow).toBe(3);
+      expect(cWen.cursorVisualCol).toBe(row1Width - 2);
+
+      const cZhong = adaptAnsiLinesToCols(frameLines, WRAP_COLS, 2, 210, { sourceWidth: PANE_W });
+      expect(cZhong.cursorVisualRow).toBe(3);
+      expect(cZhong.cursorVisualCol).toBe(row1Width - 6);
+
+      // Mouse click resolution via `resolveVisualCellToLogical` on visual row 3:
+      const mapRow1 = adapted.visualRowMap[3];
+      expect(mapRow1.segments?.length).toBe(2);
+      // Clicking `中` maps back to raw line 2 col 210
+      expect(resolveVisualCellToLogical(mapRow1, row1Width - 6)).toEqual({
+        logicalLine: 2,
+        logicalCol: 210,
+      });
+      // Clicking `英` maps back to raw line 3 col 2
+      expect(resolveVisualCellToLogical(mapRow1, row1Width - 4)).toEqual({
+        logicalLine: 3,
+        logicalCol: 2,
+      });
+      // Clicking `文` maps back to raw line 3 col 4
+      expect(resolveVisualCellToLogical(mapRow1, row1Width - 2)).toEqual({
+        logicalLine: 3,
+        logicalCol: 4,
+      });
+
+      // Selection copy across visual rows 2..3 rejoins seamlessly with ZERO spurious newline or spaces!
+      const buf = createMockTerminalBuffer(
+        adapted.lines.map((text) => ({ text })),
+        WRAP_COLS,
+      );
+      const copied = extractReflowAwareSelection(
+        buf,
+        { start: { x: 2, y: 2 }, end: { x: row1Width, y: 3 } },
+        adapted.visualRowMap,
+      );
+      expect(copied).toBe(`这个APP首页${filler}${suffix}英文`);
+    });
+
+    it('never merges explicit Shift+Enter hard newlines in Chinese or English composer inputs', () => {
+      const PANE_W = 213;
+      const WRAP_COLS = 120;
+      const DIV = '─'.repeat(PANE_W);
+
+      // Case 1: short Chinese lines separated by Shift+Enter
+      const shortCjk = [DIV, '> 第一行', '  第二行', DIV, '-- INSERT --'];
+      const resShort = adaptAnsiLinesToCols(shortCjk, WRAP_COLS, 2, 6, { sourceWidth: PANE_W });
+      expect(resShort.lines).toHaveLength(5);
+      expect(stripAnsi(resShort.lines[1])).toBe('> 第一行');
+      expect(stripAnsi(resShort.lines[2])).toBe('  第二行');
+      expect(resShort.cursorVisualRow).toBe(2);
+      expect(resShort.cursorVisualCol).toBe(6);
+
+      // Case 2: medium 180-col Chinese line + long Chinese Shift+Enter second line (must NOT falsely word-wrap merge!)
+      const mediumLine1 = `> ${'中'.repeat(89)}`; // 180 cols (< 211)
+      const longLine2 = `  ${'文'.repeat(40)}`; // 82 cols continuous CJK, first breakable unit = 2 cols -> 180 + 2 <= 213!
+      const resMediumCjk = adaptAnsiLinesToCols(
+        [DIV, mediumLine1, longLine2, DIV, '-- INSERT --'],
+        WRAP_COLS,
+        2,
+        10,
+        { sourceWidth: PANE_W },
+      );
+      // mediumLine1 (180 cols -> 2 visual rows at 120) + longLine2 (82 cols -> 1 separate visual row, NOT merged!)
+      expect(resMediumCjk.lines).toHaveLength(6); // topDiv + 2 + 1 + botDiv + footer
+      expect(stripAnsi(resMediumCjk.lines[3])).toBe(longLine2);
+      expect(resMediumCjk.visualRowMap[3].softWrapped).toBeUndefined();
+      expect(resMediumCjk.cursorVisualRow).toBe(3);
+      expect(resMediumCjk.cursorVisualCol).toBe(10);
+
+      // Case 3: short English lines separated by Shift+Enter
+      const shortEng = [DIV, '> first line', '  second line', DIV, '-- INSERT --'];
+      const resEng = adaptAnsiLinesToCols(shortEng, WRAP_COLS, 2, 13, { sourceWidth: PANE_W });
+      expect(resEng.lines).toHaveLength(5);
+      expect(stripAnsi(resEng.lines[1])).toBe('> first line');
+      expect(stripAnsi(resEng.lines[2])).toBe('  second line');
+    });
+
+    it('joins English word-wrapped composer lines with a single space and preserves unbroken URLs without extra spaces', () => {
+      const PANE_W = 120;
+      const WRAP_COLS = 80;
+      const DIV = '─'.repeat(PANE_W);
+
+      // 1) English word-wrap: line 1 stops at col 110 because `configuration_manager` (21 chars) didn't fit (110 + 1 + 21 = 132 > 120)
+      const engLine1 = `> ${'word '.repeat(20)}update the`; // 2 + 100 + 10 = 112 cols
+      const engLine2 = '  configuration_manager module cleanly';
+      const engAdapted = adaptAnsiLinesToCols(
+        [DIV, engLine1, engLine2, DIV, '-- INSERT --'],
+        WRAP_COLS,
+        2,
+        2 + 'configuration_manager module cleanly'.length,
+        { sourceWidth: PANE_W },
+      );
+      // 112 + 1 + 36 = 149 cols -> wraps cleanly into 2 continuous visual rows at 80 cols!
+      expect(engAdapted.lines).toHaveLength(5); // topDiv + 2 composer rows + botDiv + footer
+      const joinedEng = stripAnsi(engAdapted.lines[1]) + stripAnsi(engAdapted.lines[2]);
+      expect(joinedEng).toContain('update the configuration_manager module cleanly');
+      expect(joinedEng).not.toContain('theconfiguration_manager');
+      expect(engAdapted.cursorVisualRow).toBe(2);
+      expect(engAdapted.cursorVisualCol).toBe(displayWidth(engAdapted.lines[2]));
+
+      // 2) Giant unbroken URL hard-wrapped at exact col 120 -> joins with ZERO extra space!
+      const urlPart1 = `> https://example.com/${'a'.repeat(98)}`; // 2 + 20 + 98 = 120 cols exact
+      const urlPart2 = '  bbbb/model_11500.pt';
+      const urlAdapted = adaptAnsiLinesToCols(
+        [DIV, urlPart1, urlPart2, DIV, '-- INSERT --'],
+        WRAP_COLS,
+        2,
+        21,
+        { sourceWidth: PANE_W },
+      );
+      expect(urlAdapted.lines).toHaveLength(5);
+      const joinedUrl = stripAnsi(urlAdapted.lines[1]) + stripAnsi(urlAdapted.lines[2]);
+      expect(joinedUrl).toBe(`> https://example.com/${'a'.repeat(98)}bbbb/model_11500.pt`);
+    });
+
+    it('handles 3-line soft-wrapped CJK paragraphs with right-margin slack and preserves a following Shift+Enter paragraph', () => {
+      const PANE_W = 213;
+      const WRAP_COLS = 171;
+      const DIV = '─'.repeat(PANE_W);
+
+      // 210-col row 0 (3 cols slack for cursor + wide char), 210-col row 1, short tail row 2, then explicit Shift+Enter row 3
+      const r0 = `> ${'甲'.repeat(104)}`; // 2 + 208 = 210 cols
+      const r1 = `  ${'乙'.repeat(104)}`; // 2 + 208 = 210 cols
+      const r2 = '  丙丁'; // 2 + 4 = 6 cols (ends well before 213 -> hard break before r3!)
+      const r3 = '  第二段独立输入';
+
+      const adapted = adaptAnsiLinesToCols(
+        [DIV, r0, r1, r2, r3, DIV, '-- INSERT --'],
+        WRAP_COLS,
+        3,
+        6, // cursor right after `  丙丁`
+        { sourceWidth: PANE_W },
+      );
+
+      // Paragraph 1 total width: 2 + 208 + 208 + 4 = 422 cols -> wraps into 3 continuous visual rows at 171 cols (170 + 170 + 82)
+      // Paragraph 2 (`  第二段独立输入`) stays on its own separate 4th visual row!
+      // Total lines: topDiv + 3 (para 1) + 1 (para 2) + botDiv + footer = 7
+      expect(adapted.lines).toHaveLength(7);
+      const p1Joined =
+        stripAnsi(adapted.lines[1]) + stripAnsi(adapted.lines[2]) + stripAnsi(adapted.lines[3]);
+      expect(p1Joined).toBe(`> ${'甲'.repeat(104)}${'乙'.repeat(104)}丙丁`);
+      expect(stripAnsi(adapted.lines[4])).toBe('  第二段独立输入');
+      expect(adapted.visualRowMap[4].softWrapped).toBeUndefined();
+
+      // Cursor at (3, 6) lands at end of visual row 3 (col 82)
+      expect(adapted.cursorVisualRow).toBe(3);
+      expect(adapted.cursorVisualCol).toBe(displayWidth(adapted.lines[3]));
+      // Clicking `丙` on visual row 3 resolves to logicalLine 3, logicalCol 2
+      expect(resolveVisualCellToLogical(adapted.visualRowMap[3], displayWidth(adapted.lines[3]) - 4)).toEqual({
+        logicalLine: 3,
+        logicalCol: 2,
+      });
     });
   });
 });

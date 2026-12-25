@@ -9,8 +9,10 @@ import {
   computePaneTermDelta,
   createPaneTermStateFromFrame,
   detectAltScreenChromeBounds,
+  detectAltScreenOverlayRegions,
   getEdgePrefetchDirection,
   normalizeAltScrollLineForMatch,
+  resolveVisualCellToLogical,
   type AltScrollFrameInput,
   type PaneTerminalFrame,
 } from '@agent-monitor/shared';
@@ -838,6 +840,645 @@ describe('AltScrollStitcher', () => {
     expect(rDown.outcome).toBe('scrolled_down');
     expect(stitcher.getSnapshot().topChrome).toEqual([]);
     expect(stitcher.getSnapshot().bottomChrome).toHaveLength(4);
+  });
+
+  it('excludes ephemeral ↓ N lines scroll-depth overlay & classifies composer ▸ 📎 attachment bar as bottomChrome across rapid alternating UP/DOWN scroll (Bug 1 regression)', () => {
+    const stitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+    const WIDTH = 213;
+    const HEIGHT = 56;
+    const FULL_DIVIDER = `\x1b[90m${'─'.repeat(WIDTH)}\x1b[39m`;
+    const ATTACHMENT_BAR =
+      '\x1b[37m▸ 📎 1 media attached (clipboard, 645 KB, image/png) (ctrl+o to expand)\x1b[39m';
+    const COMPOSER_BOTTOM = [
+      ATTACHMENT_BAR,
+      FULL_DIVIDER,
+      '\x1b[94m>\x1b[39m',
+      FULL_DIVIDER,
+      '\x1b[1m-- INSERT --\x1b[0m \x1b[90m? for shortcuts\x1b[39m   \x1b[2mGemini Neon · xhigh\x1b[0m',
+    ]; // 5 rows total (rows 51..55)
+    const LIVE_BODY_H = HEIGHT - COMPOSER_BOTTOM.length; // 51 rows (0..50)
+    const SCROLLED_BODY_H = LIVE_BODY_H - 3; // 48 rows (2..49) when 2-row sticky + 1-row ↓ badge active
+
+    const TOTAL = 180;
+    const history: string[] = [];
+    for (let i = 0; i < TOTAL; i++) {
+      if (i === 10) {
+        history.push('\x1b[1m\x1b[34m> Turn 1: 排查滚动历史叠加问题\x1b[0m');
+      } else if (i === 70) {
+        history.push(`\x1b[90m${'─'.repeat(60)}\x1b[39m`);
+      } else if (i === 71) {
+        history.push('\x1b[1m\x1b[34m> Turn 2: 然后这个报错解决下\x1b[0m');
+      } else if (i === 130) {
+        history.push(`\x1b[90m${'─'.repeat(60)}\x1b[39m`);
+      } else if (i === 131) {
+        history.push('\x1b[1m\x1b[34m> Turn 3: 帮我验证修复效果\x1b[0m');
+      } else {
+        history.push(`  Transcript row ${String(i).padStart(3, '0')}: detailed agy output payload #${i}`);
+      }
+    }
+
+    const formatBadge = (linesBelow: number, turnsBelow: number) => {
+      const turnText = turnsBelow === 1 ? '1 turn' : `${turnsBelow} turns`;
+      const pad = ' '.repeat(Math.max(4, WIDTH - 24));
+      return `${pad}\x1b[94m↓\x1b[90m ${linesBelow} lines · ${turnText}\x1b[39m`;
+    };
+
+    const makeLiveBottomFrame = (): AltScrollFrameInput => ({
+      paneKey: 'local::%agy-bug1',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...history.slice(TOTAL - LIVE_BODY_H, TOTAL), ...COMPOSER_BOTTOM],
+      cursorX: 2,
+      cursorY: 53,
+      cursorVisible: true,
+      alternateOn: true,
+    });
+
+    const makeScrolledFrame = (
+      bodyStartIdx: number,
+      stickyPrompt: string,
+      linesBelow: number,
+      turnsBelow: number
+    ): AltScrollFrameInput => ({
+      paneKey: 'local::%agy-bug1',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [
+        stickyPrompt,
+        FULL_DIVIDER,
+        ...history.slice(bodyStartIdx, bodyStartIdx + SCROLLED_BODY_H),
+        formatBadge(linesBelow, turnsBelow),
+        ...COMPOSER_BOTTOM,
+      ],
+      cursorX: 2,
+      cursorY: 53,
+      cursorVisible: true,
+      alternateOn: true,
+    });
+
+    // Direct overlay detector verification
+    const sampleScrolled = makeScrolledFrame(21, '\x1b[1m\x1b[34m> Turn 1: 排查滚动历史叠加问题\x1b[0m', 111, 3);
+    const regions = detectAltScreenOverlayRegions(sampleScrolled.lines, sampleScrolled.cursorY, WIDTH);
+    expect(regions.stickyTopCount).toBe(2);
+    expect(regions.bodyStart).toBe(2);
+    expect(regions.bodyEndExclusive).toBe(50);
+    expect(regions.ephemeralBottomCount).toBe(1);
+    expect(regions.ephemeralBottomScrollDir).toBe('down');
+    expect(regions.ephemeralBottomScrollCount).toBe(111);
+    expect(regions.bottomChromeStart).toBe(51); // includes ▸ 📎 1 media attached!
+
+    // Also verify upward scroll badge & expanded attachment list detection
+    const expandedAttachLines = [
+      ...makeHistoryBody(30, 0, 12),
+      '      ↑ 12 lines · 1 turn',
+      '▾ 📎 1 media attached (clipboard, 645 KB, image/png) (ctrl+o to collapse)',
+      '  1. clipboard (645 KB, image/png)',
+      '─'.repeat(80),
+      '> ',
+      '─'.repeat(80),
+      '-- INSERT --   ? for shortcuts',
+    ];
+    const expandedRegions = detectAltScreenOverlayRegions(expandedAttachLines, 16, 80);
+    expect(expandedRegions.ephemeralBottomCount).toBe(1);
+    expect(expandedRegions.ephemeralBottomScrollDir).toBe('up');
+    expect(expandedRegions.bottomChromeStart).toBe(13);
+    expect(expandedRegions.bodyEndExclusive).toBe(12);
+
+    // Frame 0: Live bottom
+    const r0 = stitcher.ingestFrame(makeLiveBottomFrame());
+    expect(r0.outcome).toBe('init');
+    expect(r0.remoteScrolledUp).toBe(false);
+    expect(stitcher.getSnapshot().bottomChrome).toHaveLength(5);
+    expect(stitcher.getSnapshot().bottomChrome[0]).toContain('1 media attached');
+
+    // Rapid alternating UP/DOWN scroll reproducing the exact user screenshot sequence:
+    // ↓ 66 -> ↓ 72 -> ↓ 78 -> ↓ 84 -> ↓ 90 -> ↓ 96 -> ↓ 105 -> ↓ 111 -> back down to live bottom
+    const scrollSequence: Array<{ start: number; linesBelow: number; turns: number; sticky: string }> = [
+      { start: 126, linesBelow: 6, turns: 1, sticky: '\x1b[1m\x1b[34m> Turn 2: 然后这个报错解决下\x1b[0m' },
+      { start: 120, linesBelow: 12, turns: 1, sticky: '\x1b[1m\x1b[34m> Turn 2: 然后这个报错解决下\x1b[0m' },
+      { start: 108, linesBelow: 24, turns: 1, sticky: '\x1b[1m\x1b[34m> Turn 2: 然后这个报错解决下\x1b[0m' },
+      { start: 90, linesBelow: 42, turns: 1, sticky: '\x1b[1m\x1b[34m> Turn 2: 然后这个报错解决下\x1b[0m' },
+      { start: 66, linesBelow: 66, turns: 1, sticky: '\x1b[1m\x1b[34m> Turn 1: 排查滚动历史叠加问题\x1b[0m' },
+      { start: 60, linesBelow: 72, turns: 1, sticky: '\x1b[1m\x1b[34m> Turn 1: 排查滚动历史叠加问题\x1b[0m' },
+      { start: 54, linesBelow: 78, turns: 2, sticky: '\x1b[1m\x1b[34m> Turn 1: 排查滚动历史叠加问题\x1b[0m' },
+      { start: 48, linesBelow: 84, turns: 2, sticky: '\x1b[1m\x1b[34m> Turn 1: 排查滚动历史叠加问题\x1b[0m' },
+      // Rapid reversal down then back up
+      { start: 54, linesBelow: 78, turns: 2, sticky: '\x1b[1m\x1b[34m> Turn 1: 排查滚动历史叠加问题\x1b[0m' },
+      { start: 42, linesBelow: 90, turns: 2, sticky: '\x1b[1m\x1b[34m> Turn 1: 排查滚动历史叠加问题\x1b[0m' },
+      { start: 36, linesBelow: 96, turns: 2, sticky: '\x1b[1m\x1b[34m> Turn 1: 排查滚动历史叠加问题\x1b[0m' },
+      { start: 27, linesBelow: 105, turns: 3, sticky: '\x1b[1m\x1b[34m> Turn 1: 排查滚动历史叠加问题\x1b[0m' },
+      { start: 21, linesBelow: 111, turns: 3, sticky: '\x1b[1m\x1b[34m> Turn 1: 排查滚动历史叠加问题\x1b[0m' },
+      // Scroll back down to bottom in rapid steps
+      { start: 36, linesBelow: 96, turns: 2, sticky: '\x1b[1m\x1b[34m> Turn 1: 排查滚动历史叠加问题\x1b[0m' },
+      { start: 60, linesBelow: 72, turns: 1, sticky: '\x1b[1m\x1b[34m> Turn 1: 排查滚动历史叠加问题\x1b[0m' },
+      { start: 84, linesBelow: 48, turns: 1, sticky: '\x1b[1m\x1b[34m> Turn 2: 然后这个报错解决下\x1b[0m' },
+      { start: 108, linesBelow: 24, turns: 1, sticky: '\x1b[1m\x1b[34m> Turn 2: 然后这个报错解决下\x1b[0m' },
+      { start: 126, linesBelow: 6, turns: 1, sticky: '\x1b[1m\x1b[34m> Turn 2: 然后这个报错解决下\x1b[0m' },
+    ];
+
+    for (const step of scrollSequence) {
+      stitcher.ingestFrame(makeScrolledFrame(step.start, step.sticky, step.linesBelow, step.turns));
+      const snap = stitcher.getSnapshot();
+      // NEVER leak ↓ N lines or composer attachment bar into body, and NEVER put ↓ N lines into bottomChrome!
+      expect(snap.bodyLines.some((l) => /↓\s*\d+\s+lines/i.test(l.raw))).toBe(false);
+      expect(snap.bodyLines.some((l) => l.raw.includes('1 media attached'))).toBe(false);
+      expect(snap.bottomChrome.some((l) => /↓\s*\d+\s+lines/i.test(l))).toBe(false);
+      expect(snap.bottomChrome).toHaveLength(5);
+      expect(snap.bottomChrome[0]).toContain('1 media attached');
+      expect(snap.topChrome).toEqual([]);
+      // Remote body row range strictly excludes sticky overlay (rows 0..1) and ↓ badge (row 50)
+      const range = stitcher.getRemoteBodyRowRange();
+      expect(range.startRow0).toBe(2);
+      expect(range.endRow0).toBe(49);
+      expect(range.midRow1).toBe(26);
+    }
+
+    // Return all the way to live bottom (↓ badge and sticky overlay both disappear)
+    stitcher.ingestFrame(makeLiveBottomFrame());
+    stitcher.scrollToBottom();
+    const finalSnap = stitcher.getSnapshot();
+    expect(finalSnap.bodyLines.some((l) => /↓\s*\d+\s+lines/i.test(l.raw))).toBe(false);
+    expect(finalSnap.bodyLines.some((l) => l.raw.includes('1 media attached'))).toBe(false);
+    expect(finalSnap.bodyLines).toHaveLength(TOTAL - 21); // exact contiguous lines 21..179 with 0 gaps/dupes!
+    expect(finalSnap.bodyLines[0].raw).toContain('Transcript row 021:');
+    expect(finalSnap.bodyLines[finalSnap.bodyLines.length - 1].raw).toContain('Transcript row 179:');
+
+    const liveVp = stitcher.renderViewport({ viewportRows: HEIGHT, chromeMode: 'pinned' });
+    expect(liveVp.isAtLiveBottom).toBe(true);
+    expect(liveVp.topChromeRows).toBe(0);
+    expect(liveVp.bottomChromeRows).toBe(5);
+    expect(liveVp.lines).toHaveLength(HEIGHT);
+    expect(liveVp.lines.some((l) => /↓\s*\d+\s+lines/i.test(l))).toBe(false);
+    expect(liveVp.lines.filter((l) => l.includes('1 media attached'))).toHaveLength(1);
+    expect(liveVp.cursorInViewport).toBe(true);
+    expect(liveVp.cursorViewportRow).toBe(53);
+  });
+
+  it('synthesizes local viewport-synced sticky top prompt across 36-row proactive remote prefetch, turn boundaries, and assistant blockquotes (Bug 2 regression)', () => {
+    const stitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+    const WIDTH = 120;
+    const HEIGHT = 30;
+    const FULL_DIVIDER = `\x1b[90m${'─'.repeat(WIDTH)}\x1b[39m`;
+    const TURN_DIVIDER = `\x1b[90m${'─'.repeat(60)}\x1b[39m`;
+    const BOTTOM = [
+      FULL_DIVIDER,
+      '\x1b[94m>\x1b[39m',
+      FULL_DIVIDER,
+      '\x1b[1m-- INSERT --\x1b[0m \x1b[90m? for shortcuts\x1b[39m',
+    ]; // 4 rows (26..29)
+    const LIVE_BODY_H = HEIGHT - BOTTOM.length; // 26 rows (0..25)
+    const SCROLLED_BODY_H = LIVE_BODY_H - 3; // 23 rows (2..24) when 2-row sticky + 1-row ↓ badge active
+
+    const TURN1_PROMPT = '\x1b[1m\x1b[34m> Turn 1: 初始化并排查终端配置\x1b[0m';
+    const TURN2_PROMPT = '\x1b[1m\x1b[34m> 然后这个报错解决下\x1b[0m';
+    const TURN3_PROMPT = '\x1b[1m\x1b[34m> 帮我验证一下最终修复效果\x1b[0m';
+
+    // Build 150-line 3-turn transcript with assistant blockquotes that MUST NOT be treated as user prompts
+    const history: string[] = [];
+    history.push(TURN1_PROMPT); // idx 0
+    history.push(''); // idx 1
+    for (let i = 2; i < 49; i++) {
+      if (i === 15) history.push('  > indented assistant markdown blockquote should never become sticky');
+      else if (i === 20) history.push('\x1b[90m> dim/gray assistant blockquote should never become sticky\x1b[39m');
+      else if (i === 25) history.push('\x1b[2m> faint assistant blockquote should never become sticky\x1b[0m');
+      else if (i === 30) history.push('> plain col-0 quote without turn divider should never become sticky');
+      else history.push(`  T1 response line ${String(i).padStart(3, '0')}`);
+    }
+    history.push(TURN_DIVIDER); // idx 49
+    history.push(TURN2_PROMPT); // idx 50
+    history.push('\x1b[37m  ▸ 📎 1 image(s) (645 KB)  (ctrl+o to expand)\x1b[39m'); // idx 51
+    history.push(''); // idx 52
+    for (let i = 53; i < 99; i++) {
+      history.push(`  T2 response line ${String(i).padStart(3, '0')}`);
+    }
+    history.push(TURN_DIVIDER); // idx 99
+    history.push(TURN3_PROMPT); // idx 100
+    history.push(''); // idx 101
+    for (let i = 102; i < 150; i++) {
+      history.push(`  T3 response line ${String(i).padStart(3, '0')}`);
+    }
+
+    const totalLines = history.length; // 150
+    const makeFrameAt = (startIdx: number, atLiveBottom: boolean): AltScrollFrameInput => {
+      if (atLiveBottom) {
+        return {
+          paneKey: 'local::%agy-bug2',
+          width: WIDTH,
+          height: HEIGHT,
+          lines: [...history.slice(totalLines - LIVE_BODY_H, totalLines), ...BOTTOM],
+          cursorX: 2,
+          cursorY: 27,
+          cursorVisible: true,
+          alternateOn: true,
+        };
+      }
+      // Compute what remote agy displays as its sticky top prompt for `startIdx`
+      let remoteSticky: string | null = null;
+      if (startIdx > 100) remoteSticky = TURN3_PROMPT;
+      else if (startIdx > 50) remoteSticky = TURN2_PROMPT;
+      else if (startIdx > 0) remoteSticky = TURN1_PROMPT;
+
+      const bodyH = remoteSticky ? SCROLLED_BODY_H : LIVE_BODY_H - 1;
+      const linesBelow = Math.max(1, totalLines - (startIdx + bodyH));
+      const badge = `${' '.repeat(WIDTH - 22)}\x1b[94m↓\x1b[90m ${linesBelow} lines · 1 turn\x1b[39m`;
+      const topOverlay = remoteSticky ? [remoteSticky, FULL_DIVIDER] : [];
+      return {
+        paneKey: 'local::%agy-bug2',
+        width: WIDTH,
+        height: HEIGHT,
+        lines: [...topOverlay, ...history.slice(startIdx, startIdx + bodyH), badge, ...BOTTOM],
+        cursorX: 2,
+        cursorY: 27,
+        cursorVisible: true,
+        alternateOn: true,
+      };
+    };
+
+    // Frame 0: Live bottom (lines 124..149, NO sticky overlay at live bottom!)
+    stitcher.ingestFrame(makeFrameAt(totalLines - LIVE_BODY_H, true));
+    const vpLive0 = stitcher.renderViewport({ viewportRows: HEIGHT, chromeMode: 'pinned' });
+    expect(vpLive0.isAtLiveBottom).toBe(true);
+    expect(vpLive0.topChromeRows).toBe(0);
+    expect(vpLive0.lines).toHaveLength(HEIGHT);
+    expect(vpLive0.lines[0]).toContain('T3 response line 124');
+
+    // Remote scrolls UP into Turn 2 (start=114 -> 104 -> 94 -> 84 -> 74 -> 64), and user scrolls locally to T2 line 080!
+    for (const start of [114, 104, 94, 84, 74, 64]) {
+      stitcher.ingestFrame(makeFrameAt(start, false));
+    }
+    // Anchor local viewport right at T2 response line 080 (`bodyIdx = 80 - 64 = 16`)
+    // Scroll up from bottom until top body row is T2 response line 080
+    let guard = 0;
+    while (guard++ < 100) {
+      const cur = stitcher.renderViewport({ viewportRows: HEIGHT, chromeMode: 'pinned' });
+      const firstBodyLine = cur.lines[cur.topChromeRows];
+      if (firstBodyLine.includes('T2 response line 080')) break;
+      stitcher.scrollByVisualRows(1, { viewportRows: HEIGHT, chromeMode: 'pinned' });
+    }
+    const vpAtT2 = stitcher.renderViewport({ viewportRows: HEIGHT, chromeMode: 'pinned' });
+    expect(vpAtT2.topChromeRows).toBe(2);
+    expect(vpAtT2.lines[0]).toContain('然后这个报错解决下'); // Exact Turn 2 prompt!
+    expect(vpAtT2.lines[2]).toContain('T2 response line 080');
+    const anchorLineIdAtT2 = stitcher.getSnapshot().anchor?.lineId;
+    expect(anchorLineIdAtT2).toBeGreaterThan(0);
+
+    // NOW simulate 36+ row proactive remote prefetch scrolling remote agy ALL THE WAY into Turn 1
+    // (crossing the Turn 2 -> Turn 1 boundary: 64 -> 56 -> 48 -> 40 -> 32 -> 24 -> 16 -> 8 -> 0)!
+    for (const start of [56, 48, 40, 32, 24, 16, 8, 0]) {
+      stitcher.ingestFrame(makeFrameAt(start, false));
+      const vpDuringPrefetch = stitcher.renderViewport({ viewportRows: HEIGHT, chromeMode: 'pinned' });
+      // Local anchor stays ROCK-SOLID on T2 response line 080 (zero scroll jump!)
+      expect(stitcher.getSnapshot().anchor?.lineId).toBe(anchorLineIdAtT2);
+      expect(vpDuringPrefetch.lines).toHaveLength(HEIGHT);
+      expect(vpDuringPrefetch.visualRowMap).toHaveLength(HEIGHT);
+      // Sticky header MUST STILL show Turn 2 (`然后这个报错解决下`) — NEVER prematurely show Turn 1
+      // ("都还没翻到就显示") and NEVER vanish across the boundary ("要么就不显示")!
+      expect(vpDuringPrefetch.topChromeRows).toBe(2);
+      expect(vpDuringPrefetch.lines[0]).toContain('然后这个报错解决下');
+      expect(vpDuringPrefetch.lines[2]).toContain('T2 response line 080');
+      // ZERO sticky overlay duplicates in body (0 before history[50] enters body, strictly 1 once it does)!
+      expect(
+        stitcher.getSnapshot().bodyLines.filter((b) => b.raw.includes('然后这个报错解决下'))
+      ).toHaveLength(start <= 50 ? 1 : 0);
+    }
+
+    // Now user scrolls UP locally from T2 line 080 across Turn 2 prompt (idx 50) into Turn 1 (idx 35..0)
+    const stepToT1Mid = stitcher.scrollByVisualRows(45, { viewportRows: HEIGHT, chromeMode: 'pinned' });
+    expect(stepToT1Mid.viewport.topChromeRows).toBe(2);
+    expect(stepToT1Mid.viewport.lines[0]).toContain('Turn 1: 初始化并排查终端配置'); // NOT any assistant blockquote!
+    expect(stepToT1Mid.viewport.lines[0]).not.toContain('blockquote');
+    expect(stepToT1Mid.viewport.lines[2]).toContain('T1 response line 035');
+
+    // Scroll all the way to the VERY TOP (idx 0 = Turn 1 prompt itself):
+    // Sticky header MUST turn OFF (topChromeRows === 0) so Turn 1 prompt is NEVER duplicated!
+    const stepToTop = stitcher.scrollByVisualRows(100, { viewportRows: HEIGHT, chromeMode: 'pinned' });
+    expect(stepToTop.viewport.topChromeRows).toBe(0);
+    expect(stepToTop.viewport.lines).toHaveLength(HEIGHT);
+    expect(stepToTop.viewport.lines[0]).toContain('Turn 1: 初始化并排查终端配置');
+    expect(stepToTop.viewport.lines.filter((l) => l.includes('Turn 1: 初始化并排查终端配置'))).toHaveLength(1);
+
+    // Scroll DOWN 1 row -> Turn 1 prompt scrolls off top -> sticky turns ON smoothly with Turn 1!
+    const stepDown1 = stitcher.scrollByVisualRows(-1, { viewportRows: HEIGHT, chromeMode: 'pinned' });
+    expect(stepDown1.consumedRows).toBe(-1);
+    expect(stepDown1.remainingRows).toBe(0);
+    expect(stepDown1.viewport.topChromeRows).toBe(2);
+    expect(stepDown1.viewport.lines[0]).toContain('Turn 1: 初始化并排查终端配置');
+    expect(stepDown1.viewport.lines).toHaveLength(HEIGHT);
+
+    // Scroll DOWN locally into Turn 3 (while remote is STILL scrolled up at start=0 in Turn 1!):
+    // Sticky MUST immediately update to Turn 3 (`帮我验证一下最终修复效果`)!
+    const stepToT3 = stitcher.scrollByVisualRows(-108, { viewportRows: HEIGHT, chromeMode: 'pinned' });
+    expect(stepToT3.viewport.topChromeRows).toBe(2);
+    expect(stepToT3.viewport.lines[0]).toContain('帮我验证一下最终修复效果');
+    expect(stepToT3.viewport.lines[2]).toContain('T3 response line 109');
+    expect(stepToT3.viewport.lines).toHaveLength(HEIGHT);
+
+    // Sync remote back down to live bottom -> live bottom renders NO sticky top header!
+    for (const start of [16, 32, 48, 64, 80, 96, 112]) {
+      stitcher.ingestFrame(makeFrameAt(start, false));
+    }
+    stitcher.ingestFrame(makeFrameAt(totalLines - LIVE_BODY_H, true));
+    stitcher.scrollToBottom();
+    const vpBackLive = stitcher.renderViewport({ viewportRows: HEIGHT, chromeMode: 'pinned' });
+    expect(vpBackLive.isAtLiveBottom).toBe(true);
+    expect(vpBackLive.topChromeRows).toBe(0);
+    expect(vpBackLive.lines).toHaveLength(HEIGHT);
+    expect(vpBackLive.lines[0]).toContain('T3 response line 124');
+  });
+
+  it('handles cold-start scrolled-up agy pane (go2:3.3 layout), single-line CJK sticky truncation, inline overscan, 0<->2 anchor stability, and head eviction', () => {
+    const stitcher = new AltScrollStitcher({ maxBodyLines: 45 });
+    const WIDTH = 213;
+    const HEIGHT = 26;
+    const LONG_CJK_PROMPT =
+      '\x1b[1m\x1b[34m> 帮我将go2_rl_lab_dev中做下pull，然后我想在当前xml的mixed中的climb里面加上长椅这种障碍，你看看能否帮我加上并且跑完完整验证与射线审计\x1b[0m';
+    const FULL_DIVIDER = `\x1b[90m${'─'.repeat(WIDTH)}\x1b[39m`;
+    const BOTTOM = [
+      '─'.repeat(WIDTH),
+      '\x1b[94m>\x1b[39m',
+      FULL_DIVIDER,
+      '  ● Swarm(Go2 MuJoCo)  Done · 6 posts · alt+s board',
+      '─'.repeat(WIDTH),
+      '\x1b[1m-- INSERT --\x1b[0m \x1b[90m? for shortcuts\x1b[39m',
+    ]; // 6 rows (20..25)
+    const BADGE = `${' '.repeat(WIDTH - 22)}\x1b[94m↓\x1b[90m 24 lines · 1 turn\x1b[39m`;
+    const BODY_H = HEIGHT - 2 - 1 - BOTTOM.length; // 17 body rows (rows 2..18)
+
+    const coldBody = Array.from(
+      { length: BODY_H },
+      (_, i) => `  MuJoCo validation row ${String(i + 20).padStart(2, '0')}: mixed.xml & climb.xml pass`
+    );
+
+    // Cold-start on ALREADY scrolled-up pane (no prior live bottom frame!)
+    const r0 = stitcher.ingestFrame({
+      paneKey: 'local::%go2-3-3',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [LONG_CJK_PROMPT, FULL_DIVIDER, ...coldBody, BADGE, ...BOTTOM],
+      cursorX: 2,
+      cursorY: 21, // '>'
+      cursorVisible: true,
+      alternateOn: true,
+    });
+    expect(r0.outcome).toBe('init');
+    expect(r0.remoteScrolledUp).toBe(true); // recognized from ↓ 24 lines!
+    expect(stitcher.getSnapshot().headStickyPrompt).toBe(LONG_CJK_PROMPT);
+    expect(stitcher.getSnapshot().bodyLines).toHaveLength(BODY_H);
+    expect(stitcher.getSnapshot().bodyLines.some((b) => b.raw.includes('24 lines'))).toBe(false);
+    expect(stitcher.getRemoteBodyRowRange()).toEqual({
+      startRow0: 2,
+      endRow0: 18,
+      startRow1: 3,
+      endRow1: 19,
+      midRow1: 11,
+    });
+
+    // Narrow desktop wrapCols = 60 in pinned mode: sticky prompt truncates cleanly to STRICTLY 1 row (+ 1 divider = 2 rows)!
+    const vpNarrow = stitcher.renderViewport({
+      viewportRows: HEIGHT,
+      wrapCols: 60,
+      chromeMode: 'pinned',
+    });
+    expect(vpNarrow.topChromeRows).toBe(2);
+    expect(vpNarrow.lines).toHaveLength(HEIGHT);
+    expect(vpNarrow.visualRowMap).toHaveLength(HEIGHT);
+    expect(vpNarrow.lines[0]).toContain('…');
+    expect(vpNarrow.cursorInViewport).toBe(true);
+    expect(vpNarrow.cursorViewportRow).toBe(HEIGHT - BOTTOM.length + 1);
+
+    // Mobile inline mode + overscanRows = 4: topChromeRows === 0, exact viewportRows + 2*overscanRows, 0 leaked overlays!
+    const vpMobile = stitcher.renderViewport({
+      viewportRows: 16,
+      wrapCols: 50,
+      chromeMode: 'inline',
+      overscanRows: 4,
+    });
+    expect(vpMobile.effectiveChromeMode).toBe('inline');
+    expect(vpMobile.topChromeRows).toBe(0);
+    expect(vpMobile.overscanRows).toBe(4);
+    expect(vpMobile.lines).toHaveLength(24);
+    expect(vpMobile.visualRowMap).toHaveLength(24);
+    expect(vpMobile.lines.some((l) => l.includes('24 lines'))).toBe(false);
+
+    // In-place sticky overlay disappearance (`2 -> 0`, bodyDelta = 0, absShift = -2) exposes 3 more rows without reset or duplication!
+    const extra3 = [
+      '  MuJoCo validation row 37: tail A',
+      '  MuJoCo validation row 38: tail B',
+      '  MuJoCo validation row 39: tail C',
+    ];
+    const rUnoverlay = stitcher.ingestFrame({
+      paneKey: 'local::%go2-3-3',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...coldBody, ...extra3, ...BOTTOM],
+      cursorX: 2,
+      cursorY: 21,
+      cursorVisible: true,
+      alternateOn: true,
+    });
+    expect(rUnoverlay.outcome).toBe('updated');
+    expect(stitcher.getBodyLineCount()).toBe(BODY_H + 3);
+    expect(stitcher.getSnapshot().bodyLines.filter((l) => l.raw.includes('row 20:'))).toHaveLength(1);
+    expect(stitcher.isRemoteScrolledUp()).toBe(false);
+
+    // Head eviction preserves latest evicted user prompt inside `headStickyHeader`!
+    const stitcher2 = new AltScrollStitcher({ maxBodyLines: 40 });
+    const H2 = 20;
+    const B2 = ['─'.repeat(80), '> ', '─'.repeat(80), '-- INSERT --'];
+    const BH2 = H2 - B2.length; // 16
+    const promptTurnA = '\x1b[1m\x1b[34m> Turn A: evicted into headStickyHeader\x1b[0m';
+    const streamHistory = [
+      promptTurnA,
+      ...Array.from({ length: 60 }, (_, i) => `Stream line ${String(i + 1).padStart(3, '0')}: output`),
+    ];
+    stitcher2.ingestFrame({
+      paneKey: 'local::%evict',
+      width: 80,
+      height: H2,
+      lines: [...streamHistory.slice(0, BH2), ...B2],
+      cursorX: 2,
+      cursorY: 17,
+      alternateOn: true,
+    });
+    // Stream forward past maxBodyLines=40 so idx 0 (`promptTurnA`) is evicted from the head!
+    for (let start = 4; start <= 44; start += 4) {
+      stitcher2.ingestFrame({
+        paneKey: 'local::%evict',
+        width: 80,
+        height: H2,
+        lines: [...streamHistory.slice(start, start + BH2), ...B2],
+        cursorX: 2,
+        cursorY: 17,
+        alternateOn: true,
+      });
+    }
+    expect(stitcher2.getBodyLineCount()).toBe(40);
+    expect(stitcher2.getSnapshot().bodyLines.some((b) => b.raw === promptTurnA)).toBe(false);
+    expect(stitcher2.getSnapshot().headStickyPrompt).toBe(promptTurnA);
+
+    // Scrolling up locally into the remaining buffer still displays Turn A via headStickyHeader,
+    // and toggling 0 <-> 2 on scrollByVisualRows preserves exact anchor stability!
+    const up1 = stitcher2.scrollByVisualRows(5, { viewportRows: H2, chromeMode: 'pinned' });
+    expect(up1.consumedRows).toBe(5);
+    expect(up1.remainingRows).toBe(0);
+    expect(up1.viewport.topChromeRows).toBe(2);
+    expect(up1.viewport.lines[0]).toContain('Turn A: evicted into headStickyHeader');
+    expect(up1.viewport.lines).toHaveLength(H2);
+    const savedAnchor = stitcher2.getSnapshot().anchor;
+    const rerender = stitcher2.renderViewport({ viewportRows: H2, chromeMode: 'pinned' });
+    expect(rerender.topVisualRow).toBe(up1.viewport.topVisualRow);
+    expect(rerender.lines[2]).toBe(up1.viewport.lines[2]);
+    expect(stitcher2.getSnapshot().anchor).toEqual(savedAnchor);
+  });
+
+  it('excludes multi-line + attachment sticky top overlays (4-row <-> 2-row transitions) without jittering synthesized 2-row sticky height or leaking lines', () => {
+    const stitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+    const WIDTH = 120;
+    const HEIGHT = 26;
+    const FULL_DIV = `\x1b[90m${'─'.repeat(WIDTH)}\x1b[39m`;
+    const BOTTOM = [
+      FULL_DIV,
+      '\x1b[94m>\x1b[39m',
+      FULL_DIV,
+      '\x1b[1m-- INSERT --\x1b[0m \x1b[90m? for shortcuts\x1b[39m',
+    ]; // 4 rows (22..25)
+
+    const history = Array.from(
+      { length: 80 },
+      (_, i) => `  Body output row ${String(i).padStart(2, '0')}: multi-line sticky overlay transition check`
+    );
+    const makeBadge = (n: number) => `${' '.repeat(WIDTH - 20)}\x1b[94m↓\x1b[90m ${n} lines · 1 turn\x1b[39m`;
+
+    // Frame 0: 4-row remote sticky overlay (2-line wrapped prompt + ▸ 📎 attachment + divider) + 17 body rows + 1 badge + 4 bottom = 26
+    const sticky4 = [
+      '\x1b[1m\x1b[34m> Multi-line prompt first line with image attachment\x1b[0m',
+      '\x1b[1m\x1b[34m  second wrapped line of the same user prompt\x1b[0m',
+      '\x1b[37m  ▸ 📎 1 image(s) (645 KB)  (ctrl+o to expand)\x1b[39m',
+      FULL_DIV,
+    ];
+    const r0 = stitcher.ingestFrame({
+      paneKey: 'local::%multiline-sticky',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...sticky4, ...history.slice(40, 57), makeBadge(23), ...BOTTOM],
+      cursorX: 2,
+      cursorY: 23,
+      alternateOn: true,
+    });
+    expect(r0.outcome).toBe('init');
+    expect(stitcher.getRemoteBodyRowRange()).toEqual({
+      startRow0: 4,
+      endRow0: 20,
+      startRow1: 5,
+      endRow1: 21,
+      midRow1: 13,
+    });
+    const vp0 = stitcher.renderViewport({ viewportRows: HEIGHT, chromeMode: 'pinned' });
+    // Synthesized sticky header is strictly 2 rows (first prompt line + divider), NEVER 4!
+    expect(vp0.topChromeRows).toBe(2);
+    expect(vp0.lines).toHaveLength(HEIGHT);
+    expect(vp0.lines[0]).toContain('Multi-line prompt first line');
+    expect(stitcher.getSnapshot().bodyLines.some((b) => b.raw.includes('second wrapped line'))).toBe(false);
+    expect(stitcher.getSnapshot().bodyLines.some((b) => b.raw.includes('1 image(s)'))).toBe(false);
+
+    // Frame 1: Scroll UP 6 lines into earlier turn whose remote sticky overlay is 2 rows (19 body rows: 34..52)
+    const sticky2 = ['\x1b[1m\x1b[34m> Earlier short prompt\x1b[0m', FULL_DIV];
+    const r1 = stitcher.ingestFrame({
+      paneKey: 'local::%multiline-sticky',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...sticky2, ...history.slice(34, 53), makeBadge(27), ...BOTTOM],
+      cursorX: 2,
+      cursorY: 23,
+      alternateOn: true,
+    });
+    expect(r1.outcome).toBe('scrolled_up');
+    expect(r1.prependedLines).toBe(6);
+    expect(stitcher.getRemoteBodyRowRange()).toEqual({
+      startRow0: 2,
+      endRow0: 20,
+      startRow1: 3,
+      endRow1: 21,
+      midRow1: 12,
+    });
+    expect(stitcher.getSnapshot().bodyLines).toHaveLength(23); // 34..56 contiguous, zero leaked sticky rows!
+    expect(stitcher.getSnapshot().bodyLines[0].raw).toContain('Body output row 34:');
+    expect(stitcher.getSnapshot().bodyLines[22].raw).toContain('Body output row 56:');
+    const vp1 = stitcher.renderViewport({ viewportRows: HEIGHT, chromeMode: 'pinned' });
+    expect(vp1.topChromeRows).toBe(2);
+    expect(vp1.lines).toHaveLength(HEIGHT);
+    expect(vp1.lines[0]).toContain('Earlier short prompt');
+  });
+
+  it('continuously re-wraps soft-wrapped bottomChrome composer input (213 -> 171) with exact cursor & remote click segment mapping', () => {
+    const stitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+    const WIDTH = 213;
+    const WRAP_COLS = 171;
+    const HEIGHT = 30;
+    const DIV = `\x1b[90m${'─'.repeat(WIDTH)}\x1b[39m`;
+
+    // 212-col raw composer line 0 ending in `中` + 2-space indented continuation `  英文`
+    const rawR0 = `\x1b[94m>\x1b[39m 这个APP首页${'测'.repeat(75)}A这些删了，上下紧凑一些最好用户打开不用滚轮条，中`;
+    const rawR1 = '  英文';
+    const bottomChrome = [
+      DIV, // remote row 25
+      rawR0, // remote row 26
+      rawR1, // remote row 27
+      DIV, // remote row 28
+      '\x1b[1m-- INSERT --\x1b[0m \x1b[90m? for shortcuts\x1b[39m', // remote row 29
+    ];
+    const body = makeHistoryBody(40, 15, HEIGHT - bottomChrome.length); // 25 rows (0..24)
+
+    stitcher.ingestFrame({
+      paneKey: 'local::%composer-reflow',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...body, ...bottomChrome],
+      cursorX: 6, // right after `  英文`
+      cursorY: 27, // rawR1
+      cursorVisible: true,
+      alternateOn: true,
+    });
+
+    const vp = stitcher.renderViewport({
+      viewportRows: HEIGHT,
+      wrapCols: WRAP_COLS,
+      chromeMode: 'pinned',
+    });
+
+    const strip = (s: string) => s.replace(/\x1b\[[0-9:;<=>?]*[ -/]*[@-~]/g, '');
+
+    // bottomChrome has 1 topDiv + 2 joined composer rows (NOT 3!) + 1 botDiv + 1 footer = 5 visual rows
+    expect(vp.bottomChromeRows).toBe(5);
+    expect(vp.lines).toHaveLength(HEIGHT);
+    expect(vp.visualRowMap).toHaveLength(HEIGHT);
+
+    const composerRow0Idx = HEIGHT - 4;
+    const composerRow1Idx = HEIGHT - 3;
+    const composerRow1Plain = strip(vp.lines[composerRow1Idx]);
+    expect(strip(vp.lines[composerRow0Idx]).startsWith('> 这个APP首页')).toBe(true);
+    expect(composerRow1Plain.endsWith('滚轮条，中英文')).toBe(true);
+    expect(vp.visualRowMap[composerRow1Idx].softWrapped).toBe(true);
+
+    // Cursor at remote (27, 6) lands on composerRow1Idx right after `英文`!
+    let row1DisplayWidth = 0;
+    for (const ch of composerRow1Plain) {
+      row1DisplayWidth += ch.codePointAt(0)! > 0x2e80 ? 2 : 1;
+    }
+    expect(vp.cursorInViewport).toBe(true);
+    expect(vp.cursorViewportRow).toBe(composerRow1Idx);
+    expect(vp.cursorViewportCol).toBe(row1DisplayWidth);
+
+    // Remote click mapping via `resolveVisualCellToLogical` translates segments to real remote rows 26 vs 27!
+    const mapRow1 = vp.visualRowMap[composerRow1Idx];
+    expect(resolveVisualCellToLogical(mapRow1, row1DisplayWidth - 6)).toEqual({
+      logicalLine: 26,
+      logicalCol: 210,
+    });
+    expect(resolveVisualCellToLogical(mapRow1, row1DisplayWidth - 4)).toEqual({
+      logicalLine: 27,
+      logicalCol: 2,
+    });
   });
 });
 

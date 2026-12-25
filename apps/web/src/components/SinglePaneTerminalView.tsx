@@ -20,6 +20,7 @@ import {
   createPaneTermStateFromFrame,
   getEdgePrefetchDirection,
   inferTerminalCursorStyle,
+  resolveVisualCellToLogical,
   resolveVisualRowMappingAtBufferRow,
   sanitizePasteText,
   shouldUseAtomicPaste,
@@ -153,6 +154,11 @@ const MOBILE_WRAP_STORAGE_KEY = 'am-term-mobile-wrap-v1';
 const ALT_OVERSCAN_ROWS = 10;
 const ALT_PREFETCH_THRESHOLD_ROWS = 36;
 const ALT_EDGE_PREFETCH_COOLDOWN_MS = 60;
+const ALT_REVERSAL_PREFETCH_GRACE_MS = 220;
+const ALT_REVERSAL_MIN_MONOTONIC_ROWS = 6;
+const ALT_URGENT_EDGE_ROWS = 8;
+const IN_FLIGHT_REMOTE_WHEEL_TTL_MS = 260;
+const PENDING_REMOTE_SCROLL_UP_TTL_MS = 700;
 const DESKTOP_LOCAL_ROW_PX = 18;
 const DESKTOP_REMOTE_WHEEL_PX = 100;
 const LIVE_BOTTOM_DOWN_PROBE_LIMIT = 2;
@@ -556,6 +562,12 @@ export function SinglePaneTerminalView({
   const cancelRemoteBottomSyncRef = useRef<(() => void) | null>(null);
   const cancelAllMomentumRef = useRef<(() => void) | null>(null);
   const cancelPendingRemoteWheelRef = useRef<(() => void) | null>(null);
+  const resetScrollControlStateRef = useRef<(() => void) | null>(null);
+  const inFlightRemoteWheelRef = useRef<{
+    dir: 'up' | 'down';
+    ticks: number;
+    sentAt: number;
+  } | null>(null);
   const altSliceDrawRafRef = useRef<number | null>(null);
   const lastRemoteScrolledDownRevealAtRef = useRef<number>(-Infinity);
   const liveBottomDownProbeCountRef = useRef<number>(0);
@@ -1861,6 +1873,9 @@ export function SinglePaneTerminalView({
           alternateOn: true,
         });
         if (ingest.outcome === 'scrolled_down') {
+          if (inFlightRemoteWheelRef.current?.dir === 'down') {
+            inFlightRemoteWheelRef.current = null;
+          }
           if (
             ingest.appendedLines > 0 &&
             performance.now() - lastLiveBottomDownProbeAtRef.current < 1000
@@ -1868,7 +1883,13 @@ export function SinglePaneTerminalView({
             lastRemoteScrolledDownRevealAtRef.current = performance.now();
           }
           liveBottomDownProbeCountRef.current = 0;
-        } else if (ingest.outcome === 'scrolled_up' || ingest.outcome === 'reset') {
+        } else if (ingest.outcome === 'scrolled_up') {
+          if (inFlightRemoteWheelRef.current?.dir === 'up') {
+            inFlightRemoteWheelRef.current = null;
+          }
+          liveBottomDownProbeCountRef.current = 0;
+        } else if (ingest.outcome === 'reset') {
+          inFlightRemoteWheelRef.current = null;
           liveBottomDownProbeCountRef.current = 0;
         }
         const altChromeMode: AltScrollChromeMode = disableAutoShrinkRef.current ? 'inline' : 'pinned';
@@ -1884,6 +1905,14 @@ export function SinglePaneTerminalView({
           prefetchThresholdRows: ALT_PREFETCH_THRESHOLD_ROWS,
         });
         const totalStitchedVisualRows = vp.totalScrollableRows + vp.topChromeRows + vp.bottomChromeRows;
+        // Keep wrapped desktop viewport height stable when dynamic local sticky top headers
+        // transition 0 <-> 2 rows while scrolled, so `term.resize()` never flickers mid-scroll.
+        const stableWrappedVisualRows = vp.isAtLiveBottom
+          ? totalStitchedVisualRows
+          : Math.max(
+              lastVisualRowsRef.current || frame.height,
+              vp.totalScrollableRows + vp.bottomChromeRows,
+            );
         // Always enable symmetric overscan on mobile inline alt-screen panes so short split panes
         // (e.g. 106x18) never toggle overscan / trigger a mid-swipe resize once remote history loads.
         const desiredOverscan =
@@ -1901,16 +1930,21 @@ export function SinglePaneTerminalView({
           nextLineHeight,
           Math.max(5, frame.height || effectiveRowCount),
           wrapCols,
-          wrapCols !== null ? totalStitchedVisualRows : undefined,
+          wrapCols !== null ? stableWrappedVisualRows : undefined,
           desiredOverscan,
         );
 
-        const overscan = activeOverscanRowsRef.current;
+        const rawOverscan = activeOverscanRowsRef.current;
         const rows = Math.max(1, term.rows);
         const cols = Math.max(1, term.cols);
+        const overscan = rawOverscan > 0 && rows > 2 * rawOverscan ? rawOverscan : 0;
+        if (overscan !== rawOverscan) {
+          activeOverscanRowsRef.current = overscan;
+          resetOverscanTransform();
+        }
         const visibleRows = Math.max(
           1,
-          overscan > 0 && rows > 2 * overscan
+          overscan > 0
             ? rows - 2 * overscan
             : Math.min(rows, Math.max(1, visibleAltRowsRef.current || rows)),
         );
@@ -1922,13 +1956,15 @@ export function SinglePaneTerminalView({
           cancelAllMomentumRef.current?.();
           cancelRemoteBottomSyncRef.current?.();
           cancelPendingRemoteWheelRef.current?.();
+          resetScrollControlStateRef.current?.();
+          inFlightRemoteWheelRef.current = null;
           pendingRemoteScrollUpRef.current = null;
           lastPaintedRowsRef.current = null;
           lastRemoteScrolledDownRevealAtRef.current = -Infinity;
           resetOverscanTransform();
         }
         const pendingUp = pendingRemoteScrollUpRef.current;
-        if (pendingUp && performance.now() - pendingUp.at >= 1500) {
+        if (pendingUp && performance.now() - pendingUp.at >= PENDING_REMOTE_SCROLL_UP_TTL_MS) {
           pendingRemoteScrollUpRef.current = null;
         } else if (
           pendingUp &&
@@ -1961,11 +1997,12 @@ export function SinglePaneTerminalView({
           });
         }
 
-        // Keep `lastVisualRowsRef` scoped to ~1 screen so stitching 1000 lines of history never
-        // inflates `onMeasureContentSize` snug card height on desktop.
+        // Keep `lastVisualRowsRef` scoped to ~1 screen at live bottom so stitching history or
+        // toggling a dynamic scrolled-up sticky prompt header (0 <-> 2 rows) never inflates or
+        // jitters `onMeasureContentSize` snug card height on desktop.
         const bodyCount = Math.max(1, stitcher.getBodyLineCount());
         const singleScreenThreshold = Math.max(frame.height, visibleScreenLines.length, 1);
-        if (bodyCount <= singleScreenThreshold) {
+        if (bodyCount <= singleScreenThreshold && vp.isAtLiveBottom) {
           lastVisualRowsRef.current = totalStitchedVisualRows;
         } else if (lastVisualRowsRef.current <= 0) {
           lastVisualRowsRef.current = Math.max(
@@ -2150,7 +2187,9 @@ export function SinglePaneTerminalView({
       let cursorVisualCol = frame.cursorX;
 
       if (wrapCols !== null) {
-        const adapted = adaptAnsiLinesToCols(rawAllLines, wrapCols, cursorAbsLine, frame.cursorX);
+        const adapted = adaptAnsiLinesToCols(rawAllLines, wrapCols, cursorAbsLine, frame.cursorX, {
+          sourceWidth: frame.width,
+        });
         renderLines = adapted.lines;
         totalLines = adapted.totalVisualRows;
         cursorVisualRow = adapted.cursorVisualRow;
@@ -2299,8 +2338,10 @@ export function SinglePaneTerminalView({
         if (overscan > 0) {
           if (rebaseShiftRows !== 0) {
             const tok = ++rebaseTokenRef.current;
+            const carried =
+              (pendingTransformRebaseRef.current?.shiftRows ?? 0) + rebaseShiftRows;
             pendingTransformRebaseRef.current = {
-              shiftRows: rebaseShiftRows,
+              shiftRows: carried,
               ready: true,
               token: tok,
               nextRowsAbove: vp.edgePrefetch.rowsAboveViewport,
@@ -2381,6 +2422,7 @@ export function SinglePaneTerminalView({
         return null;
       }
       activeScrollUntilRef.current = performance.now() + 250;
+      const prevTopChromeRows = lastAltViewportRef.current?.topChromeRows;
       const step = stitcherRef.current.scrollByVisualRows(deltaRows, {
         viewportRows: meta.visibleRows,
         wrapCols: meta.wrapCols,
@@ -2390,7 +2432,7 @@ export function SinglePaneTerminalView({
       });
       lastAltViewportRef.current = step.viewport;
       visualRowMapRef.current = step.viewport.visualRowMap;
-      if (step.consumedRows !== 0) {
+      if (step.consumedRows !== 0 || step.viewport.topChromeRows !== prevTopChromeRows) {
         const atLiveBottom = remoteBottomSyncActiveRef.current
           ? true
           : step.viewport.isAtLiveBottom;
@@ -2417,6 +2459,8 @@ export function SinglePaneTerminalView({
     cancelScheduledAltSliceDraw();
     cancelAllMomentumRef.current?.();
     cancelPendingRemoteWheelRef.current?.();
+    resetScrollControlStateRef.current?.();
+    inFlightRemoteWheelRef.current = null;
     pendingRemoteScrollUpRef.current = null;
     altLocalViewportOffsetRef.current = 0;
     stickToBottomRef.current = true;
@@ -2487,6 +2531,8 @@ export function SinglePaneTerminalView({
     cancelAllMomentumRef.current?.();
     cancelRemoteBottomSyncRef.current?.();
     cancelPendingRemoteWheelRef.current?.();
+    resetScrollControlStateRef.current?.();
+    inFlightRemoteWheelRef.current = null;
     stitcherRef.current.reset();
     lastAltViewportRef.current = null;
     lastAltRenderMetaRef.current = null;
@@ -2554,6 +2600,7 @@ export function SinglePaneTerminalView({
     lastAltViewportRef.current = null;
     lastAltRenderMetaRef.current = null;
     lastPaintedRowsRef.current = null;
+    inFlightRemoteWheelRef.current = null;
     pendingRemoteScrollUpRef.current = null;
     visibleAltRowsRef.current = 30;
     activeOverscanRowsRef.current = 0;
@@ -2693,6 +2740,8 @@ export function SinglePaneTerminalView({
       cancelAllMomentumRef.current?.();
       cancelRemoteBottomSyncRef.current?.();
       cancelPendingRemoteWheelRef.current?.();
+      resetScrollControlStateRef.current?.();
+      inFlightRemoteWheelRef.current = null;
       pendingRemoteScrollUpRef.current = null;
       const frame = lastFrameRef.current;
       const stitcher = stitcherRef.current;
@@ -2887,8 +2936,9 @@ export function SinglePaneTerminalView({
         const entry =
           resolveVisualRowMappingAtBufferRow(term.buffer.active, absBufferLine, rowMap) ??
           rowMap[Math.max(0, Math.min(rowMap.length - 1, absBufferLine))];
-        paneRow0 = entry.logicalLine - screenStartLine;
-        mappedCol0 = entry.colOffset + col0;
+        const resolved = resolveVisualCellToLogical(entry, col0);
+        paneRow0 = resolved.logicalLine - screenStartLine;
+        mappedCol0 = resolved.logicalCol;
       } else {
         paneRow0 = absBufferLine - screenStartLine;
       }
@@ -2952,14 +3002,10 @@ export function SinglePaneTerminalView({
 
       if (frame.alternateOn) {
         const bodyRange = stitcherRef.current.getRemoteBodyRowRange();
-        // Strictly target the scrollable body region (above fixed bottom input box/footer
-        // and below fixed top chrome) so thumb scrolls and lower-screen wheel never misfire
-        // onto the TUI composer prompt box.
-        if (row < bodyRange.startRow1 || row > bodyRange.endRow1) {
-          row = bodyRange.midRow1;
-        } else {
-          row = Math.max(bodyRange.startRow1, Math.min(bodyRange.endRow1, row));
-        }
+        // Always target the vertical midpoint of the remote scrollable body (`midRow1`) so
+        // dynamic top sticky prompt overlays (0 <-> 2+ rows) and bottom scroll-depth/composer
+        // overlays can never intercept SGR wheel packets or misfire onto the input box.
+        row = Math.max(1, Math.min(frame.height, bodyRange.midRow1));
         col = Math.max(1, Math.min(safeColMax, col));
       }
 
@@ -2979,8 +3025,8 @@ export function SinglePaneTerminalView({
       sendInput(unitSeq.repeat(steps), { snapToBottom: false });
     };
 
-    // Coalesce bursty remote wheel steps (max 3 ticks per op so consecutive server captures keep
-    // >50% overlap for lossless AltScrollStitcher stitching and trackpads never flood SSH).
+    // Coalesce bursty remote wheel steps (capped by pane body height & in-flight frame budget so
+    // consecutive server captures preserve >50% overlap for lossless AltScrollStitcher alignment).
     let pendingRemoteWheel: {
       dir: 'up' | 'down';
       steps: number;
@@ -2992,6 +3038,53 @@ export function SinglePaneTerminalView({
     const REMOTE_WHEEL_COALESCE_MS = 50;
     const MAX_REMOTE_WHEEL_BURST = 3;
 
+    // Shared scroll-direction & accumulator state across wheel, desktop glide, and touch
+    let lastUserScrollDir: 'up' | 'down' | null = null;
+    let lastDirReversalAt = -Infinity;
+    let monotonicRowsInDir = 0;
+    const lastEdgePrefetchAtByDir: { up: number; down: number } = {
+      up: -Infinity,
+      down: -Infinity,
+    };
+    let wheelLocalAccumPx = 0;
+    let wheelRemoteAccumPx = 0;
+    let lastWheelScrollAt = 0;
+    let touchAccumPx = 0;
+    let altSliceAccumPx = 0;
+    let horizMomentumRafId: number | null = null;
+    let vertMomentumRafId: number | null = null;
+    let remoteMomentumTimer: number | null = null;
+
+    // Scale remote wheel burst size to the pane's scrollable body height so tall panes (213x56)
+    // preload 2-3x faster over SSH while compact split panes (e.g. 106x18) always preserve
+    // >=65% frame overlap for lossless AltScrollStitcher alignment.
+    const getMaxSafeRemoteWheelTicks = (vp: AltScrollViewportResult | null): number => {
+      const bodyH = vp
+        ? Math.max(1, vp.remoteBodyRowRange.endRow0 - vp.remoteBodyRowRange.startRow0 + 1)
+        : 24;
+      if (bodyH <= 16) return 1;
+      if (bodyH <= 28) return 2;
+      return MAX_REMOTE_WHEEL_BURST;
+    };
+
+    const getRemainingInFlightBudget = (
+      dir: 'up' | 'down',
+      safeMax: number,
+      now: number,
+    ): number => {
+      const inFlight = inFlightRemoteWheelRef.current;
+      if (!inFlight) return safeMax;
+      if (now - inFlight.sentAt >= IN_FLIGHT_REMOTE_WHEEL_TTL_MS) {
+        inFlightRemoteWheelRef.current = null;
+        return safeMax;
+      }
+      // Opposite direction reduces net displacement rather than overshooting overlap
+      if (inFlight.dir !== dir) {
+        return safeMax;
+      }
+      return Math.max(0, safeMax - inFlight.ticks);
+    };
+
     const cancelPendingRemoteWheel = () => {
       pendingRemoteWheel = null;
       if (remoteWheelFlushTimer !== null) {
@@ -3000,6 +3093,26 @@ export function SinglePaneTerminalView({
       }
     };
     cancelPendingRemoteWheelRef.current = cancelPendingRemoteWheel;
+
+    const cancelOppositeRemoteWheel = (dir: 'up' | 'down') => {
+      if (pendingRemoteWheel && pendingRemoteWheel.dir !== dir) {
+        cancelPendingRemoteWheel();
+      }
+    };
+
+    const resetScrollControlState = () => {
+      lastUserScrollDir = null;
+      lastDirReversalAt = -Infinity;
+      monotonicRowsInDir = 0;
+      lastEdgePrefetchAtByDir.up = -Infinity;
+      lastEdgePrefetchAtByDir.down = -Infinity;
+      wheelLocalAccumPx = 0;
+      wheelRemoteAccumPx = 0;
+      touchAccumPx = 0;
+      altSliceAccumPx = 0;
+      inFlightRemoteWheelRef.current = null;
+    };
+    resetScrollControlStateRef.current = resetScrollControlState;
 
     const flushRemoteWheel = () => {
       if (remoteWheelFlushTimer !== null) {
@@ -3011,10 +3124,48 @@ export function SinglePaneTerminalView({
       if (!queued || queued.steps <= 0 || disposed) return;
       const frame = lastFrameRef.current;
       if (!frame) return;
-      lastRemoteWheelFlushAt = performance.now();
+
+      const now = performance.now();
+      const safeMax = frame.alternateOn
+        ? getMaxSafeRemoteWheelTicks(lastAltViewportRef.current)
+        : MAX_REMOTE_WHEEL_BURST;
+      let stepsToSend = Math.min(safeMax, queued.steps);
+
+      if (frame.alternateOn) {
+        const budget = getRemainingInFlightBudget(queued.dir, safeMax, now);
+        if (budget <= 0) {
+          // Already have `safeMax` unacknowledged ticks in flight in this direction for the
+          // current frame window; drop excess so consecutive captures preserve >50% overlap.
+          return;
+        }
+        stepsToSend = Math.min(stepsToSend, budget);
+      }
+
+      if (stepsToSend <= 0) return;
+      lastRemoteWheelFlushAt = now;
+      if (frame.alternateOn) {
+        const prevInFlight = inFlightRemoteWheelRef.current;
+        if (
+          prevInFlight &&
+          prevInFlight.dir === queued.dir &&
+          now - prevInFlight.sentAt < IN_FLIGHT_REMOTE_WHEEL_TTL_MS
+        ) {
+          inFlightRemoteWheelRef.current = {
+            dir: queued.dir,
+            ticks: prevInFlight.ticks + stepsToSend,
+            sentAt: now,
+          };
+        } else {
+          inFlightRemoteWheelRef.current = {
+            dir: queued.dir,
+            ticks: stepsToSend,
+            sentAt: now,
+          };
+        }
+      }
       emitRemoteWheel(
         queued.dir,
-        Math.min(MAX_REMOTE_WHEEL_BURST, queued.steps),
+        stepsToSend,
         queued.clientX,
         queued.clientY,
         frame,
@@ -3028,10 +3179,14 @@ export function SinglePaneTerminalView({
       clientY?: number,
     ) => {
       if (steps <= 0) return;
-      const clampedSteps = Math.min(MAX_REMOTE_WHEEL_BURST, steps);
+      const frame = lastFrameRef.current;
+      const safeMax = frame?.alternateOn
+        ? getMaxSafeRemoteWheelTicks(lastAltViewportRef.current)
+        : MAX_REMOTE_WHEEL_BURST;
+      const clampedSteps = Math.min(safeMax, steps);
       if (pendingRemoteWheel && pendingRemoteWheel.dir === dir) {
         pendingRemoteWheel.steps = Math.min(
-          MAX_REMOTE_WHEEL_BURST,
+          safeMax,
           pendingRemoteWheel.steps + clampedSteps,
         );
         pendingRemoteWheel.clientX = clientX;
@@ -3149,7 +3304,10 @@ export function SinglePaneTerminalView({
           remoteBottomSyncTimer = window.setTimeout(finishSync, 140);
           return;
         }
-        const batch = Math.min(MAX_REMOTE_WHEEL_BURST, remainingTicks);
+        const batch = Math.min(
+          getMaxSafeRemoteWheelTicks(lastAltViewportRef.current),
+          remainingTicks,
+        );
         remainingTicks -= batch;
         emitRemoteWheel('down', batch, undefined, undefined, curFrame);
         if (remainingTicks > 0) {
@@ -3163,23 +3321,10 @@ export function SinglePaneTerminalView({
     };
     syncRemoteToBottomRef.current = syncRemoteToBottom;
 
-    // Scale remote wheel burst size to the pane's scrollable body height so tall panes (213x56)
-    // preload 2-3x faster over SSH while tiny split panes (106x18, ~8-12 body rows) always
-    // preserve >=60% frame overlap for lossless AltScrollStitcher alignment.
-    const getMaxSafeRemoteWheelTicks = (vp: AltScrollViewportResult | null): number => {
-      const bodyH = vp
-        ? Math.max(1, vp.remoteBodyRowRange.endRow0 - vp.remoteBodyRowRange.startRow0 + 1)
-        : 24;
-      if (bodyH <= 14) return 1;
-      if (bodyH <= 24) return 2;
-      return MAX_REMOTE_WHEEL_BURST;
-    };
-
-    // Proactive edge prefetch: start prefetching ~36 rows ahead of the cached edge (and send
-    // 2-3 safe ticks based on body height) so stitched history stays well ahead of fast thumb
-    // flicks & 300ms+ SSH latency without hitting the top wall.
-    let lastEdgePrefetchAt = 0;
-    let lastEdgePrefetchDir: 'up' | 'down' | null = null;
+    // Proactive edge prefetch: start prefetching ~36 rows ahead of the cached edge with
+    // per-direction cooldown, direction-reversal hysteresis, and in-flight frame budgeting so
+    // monotonic scrolling stays smooth while rapid alternating UP/DOWN scrolls never thrash
+    // remote `agy` or overshoot >50% frame overlap.
     const maybeTriggerEdgePrefetch = (
       dir: 'up' | 'down',
       clientX?: number,
@@ -3191,20 +3336,38 @@ export function SinglePaneTerminalView({
       if (!frame || !frame.alternateOn || !vp) return;
       const prefDir = getEdgePrefetchDirection(vp, dir, ALT_PREFETCH_THRESHOLD_ROWS);
       if (prefDir !== dir) return;
+
+      const remaining =
+        dir === 'up' ? vp.edgePrefetch.rowsAboveViewport : vp.edgePrefetch.rowsBelowViewport;
       const now = performance.now();
+
+      // Suppress speculative prefetch right after a direction reversal while plenty of cached
+      // rows remain locally, avoiding unnecessary remote wheel bursts during UP/DOWN oscillation.
       if (
-        lastEdgePrefetchDir === dir &&
-        now - lastEdgePrefetchAt < ALT_EDGE_PREFETCH_COOLDOWN_MS
+        remaining > ALT_URGENT_EDGE_ROWS &&
+        now - lastDirReversalAt < ALT_REVERSAL_PREFETCH_GRACE_MS &&
+        monotonicRowsInDir < ALT_REVERSAL_MIN_MONOTONIC_ROWS
       ) {
         return;
       }
-      lastEdgePrefetchAt = now;
-      lastEdgePrefetchDir = dir;
-      const remaining =
-        dir === 'up' ? vp.edgePrefetch.rowsAboveViewport : vp.edgePrefetch.rowsBelowViewport;
+
+      if (now - lastEdgePrefetchAtByDir[dir] < ALT_EDGE_PREFETCH_COOLDOWN_MS) {
+        return;
+      }
+
       const safeMax = getMaxSafeRemoteWheelTicks(vp);
-      const ticks = remaining <= 16 ? safeMax : Math.min(2, safeMax);
-      queueRemoteWheel(dir, ticks, clientX, clientY);
+      const budget = getRemainingInFlightBudget(dir, safeMax, now);
+      if (budget <= 0) {
+        return;
+      }
+
+      lastEdgePrefetchAtByDir[dir] = now;
+      const desiredTicks =
+        remaining <= 12 ? safeMax : remaining <= 24 ? Math.min(2, safeMax) : 1;
+      const ticks = Math.min(desiredTicks, budget);
+      if (ticks > 0) {
+        queueRemoteWheel(dir, ticks, clientX, clientY);
+      }
     };
 
     const triggerOverscanRebaseIfNeeded = (
@@ -3276,17 +3439,24 @@ export function SinglePaneTerminalView({
       const maxUpPx = Math.min(overscan, bounds.rowsAbove) * cellH;
       const minDownPx = -Math.min(overscan, bounds.rowsBelow) * cellH;
 
+      if (pendingRebaseOverflowPxRef.current * deltaPx < 0) {
+        pendingRebaseOverflowPxRef.current = 0;
+      }
+
       const prevSub = subRowPxRef.current;
       const nextSub = Math.max(minDownPx, Math.min(maxUpPx, prevSub + deltaPx));
       const consumedPx = nextSub - prevSub;
       const remainingPx = deltaPx - consumedPx;
       subRowPxRef.current = nextSub;
 
+      const dir: 'up' | 'down' = deltaPx > 0 ? 'up' : 'down';
       if (consumedPx !== 0) {
+        if (lastUserScrollDir === dir) {
+          monotonicRowsInDir += Math.abs(consumedPx) / cellH;
+        }
         applySubRowTransform();
       }
 
-      const dir: 'up' | 'down' = deltaPx > 0 ? 'up' : 'down';
       triggerOverscanRebaseIfNeeded(dir, clientX, clientY);
       maybeTriggerEdgePrefetch(dir, clientX, clientY, lastAltViewportRef.current);
 
@@ -3343,7 +3513,7 @@ export function SinglePaneTerminalView({
     const recordPendingRemoteScrollUp = (wantedVisualRows: number) => {
       const now = performance.now();
       const prev = pendingRemoteScrollUpRef.current;
-      const base = prev && now - prev.at < 1500 ? prev.rows : 0;
+      const base = prev && now - prev.at < PENDING_REMOTE_SCROLL_UP_TTL_MS ? prev.rows : 0;
       pendingRemoteScrollUpRef.current = {
         rows: Math.min(12, base + Math.max(1, Math.trunc(wantedVisualRows))),
         at: now,
@@ -3362,6 +3532,32 @@ export function SinglePaneTerminalView({
         desktopWheelRafId = null;
       }
     };
+
+    // Atomically cancel any stale opposite-direction glide, queued remote wheel timers,
+    // accumulator carry-over, banked overscan overflow, and momentum on direction reversal.
+    const onUserScrollDirection = (dir: 'up' | 'down', now: number) => {
+      if (dir === 'up') {
+        cancelRemoteBottomSync();
+      } else {
+        pendingRemoteScrollUpRef.current = null;
+      }
+      cancelOppositeRemoteWheel(dir);
+      if (lastUserScrollDir !== null && lastUserScrollDir !== dir) {
+        lastDirReversalAt = now;
+        monotonicRowsInDir = 0;
+        cancelDesktopWheelGlide();
+        wheelLocalAccumPx = 0;
+        wheelRemoteAccumPx = 0;
+        touchAccumPx = 0;
+        altSliceAccumPx = 0;
+        pendingRebaseOverflowPxRef.current = 0;
+        if (vertMomentumRafId !== null || remoteMomentumTimer !== null) {
+          cancelAllMomentumRef.current?.();
+        }
+      }
+      lastUserScrollDir = dir;
+    };
+
     const pumpDesktopWheelGlide = () => {
       desktopWheelRafId = null;
       if (disposed || desktopWheelCarryRows === 0 || !lastFrameRef.current?.alternateOn) {
@@ -3375,6 +3571,12 @@ export function SinglePaneTerminalView({
       const res = scrollStitchedAltByRowsRef.current(stepRows);
       if (res) {
         const dir: 'up' | 'down' = stepRows > 0 ? 'up' : 'down';
+        if (dir === 'down') {
+          pendingRemoteScrollUpRef.current = null;
+        }
+        if (res.consumedRows !== 0 && lastUserScrollDir === dir) {
+          monotonicRowsInDir += Math.abs(res.consumedRows);
+        }
         maybeTriggerEdgePrefetch(dir, desktopWheelLastPt?.x, desktopWheelLastPt?.y, res.viewport);
         if (res.remainingRows !== 0) {
           desktopWheelCarryRows = 0;
@@ -3390,9 +3592,6 @@ export function SinglePaneTerminalView({
     };
 
     let lastWheelZoomAt = 0;
-    let wheelLocalAccumPx = 0;
-    let wheelRemoteAccumPx = 0;
-    let lastWheelScrollAt = 0;
 
     const onWheel = (ev: WheelEvent) => {
       if (ev.ctrlKey || ev.metaKey) {
@@ -3433,11 +3632,16 @@ export function SinglePaneTerminalView({
       const now = performance.now();
       activeScrollUntilRef.current = now + 250;
       const dir: 'up' | 'down' = ev.deltaY < 0 ? 'up' : 'down';
-      if (dir === 'up') {
-        cancelRemoteBottomSync();
-      } else {
-        pendingRemoteScrollUpRef.current = null;
+      if (vertMomentumRafId !== null) {
+        window.cancelAnimationFrame(vertMomentumRafId);
+        vertMomentumRafId = null;
       }
+      if (remoteMomentumTimer !== null) {
+        window.clearTimeout(remoteMomentumTimer);
+        remoteMomentumTimer = null;
+      }
+      isMomentumActiveRef.current = horizMomentumRafId !== null;
+      onUserScrollDirection(dir, now);
 
       const deltaPx =
         ev.deltaMode === 1
@@ -3490,6 +3694,9 @@ export function SinglePaneTerminalView({
               hitBoundary = step.remainingRows !== 0;
               latestVp = step.viewport;
               lastWheelScrollAt = now;
+              if (consumedLocally > 0) {
+                monotonicRowsInDir += consumedLocally;
+              }
               maybeTriggerEdgePrefetch(dir, ev.clientX, ev.clientY, step.viewport);
               const rest = signedWanted - firstStep;
               if (rest !== 0 && !hitBoundary) {
@@ -3508,6 +3715,7 @@ export function SinglePaneTerminalView({
               latestVp = step.viewport;
               if (consumedLocally > 0) {
                 lastWheelScrollAt = now;
+                monotonicRowsInDir += consumedLocally;
                 // Only fire proactive edge prefetch when we did NOT hit the boundary;
                 // boundary crossings already forward the exact remote wheel remainder below.
                 if (!hitBoundary) {
@@ -3522,12 +3730,13 @@ export function SinglePaneTerminalView({
               ? latestVp.edgePrefetch.rowsAboveViewport > 0
               : latestVp.edgePrefetch.rowsBelowViewport > 0;
           if (canScrollLocally) {
-            maybeTriggerEdgePrefetch(dir, ev.clientX, ev.clientY, latestVp);
+            wheelRemoteAccumPx = 0;
             return;
           }
         }
 
         if (!hitBoundary) {
+          pendingRemoteScrollUpRef.current = null;
           wheelRemoteAccumPx = 0;
           return;
         }
@@ -3572,6 +3781,10 @@ export function SinglePaneTerminalView({
             recordPendingRemoteScrollUp(Math.max(3, wantedLocalRows || 3));
           }
           queueRemoteWheel(dir, remoteTicks, ev.clientX, ev.clientY);
+        } else if (consumedLocally > 0 && latestVp) {
+          // Crossed into the local edge with partial remainder below one full wheel detent:
+          // prefetch cleanly via guarded edge prefetch without waiting for a dead extra click.
+          maybeTriggerEdgePrefetch(dir, ev.clientX, ev.clientY, latestVp);
         }
         return;
       }
@@ -3648,12 +3861,7 @@ export function SinglePaneTerminalView({
     let touchVelocityX = 0;
     let touchVelocityY = 0;
     let touchSamplesY: Array<{ y: number; t: number }> = [];
-    let horizMomentumRafId: number | null = null;
-    let vertMomentumRafId: number | null = null;
-    let remoteMomentumTimer: number | null = null;
     let touchAxis: 'none' | 'x' | 'y' = 'none';
-    let touchAccumPx = 0;
-    let altSliceAccumPx = 0;
     let lastTouchScrollMode: 'none' | 'alt_slice' | 'local' | 'remote' = 'none';
     const TOUCH_REMOTE_STEP_PX = 38;
     const TOUCH_LOCK_THRESHOLD_PX = 5;
@@ -3910,6 +4118,12 @@ export function SinglePaneTerminalView({
         return;
       }
       const dir: 'up' | 'down' = initialVelocityPxPerMs > 0 ? 'up' : 'down';
+      if (dir === 'up') {
+        cancelRemoteBottomSync();
+      } else {
+        pendingRemoteScrollUpRef.current = null;
+      }
+      cancelOppositeRemoteWheel(dir);
       // Gentle damped single-tick pulses (replaces blind [5,3,2] overshoot) so consecutive
       // server captures preserve >50% overlap for lossless AltScrollStitcher stitching.
       const pulses = speed > 1.6 ? [1, 1, 1] : speed > 0.9 ? [1, 1] : [1];
@@ -3989,6 +4203,10 @@ export function SinglePaneTerminalView({
         const dt = Math.min(32, Math.max(4, now - prevTime));
         prevTime = now;
         const dir: 'up' | 'down' = velocity > 0 ? 'up' : 'down';
+        if (dir === 'down') {
+          pendingRemoteScrollUpRef.current = null;
+        }
+        cancelOppositeRemoteWheel(dir);
 
         if (activeOverscanRowsRef.current > 0) {
           // Native webpage-like 120Hz sub-pixel GPU momentum inside the 6-row overscan cushion
@@ -4035,6 +4253,9 @@ export function SinglePaneTerminalView({
             return;
           }
           carryPx -= res.consumedRows * rowStepPx;
+          if (res.consumedRows !== 0 && lastUserScrollDir === dir) {
+            monotonicRowsInDir += Math.abs(res.consumedRows);
+          }
           maybeTriggerEdgePrefetch(dir, clientX, clientY, res.viewport);
           if (res.consumedRows === 0) {
             vertMomentumRafId = null;
@@ -4072,6 +4293,7 @@ export function SinglePaneTerminalView({
         return;
       }
       cancelAllMomentum();
+      cancelPendingRemoteWheel();
       if (ev.touches.length !== 1) {
         touchHadMultiTouch = true;
         touchStartX = null;
@@ -4221,11 +4443,7 @@ export function SinglePaneTerminalView({
       let remainingDy = dy;
       const frame = lastFrameRef.current;
       const dragDir: 'up' | 'down' = remainingDy > 0 ? 'up' : 'down';
-      if (dragDir === 'up') {
-        cancelRemoteBottomSync();
-      } else {
-        pendingRemoteScrollUpRef.current = null;
-      }
+      onUserScrollDirection(dragDir, now);
 
       // 1a) Alt-screen stitched buffer scrolling FIRST:
       // - On mobile ('inline' + 6-row overscan), track finger 1:1 at 120Hz via pure GPU translate3d
@@ -4237,6 +4455,8 @@ export function SinglePaneTerminalView({
           if (Math.abs(pxRes.consumedPx) > 0.05 || pxRes.waitingForRebase) {
             lastTouchScrollMode = 'alt_slice';
             if (Math.abs(pxRes.remainingPx) < 0.5) {
+              pendingRemoteScrollUpRef.current = null;
+              touchAccumPx = 0;
               return;
             }
             remainingDy = pxRes.remainingPx;
@@ -4260,9 +4480,12 @@ export function SinglePaneTerminalView({
               const step = scrollStitchedAltByRowsRef.current(wantedRows);
               if (step && step.consumedRows !== 0) {
                 altSliceAccumPx -= step.consumedRows * rowStepPx;
+                monotonicRowsInDir += Math.abs(step.consumedRows);
                 lastTouchScrollMode = 'alt_slice';
-                maybeTriggerEdgePrefetch(dragDir, touch.clientX, touch.clientY, step.viewport);
                 if (step.remainingRows === 0) {
+                  pendingRemoteScrollUpRef.current = null;
+                  touchAccumPx = 0;
+                  maybeTriggerEdgePrefetch(dragDir, touch.clientX, touch.clientY, step.viewport);
                   return;
                 }
                 remainingDy = altSliceAccumPx;
@@ -4278,7 +4501,7 @@ export function SinglePaneTerminalView({
                   : curVp.edgePrefetch.rowsBelowViewport > 0;
               if (canScrollLocally) {
                 lastTouchScrollMode = 'alt_slice';
-                maybeTriggerEdgePrefetch(dragDir, touch.clientX, touch.clientY, curVp);
+                touchAccumPx = 0;
                 return;
               }
               remainingDy = altSliceAccumPx;
@@ -4548,6 +4771,7 @@ export function SinglePaneTerminalView({
         cancelAllMomentum();
         cancelRemoteBottomSync();
         cancelPendingRemoteWheel();
+        resetScrollControlState();
         stitcherRef.current.reset();
         lastAltViewportRef.current = null;
         lastAltRenderMetaRef.current = null;
@@ -4948,6 +5172,8 @@ export function SinglePaneTerminalView({
       cancelRemoteBottomSyncRef.current = null;
       cancelAllMomentumRef.current = null;
       cancelPendingRemoteWheelRef.current = null;
+      resetScrollControlStateRef.current = null;
+      inFlightRemoteWheelRef.current = null;
       stitcherRef.current.reset();
       lastAltViewportRef.current = null;
       lastAltRenderMetaRef.current = null;
@@ -5026,6 +5252,8 @@ export function SinglePaneTerminalView({
     cancelAllMomentumRef.current?.();
     cancelRemoteBottomSyncRef.current?.();
     cancelPendingRemoteWheelRef.current?.();
+    resetScrollControlStateRef.current?.();
+    inFlightRemoteWheelRef.current = null;
     stitcherRef.current.reset();
     lastAltViewportRef.current = null;
     lastAltRenderMetaRef.current = null;
@@ -5057,6 +5285,8 @@ export function SinglePaneTerminalView({
     cancelAllMomentumRef.current?.();
     cancelRemoteBottomSyncRef.current?.();
     cancelPendingRemoteWheelRef.current?.();
+    resetScrollControlStateRef.current?.();
+    inFlightRemoteWheelRef.current = null;
     stitcherRef.current.reset();
     lastAltViewportRef.current = null;
     lastAltRenderMetaRef.current = null;
