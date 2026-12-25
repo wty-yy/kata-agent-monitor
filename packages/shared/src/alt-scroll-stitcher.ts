@@ -1497,20 +1497,32 @@ export class AltScrollStitcher {
       this.liveBottomHadStickyOverlay = regions.stickyTopCount > 0;
     }
 
-    if (this.remoteWindowStart === 0) {
-      if (
-        regions.stickyTopCount > 0 &&
-        regions.stickyTopPromptRaw !== null &&
-        regions.stickyTopPromptNorm !== null
-      ) {
-        this.headStickyHeader = {
-          promptRaw: regions.stickyTopPromptRaw,
-          promptNorm: regions.stickyTopPromptNorm,
-          dividerRaw: regions.stickyTopDividerRaw ?? this.lastStickyDividerRaw,
-        };
-      } else if (this.isRemoteScrolledUp() || prependedLines > 0) {
-        this.headStickyHeader = null;
+    if (
+      regions.stickyTopCount > 0 &&
+      regions.stickyTopPromptRaw !== null &&
+      regions.stickyTopPromptNorm !== null
+    ) {
+      const header: StickyPromptHeader = {
+        promptRaw: regions.stickyTopPromptRaw,
+        promptNorm: regions.stickyTopPromptNorm,
+        dividerRaw: regions.stickyTopDividerRaw ?? this.lastStickyDividerRaw,
+      };
+      if (this.remoteWindowStart === 0) {
+        this.headStickyHeader = header;
+      } else if (this.headStickyHeader === null) {
+        let hasPromptBeforeRemoteWindow = false;
+        for (let idx = 0; idx < this.remoteWindowStart && idx < this.body.length; idx++) {
+          if (this.isRealUserPromptBodyLine(idx)) {
+            hasPromptBeforeRemoteWindow = true;
+            break;
+          }
+        }
+        if (!hasPromptBeforeRemoteWindow) {
+          this.headStickyHeader = header;
+        }
       }
+    } else if (this.remoteWindowStart === 0 && (this.isRemoteScrolledUp() || prependedLines > 0)) {
+      this.headStickyHeader = null;
     }
   }
 
@@ -1631,6 +1643,7 @@ export class AltScrollStitcher {
   public markRemoteAtBottom(): void {
     this.evictedNewerCount = 0;
     this.remoteHasDownScrollBadge = false;
+    this.liveBottomHadStickyOverlay = this.prevStickyTopCount > 0;
     const remoteEnd = this.remoteWindowStart + this.remoteBodyHeight;
     if (remoteEnd < this.body.length) {
       const removed = this.body.splice(remoteEnd);

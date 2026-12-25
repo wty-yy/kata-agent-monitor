@@ -1480,6 +1480,234 @@ describe('AltScrollStitcher', () => {
       logicalCol: 2,
     });
   });
+
+  it('keeps sticky top prompt rows 0-1 byte-identical with topChromeRows===2 across markRemoteAtBottom and consecutive composer keystrokes (sticky flicker regression)', () => {
+    const WIDTH = 213;
+    const HEIGHT = 30;
+    const FULL_DIVIDER = `\x1b[90m${'─'.repeat(WIDTH)}\x1b[39m`;
+    const TURN_DIVIDER = `\x1b[90m${'─'.repeat(60)}\x1b[39m`;
+    const STICKY_PROMPT =
+      '\x1b[1m\x1b[34m> 帮我看看目前使用的go2的模型为什么狗头的雷达这里没有加上碰撞\x1b[0m';
+    const BADGE = `${' '.repeat(WIDTH - 22)}\x1b[94m↓\x1b[90m 12 lines · 1 turn\x1b[39m`;
+
+    const makeBottom = (typed: string) => [
+      FULL_DIVIDER,
+      `\x1b[94m>\x1b[39m 你看看go2 rl lab${typed}`,
+      FULL_DIVIDER,
+      '\x1b[1m-- INSERT --\x1b[0m \x1b[90m? for shortcuts\x1b[39m',
+    ]; // 4 rows
+
+    // 23 body rows (rows 2..24) when 2-row sticky + 1-row badge + 4-row bottom = 30 rows
+    const scrolledBody = [
+      '',
+      '  \x1b[1m2. 正确修法（有碰撞、零额外质量）\x1b[0m',
+      '  因为 base_link 已经显式声明了 <inertial ... mass="6.921" .../>',
+      '    <geom name="head_lower_collision" size="0.047" pos="0.293 0 -0.06"/>',
+      '  这样就能完整恢复狗头下巴 4D 雷达碰撞（与训练 URDF / USD 严格对齐）。',
+      '  需要我现在帮你把这行补上并跑一遍 MuJoCo 验证吗？',
+      '',
+      TURN_DIVIDER,
+      '\x1b[1m\x1b[34m> 修复好这个内容\x1b[0m',
+      '',
+      '○ Thought for 30.1s (Initial calculation erroneously included static terrain)',
+      '● Edited 1 file (go2_d435i_mid360_wifi.xml)',
+      '● Ran 2 commands (1 failed) (ctrl+o to expand)',
+      '',
+      '  已在 unitree_robots/go2/go2_d435i_mid360_wifi.xml:112-115 的 base_link 下补回碰撞球',
+      '    <geom name="head_lower_collision" size="0.047" pos="0.293 0 -0.06"/>',
+      '',
+      '  \x1b[1m验证结果\x1b[0m',
+      '  • 碰撞几何生效：MuJoCo 实载确认 head_lower_collision 挂载在 base_link 下。',
+      '  • 质量与质心零变化：躯干总重保持 7.954457 kg。',
+      '  • 仿真测试通过：mixed.xml & stones.xml 均通过。',
+      '  • 射线雷达检查：无穿透异常。',
+      '  • 总结：修复已完成。',
+    ];
+    expect(scrolledBody).toHaveLength(23);
+
+    // Case 1: Cold-started scrolled-up agy pane (remoteHasDownScrollBadge=true) + wrapped desktop cols (120)
+    // Even if markRemoteAtBottom() is invoked before each incoming keystroke delta, topChromeRows MUST
+    // stay 2 (never 2 -> 0 -> 2) and rows 0..1 MUST stay byte-for-byte identical!
+    const stitcherScrolled = new AltScrollStitcher({ maxBodyLines: 400 });
+    const makeScrolledFrame = (typed: string): AltScrollFrameInput => ({
+      paneKey: 'local::%go2-sticky-flicker',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [STICKY_PROMPT, FULL_DIVIDER, ...scrolledBody, BADGE, ...makeBottom(typed)],
+      cursorX: 18 + typed.length,
+      cursorY: HEIGHT - 3,
+      cursorVisible: true,
+      alternateOn: true,
+    });
+
+    stitcherScrolled.ingestFrame(makeScrolledFrame(''));
+    const vpInit = stitcherScrolled.renderViewport({
+      viewportRows: HEIGHT,
+      wrapCols: 120,
+      chromeMode: 'pinned',
+    });
+    expect(vpInit.topChromeRows).toBe(2);
+    expect(vpInit.lines[0]).toContain('帮我看看目前使用的go2的模型');
+    const baselineRow0 = vpInit.lines[0];
+    const baselineRow1 = vpInit.lines[1];
+    let prevLines = vpInit.lines;
+
+    let typed = '';
+    for (const ch of 'abcdefghij') {
+      // Even an explicit markRemoteAtBottom() must preserve sticky overlay while prevStickyTopCount > 0
+      stitcherScrolled.markRemoteAtBottom();
+      const vpAfterMark = stitcherScrolled.renderViewport({
+        viewportRows: HEIGHT,
+        wrapCols: 120,
+        chromeMode: 'pinned',
+      });
+      expect(vpAfterMark.topChromeRows).toBe(2);
+      expect(vpAfterMark.lines[0]).toBe(baselineRow0);
+      expect(vpAfterMark.lines[1]).toBe(baselineRow1);
+
+      typed += ch;
+      const res = stitcherScrolled.ingestFrame(makeScrolledFrame(typed));
+      expect(res.outcome).toBe('updated');
+      expect(res.shift).toBe(0);
+
+      const vpNext = stitcherScrolled.renderViewport({
+        viewportRows: HEIGHT,
+        wrapCols: 120,
+        chromeMode: 'pinned',
+      });
+      expect(vpNext.topChromeRows).toBe(2);
+      expect(vpNext.lines[0]).toBe(baselineRow0);
+      expect(vpNext.lines[1]).toBe(baselineRow1);
+      // Strictly 1 changed row (the bottom composer row) across the entire viewport!
+      const changedIndices = vpNext.lines
+        .map((line, i) => (line !== prevLines[i] ? i : -1))
+        .filter((i) => i >= 0);
+      expect(changedIndices).toEqual([HEIGHT - 3]);
+      prevLines = vpNext.lines;
+    }
+
+    // Case 2: Live bottom WITH remote sticky top header present (NO ↓ badge, isAtLiveBottom === true)
+    const stitcherLiveSticky = new AltScrollStitcher({ maxBodyLines: 400 });
+    const liveStickyBody = [...scrolledBody, '  • 附注：等待下一条指令。']; // 24 rows (2..25)
+    const makeLiveStickyFrame = (t: string): AltScrollFrameInput => ({
+      paneKey: 'local::%go2-live-sticky',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [STICKY_PROMPT, FULL_DIVIDER, ...liveStickyBody, ...makeBottom(t)],
+      cursorX: 18 + t.length,
+      cursorY: HEIGHT - 3,
+      cursorVisible: true,
+      alternateOn: true,
+    });
+
+    stitcherLiveSticky.ingestFrame(makeLiveStickyFrame(''));
+    const vpLive0 = stitcherLiveSticky.renderViewport({
+      viewportRows: HEIGHT,
+      wrapCols: null,
+      chromeMode: 'pinned',
+    });
+    expect(vpLive0.isAtLiveBottom).toBe(true);
+    expect(vpLive0.topChromeRows).toBe(2);
+    const liveRow0 = vpLive0.lines[0];
+    const liveRow1 = vpLive0.lines[1];
+    let prevLiveLines = vpLive0.lines;
+
+    typed = '';
+    for (const ch of 'abcdefghij') {
+      stitcherLiveSticky.markRemoteAtBottom();
+      const vpMark = stitcherLiveSticky.renderViewport({
+        viewportRows: HEIGHT,
+        wrapCols: null,
+        chromeMode: 'pinned',
+      });
+      expect(vpMark.isAtLiveBottom).toBe(true);
+      expect(vpMark.topChromeRows).toBe(2);
+      expect(vpMark.lines[0]).toBe(liveRow0);
+      expect(vpMark.lines[1]).toBe(liveRow1);
+
+      typed += ch;
+      const res = stitcherLiveSticky.ingestFrame(makeLiveStickyFrame(typed));
+      expect(res.outcome).toBe('updated');
+      const vpNext = stitcherLiveSticky.renderViewport({
+        viewportRows: HEIGHT,
+        wrapCols: null,
+        chromeMode: 'pinned',
+      });
+      expect(vpNext.isAtLiveBottom).toBe(true);
+      expect(vpNext.topChromeRows).toBe(2);
+      expect(vpNext.lines[0]).toBe(liveRow0);
+      expect(vpNext.lines[1]).toBe(liveRow1);
+      const changed = vpNext.lines
+        .map((line, i) => (line !== prevLiveLines[i] ? i : -1))
+        .filter((i) => i >= 0);
+      expect(changed).toEqual([HEIGHT - 3]);
+      prevLiveLines = vpNext.lines;
+    }
+
+    // Case 3: Started at non-sticky live bottom (remoteWindowStart > 0 after streaming) -> scrolled up
+    // so sticky top prompt appears when remoteWindowStart > 0 and no prompt exists in body[0..remoteWindowStart-1]
+    const stitcherStreamed = new AltScrollStitcher({ maxBodyLines: 400 });
+    const longReply = Array.from(
+      { length: 40 },
+      (_, i) => `  Turn 1 long reply row ${String(i).padStart(2, '0')}: details`
+    );
+    // Frame 0: live bottom without sticky (rows 10..35 -> 26 body rows)
+    stitcherStreamed.ingestFrame({
+      paneKey: 'local::%streamed-sticky',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...longReply.slice(10, 36), ...makeBottom('')],
+      cursorX: 18,
+      cursorY: HEIGHT - 3,
+      alternateOn: true,
+    });
+    // Frame 1: streams 4 more rows (14..39) -> remoteWindowStart = 4
+    stitcherStreamed.ingestFrame({
+      paneKey: 'local::%streamed-sticky',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...longReply.slice(14, 40), ...makeBottom('')],
+      cursorX: 18,
+      cursorY: HEIGHT - 3,
+      alternateOn: true,
+    });
+    expect(stitcherStreamed.getSnapshot().remoteWindowStart).toBe(4);
+    // Frame 2: scrolls UP 2 rows (still remoteWindowStart = 2 > 0!) and remote displays sticky + ↓ badge
+    stitcherStreamed.ingestFrame({
+      paneKey: 'local::%streamed-sticky',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [STICKY_PROMPT, FULL_DIVIDER, ...longReply.slice(12, 35), BADGE, ...makeBottom('a')],
+      cursorX: 19,
+      cursorY: HEIGHT - 3,
+      alternateOn: true,
+    });
+    expect(stitcherStreamed.getSnapshot().remoteWindowStart).toBe(2);
+    const vpStreamedSticky = stitcherStreamed.renderViewport({
+      viewportRows: HEIGHT,
+      chromeMode: 'pinned',
+    });
+    expect(vpStreamedSticky.topChromeRows).toBe(2);
+    expect(vpStreamedSticky.lines[0]).toContain('帮我看看目前使用的go2的模型');
+
+    // Once remote actually returns to non-sticky live bottom (no sticky overlay, no ↓ badge),
+    // topChromeRows cleanly returns to 0!
+    stitcherStreamed.ingestFrame({
+      paneKey: 'local::%streamed-sticky',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...longReply.slice(14, 40), ...makeBottom('a')],
+      cursorX: 19,
+      cursorY: HEIGHT - 3,
+      alternateOn: true,
+    });
+    const vpBackLive = stitcherStreamed.renderViewport({
+      viewportRows: HEIGHT,
+      chromeMode: 'pinned',
+    });
+    expect(vpBackLive.isAtLiveBottom).toBe(true);
+    expect(vpBackLive.topChromeRows).toBe(0);
+  });
 });
 
 describe('pane-term-delta signed screenShift (-12..+12)', () => {

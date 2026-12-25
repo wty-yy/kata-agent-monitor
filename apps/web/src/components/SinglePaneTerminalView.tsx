@@ -2745,19 +2745,27 @@ export function SinglePaneTerminalView({
       pendingRemoteScrollUpRef.current = null;
       const frame = lastFrameRef.current;
       const stitcher = stitcherRef.current;
-      const wasAltScrolled = Boolean(
-        frame?.alternateOn && (!stitcher.isAtLiveBottom() || Math.abs(subRowPxRef.current) > 0.5),
+      const wasLocalAltScrolled = Boolean(
+        frame?.alternateOn && (!stitcher.isAtLocalBottom() || Math.abs(subRowPxRef.current) > 0.5),
       );
       altLocalViewportOffsetRef.current = 0;
       if (frame?.alternateOn) {
-        resetOverscanTransform();
-        stitcher.scrollToBottom();
-        stitcher.markRemoteAtBottom();
+        // Only snap the local stitched viewport when the user actually scrolled locally
+        // away from the composer. Never call `markRemoteAtBottom()` on keystrokes: typing
+        // into an alt-screen TUI composer (e.g. `agy`) does not scroll remote history back
+        // to live bottom, so falsely clearing `remoteScrolledUp` would wipe cached lines,
+        // flicker `topChromeRows` (2 -> 0 -> 2), and bounce the ↓ button on every character.
         if (pendingFrameRef.current) {
+          if (wasLocalAltScrolled) {
+            resetOverscanTransform();
+            stitcher.scrollToBottom();
+          }
           const pending = pendingFrameRef.current;
           pendingFrameRef.current = null;
           renderFrameToXterm(pending);
-        } else if (wasAltScrolled) {
+        } else if (wasLocalAltScrolled) {
+          resetOverscanTransform();
+          stitcher.scrollToBottom();
           const meta = lastAltRenderMetaRef.current;
           if (meta && meta.rows === term.rows && meta.cols === term.cols) {
             const vp = stitcher.renderViewport({
@@ -2773,14 +2781,25 @@ export function SinglePaneTerminalView({
               rowsAbove: vp.edgePrefetch.rowsAboveViewport,
               rowsBelow: vp.edgePrefetch.rowsBelowViewport,
             };
+            const atLive = vp.isAtLiveBottom;
+            const unseen = vp.hasUnseenOutput;
+            setIsAtBottom((prev) => (prev === atLive ? prev : atLive));
+            setHasUnseenOutput((prev) => (prev === unseen ? prev : unseen));
             paintStitchedAltViewport(0);
           } else {
             renderFrameToXterm(frame);
           }
         }
+        if (term.buffer.active.viewportY !== term.buffer.active.baseY) {
+          term.scrollToBottom();
+        }
+        stickToBottomRef.current = true;
+        return;
       }
-      term.scrollToBottom();
-      if (!stickToBottomRef.current || wasAltScrolled) {
+      if (term.buffer.active.viewportY !== term.buffer.active.baseY) {
+        term.scrollToBottom();
+      }
+      if (!stickToBottomRef.current) {
         stickToBottomRef.current = true;
         setIsAtBottom(true);
         setHasUnseenOutput(false);
