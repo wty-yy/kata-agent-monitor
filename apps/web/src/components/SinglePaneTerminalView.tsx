@@ -133,7 +133,8 @@ const MIN_CELL_RATIO = 0.52;
 const MAX_CELL_RATIO = 0.72;
 const DEFAULT_LINE_HEIGHT = 1.22;
 const DESKTOP_MIN_LINE_HEIGHT = 1.04;
-const DESKTOP_VERTICAL_CHROME_PX = 24; // 20px .xterm vertical padding + 4px subpixel safety cushion
+const DESKTOP_VERTICAL_CHROME_PX = 6; // 5px .xterm vertical padding (3px top + 2px bottom) + 1px subpixel safety cushion
+const DESKTOP_SCROLLBAR_CHROME_PX = 6; // net horizontal clearance for 8px webkit scrollbar in normal-buffer scrollback
 const MOBILE_SLICE_MIN_LINE_HEIGHT = 1.12;
 const MOBILE_SLICE_MAX_LINE_HEIGHT = 1.34;
 const MOBILE_EXACT_FIT_CHROME_PX = 9; // 8px (.xterm padding 4px top + 4px bottom) + 1px subpixel guard
@@ -141,10 +142,10 @@ const DEFAULT_CHAR_HEIGHT_RATIO = 1.18;
 const MIN_CHAR_HEIGHT_RATIO = 1.0;
 const MAX_CHAR_HEIGHT_RATIO = 1.48;
 const AUTO_FIT_MIN_FONT_SIZE = 6;
-const AUTO_FIT_CHROME_PX = 46; // 28px .xterm padding + 12px scrollbar + 6px crisp margin
+const AUTO_FIT_CHROME_PX = 13; // 12px .xterm horizontal padding (6px left + 6px right) + 1px crisp subpixel guard
 const MOBILE_WRAP_CHROME_PX = 18; // 12-16px mobile .xterm horizontal padding + 2-6px crisp right margin
-const PREFERRED_CONTENT_CHROME_PX = 62;
-const RIGHT_EDGE_GUARD_PX = 32;
+const PREFERRED_CONTENT_CHROME_PX = 24;
+const RIGHT_EDGE_GUARD_PX = 4;
 const MOBILE_RIGHT_EDGE_GUARD_PX = 14;
 const MIN_DESKTOP_WRAP_COLS = 30;
 const MIN_MOBILE_WRAP_COLS = 24;
@@ -324,14 +325,17 @@ function computeAutoFitFontSize(
   prefFontSize: number,
   hostClientWidth: number,
   cellRatio: number,
+  reserveScrollbar = false,
 ): number {
   if (frameWidth <= 0 || hostClientWidth <= 0) return prefFontSize;
-  const innerCanvasPx = Math.max(120, hostClientWidth - AUTO_FIT_CHROME_PX);
+  const chromePx =
+    AUTO_FIT_CHROME_PX + (reserveScrollbar ? DESKTOP_SCROLLBAR_CHROME_PX : 0);
+  const innerCanvasPx = Math.max(120, hostClientWidth - chromePx);
   const neededAtPref = frameWidth * prefFontSize * cellRatio;
   if (neededAtPref <= innerCanvasPx) {
     return prefFontSize;
   }
-  const rawFit = (innerCanvasPx - 4) / (frameWidth * cellRatio);
+  const rawFit = (innerCanvasPx - 1) / (frameWidth * cellRatio);
   const stepped = Math.floor(rawFit * 2) / 2;
   return Math.max(AUTO_FIT_MIN_FONT_SIZE, Math.min(prefFontSize, stepped));
 }
@@ -346,7 +350,13 @@ function computeDesktopAutoFit(
   cellRatio: number,
   charHeightRatio: number,
 ): { fontSize: number; lineHeight: number } {
-  const widthFont = computeAutoFitFontSize(frameWidth, prefFontSize, hostClientWidth, cellRatio);
+  const widthFont = computeAutoFitFontSize(
+    frameWidth,
+    prefFontSize,
+    hostClientWidth,
+    cellRatio,
+    !alternateOn,
+  );
   if (!alternateOn || frameHeight <= 0 || hostClientHeight < 180) {
     return { fontSize: widthFont, lineHeight: DEFAULT_LINE_HEIGHT };
   }
@@ -388,13 +398,16 @@ function computeViewportFitCols(
   fontSize: number,
   cellRatio: number,
   isMobileLayout = false,
+  reserveScrollbar = false,
 ): number {
   if (hostClientWidth <= 0 || fontSize <= 0) return 80;
-  const chromePx = isMobileLayout ? MOBILE_WRAP_CHROME_PX : AUTO_FIT_CHROME_PX;
+  const chromePx = isMobileLayout
+    ? MOBILE_WRAP_CHROME_PX
+    : AUTO_FIT_CHROME_PX + (reserveScrollbar ? DESKTOP_SCROLLBAR_CHROME_PX : 0);
   const minCols = isMobileLayout ? MIN_MOBILE_WRAP_COLS : MIN_DESKTOP_WRAP_COLS;
   const innerCanvasPx = Math.max(120, hostClientWidth - chromePx);
   const estCellW = Math.max(2.5, fontSize * cellRatio);
-  return Math.max(minCols, Math.floor((innerCanvasPx - (isMobileLayout ? 2 : 4)) / estCellW));
+  return Math.max(minCols, Math.floor((innerCanvasPx - (isMobileLayout ? 2 : 0)) / estCellW));
 }
 
 function splitCaptureLines(ansi: string): string[] {
@@ -463,8 +476,8 @@ function computeMaxFitRowsForHost(
     ? (parseFloat(xtermCs.paddingTop) || 0) + (parseFloat(xtermCs.paddingBottom) || 0)
     : isMobileLayout
       ? 8
-      : 20;
-  const safetyPx = isMobileLayout ? 1 : 2;
+      : 5;
+  const safetyPx = 1;
   const availH = hostEl.clientHeight - xtermPadY - safetyPx;
   if (availH <= 0) return null;
 
@@ -1217,7 +1230,10 @@ export function SinglePaneTerminalView({
               let safeProposedCols = proposed.cols;
               if (hostEl && hostEl.clientWidth > 0) {
                 const estCellW = Math.max(2.5, actualApplied * cellRatioRef.current);
-                const maxSafeCols = Math.floor((hostEl.clientWidth - 36) / estCellW);
+                const safeChromePx = disableAutoShrinkRef.current
+                  ? MOBILE_WRAP_CHROME_PX
+                  : AUTO_FIT_CHROME_PX + (frame.alternateOn ? 0 : DESKTOP_SCROLLBAR_CHROME_PX);
+                const maxSafeCols = Math.floor((hostEl.clientWidth - safeChromePx) / estCellW);
                 if (maxSafeCols >= frame.width) {
                   safeProposedCols = Math.min(safeProposedCols, maxSafeCols);
                 }
@@ -1556,28 +1572,42 @@ export function SinglePaneTerminalView({
         !clipboardCtrlRef.current?.isPointerSelecting();
       const isMobileLayout = disableAutoShrinkRef.current;
       const isMobileWrapActive = isMobileLayout && mobileWrapRef.current;
-      const rightEdgeGuardPx = isMobileLayout ? MOBILE_RIGHT_EDGE_GUARD_PX : RIGHT_EDGE_GUARD_PX;
-      const rightMarginGuardPx = isMobileLayout ? 4 : 14;
-      const maxAllowedScreenWidth = Math.max(120, hostEl.clientWidth - rightEdgeGuardPx);
+      const xtermElNow = hostEl.querySelector('.xterm') as HTMLElement | null;
+      const xtermCsNow = xtermElNow ? window.getComputedStyle(xtermElNow) : null;
+      const xtermPadXNow = xtermCsNow
+        ? (parseFloat(xtermCsNow.paddingLeft) || 0) + (parseFloat(xtermCsNow.paddingRight) || 0)
+        : 12;
+      const xtermPadYNow = xtermCsNow
+        ? (parseFloat(xtermCsNow.paddingTop) || 0) + (parseFloat(xtermCsNow.paddingBottom) || 0)
+        : isMobileLayout
+          ? 8
+          : 5;
+      const desktopScrollbarReservePx =
+        !isMobileLayout && (!frame.alternateOn || term.buffer.active.baseY > 0)
+          ? DESKTOP_SCROLLBAR_CHROME_PX
+          : 0;
+      const rightMarginGuardPx = isMobileLayout
+        ? 4
+        : Math.max(RIGHT_EDGE_GUARD_PX, desktopScrollbarReservePx > 0 ? desktopScrollbarReservePx + 2 : 0);
+      const maxAllowedScreenWidth = Math.max(
+        120,
+        isMobileLayout
+          ? hostEl.clientWidth - MOBILE_RIGHT_EDGE_GUARD_PX
+          : hostEl.clientWidth - xtermPadXNow - desktopScrollbarReservePx - 1,
+      );
       const renderedCols = activeWrapColsRef.current ?? frame.width;
       const contentWidthPx = renderedCols * cellW;
       const overflowsRight =
         contentWidthPx > maxAllowedScreenWidth + 0.5 ||
         (term.cols <= renderedCols && screenRect.width > maxAllowedScreenWidth + 0.5) ||
-        (hostRect.width > 0 && screenRect.right > hostRect.right - rightMarginGuardPx + 0.5);
-      const xtermElNow = hostEl.querySelector('.xterm') as HTMLElement | null;
-      const xtermCsNow = xtermElNow ? window.getComputedStyle(xtermElNow) : null;
-      const xtermPadYNow = xtermCsNow
-        ? (parseFloat(xtermCsNow.paddingTop) || 0) + (parseFloat(xtermCsNow.paddingBottom) || 0)
-        : isMobileLayout
-          ? 8
-          : 20;
+        (hostRect.width > 0 && screenRect.right > hostRect.right - rightMarginGuardPx + 0.5) ||
+        (!isMobileLayout && hostEl.scrollWidth > hostEl.clientWidth + 1);
       const rowsContainerNow = hostEl.querySelector('.xterm-rows');
       const lastRowElNow = rowsContainerNow?.lastElementChild as HTMLElement | null;
       const lastRowRectNow = lastRowElNow?.getBoundingClientRect() ?? null;
       const desktopAvailScreenH = Math.max(
         80,
-        hostEl.clientHeight - Math.max(xtermPadYNow + 2, DESKTOP_VERTICAL_CHROME_PX),
+        hostEl.clientHeight - Math.max(xtermPadYNow + 1, DESKTOP_VERTICAL_CHROME_PX),
       );
       const clipsBottomDomDesktop =
         !isMobileLayout &&
@@ -1706,7 +1736,7 @@ export function SinglePaneTerminalView({
               : measuredCellH >= 4
                 ? measuredCellH
                 : estCellH;
-          const exactAvailH = Math.max(40, hostEl.clientHeight - xtermPadYNow - 2);
+          const exactAvailH = Math.max(40, hostEl.clientHeight - xtermPadYNow - 1);
           const fitRowsByDom = Math.max(5, Math.floor(exactAvailH / Math.max(4, actualRowH)));
           const candidateRows =
             term.rows > 5 && (fitRowsByDom >= term.rows ? term.buffer.active.baseY === 0 : true)
@@ -1792,6 +1822,7 @@ export function SinglePaneTerminalView({
             prefFontSize,
             hostEl.clientWidth,
             cellRatioRef.current,
+            !frame.alternateOn,
           );
           if (appliedSize < widthOnlyFont - 0.1 || appliedLh < DEFAULT_LINE_HEIGHT - 0.02) {
             const unconstrainedRowH = Math.max(
@@ -1803,7 +1834,7 @@ export function SinglePaneTerminalView({
         }
         const toolbarH = toolbarRef.current?.offsetHeight ?? 33;
         const xtermPadY = xtermPadYNow;
-        const snugHeightPx = toolbarH + Math.ceil(fullRowsHeight) + Math.ceil(xtermPadY) + 6;
+        const snugHeightPx = toolbarH + Math.ceil(fullRowsHeight) + Math.ceil(xtermPadY) + 4;
         const prev = lastReportedSizeRef.current;
         const changed =
           !prev ||
@@ -2026,6 +2057,7 @@ export function SinglePaneTerminalView({
           nextFontSize,
           cellRatioRef.current,
           disableAutoShrinkRef.current,
+          !frame.alternateOn,
         );
         const wLock = lockedWrapColsRef.current;
         if (
@@ -5480,6 +5512,7 @@ export function SinglePaneTerminalView({
                 targetResizeFont,
                 hostEl.clientWidth,
                 cellRatioRef.current,
+                !frame.alternateOn,
               );
           const nextLineHeight =
             disableAutoShrinkRef.current && hostEl.clientHeight >= 120
@@ -5499,6 +5532,7 @@ export function SinglePaneTerminalView({
                   nextFontSize,
                   cellRatioRef.current,
                   disableAutoShrinkRef.current,
+                  !frame.alternateOn,
                 )
               : null;
           applyFontAndResize(
@@ -5785,6 +5819,7 @@ export function SinglePaneTerminalView({
             targetSyncFont,
             hostEl.clientWidth,
             cellRatioRef.current,
+            !frame.alternateOn,
           );
       const shouldSyncWrap =
         (!disableAutoShrink && !shouldAutoFitWidth) || (disableAutoShrink && mobileWrap);
@@ -5795,6 +5830,7 @@ export function SinglePaneTerminalView({
               nextFontSize,
               cellRatioRef.current,
               disableAutoShrink,
+              !frame.alternateOn,
             )
           : null;
       applyFontAndResize(
@@ -5860,6 +5896,7 @@ export function SinglePaneTerminalView({
               targetFsFont,
               hostEl.clientWidth,
               cellRatioRef.current,
+              !frame.alternateOn,
             );
         const shouldFsWrap =
           (!disableAutoShrinkRef.current && !shouldAutoFitWidthRef.current) ||
@@ -5871,6 +5908,7 @@ export function SinglePaneTerminalView({
                 nextFontSize,
                 cellRatioRef.current,
                 disableAutoShrinkRef.current,
+                !frame.alternateOn,
               )
             : null;
         applyFontAndResize(
@@ -5937,7 +5975,7 @@ export function SinglePaneTerminalView({
       >
         <div
           className={clsx(
-            'flex items-center justify-between gap-1.5 px-2 sm:h-8 sm:gap-2 sm:px-3.5',
+            'flex items-center justify-between gap-1.5 px-2 sm:h-8 sm:gap-2 sm:px-3',
             isFullscreen ? 'h-8' : 'h-9',
           )}
         >

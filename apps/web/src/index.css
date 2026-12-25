@@ -307,7 +307,7 @@
 .am-xterm-host .xterm {
   height: 100%;
   width: 100%;
-  padding: 10px 14px;
+  padding: 3px 6px 2px 6px;
 }
 
 /* Disable Chrome's contextual CJK punctuation half-width compression (chws / text-spacing-trim).

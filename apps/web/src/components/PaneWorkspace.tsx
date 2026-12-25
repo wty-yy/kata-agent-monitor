@@ -412,11 +412,11 @@ export function PaneWorkspace({
     const availH = Math.max(460, wellH || window.innerHeight - 140);
     const cols = Math.max(
       100,
-      Math.min(220, Math.floor((availW - 56) / Math.max(5.5, prefFont * 0.62))),
+      Math.min(220, Math.floor((availW - 20) / Math.max(5.5, prefFont * 0.62))),
     );
     const rows = Math.max(
       28,
-      Math.min(64, Math.floor((availH - 72) / Math.max(12, prefFont * 1.18 * 1.22))),
+      Math.min(64, Math.floor((availH - 46) / Math.max(12, prefFont * 1.18 * 1.22))),
     );
     return { cols, rows };
   }, []);
@@ -1419,7 +1419,7 @@ export function PaneWorkspace({
   // optional user drag override in `am-side-reader-width-v1` respects minimum terminal width & MIN_SIDE_READER_PX.
   const effectivePrefFontSize = fontAutoFit ? getDefaultTerminalFontSize(isMobile) : fontSize;
   const estimatedTermWidthPx =
-    Math.ceil(Math.max(40, pane.width || 100) * effectivePrefFontSize * 0.63) + 62;
+    Math.ceil(Math.max(40, pane.width || 100) * effectivePrefFontSize * 0.63) + 24;
   const contentTermWidthPx = measuredSize?.widthPx ?? estimatedTermWidthPx;
   const hasSideReaderContent = hasReply || (hasGoalInfo && !showBottomGoalCard);
   const availableSlackPx = wellWidth > 0 ? wellWidth - contentTermWidthPx - SIDE_SPLITTER_PX : 0;
@@ -2428,7 +2428,7 @@ export function PaneWorkspace({
       ) : (
       <div
         ref={wellRef}
-        className="flex min-h-0 flex-1 bg-[var(--bg-inset)] p-1 sm:p-2.5"
+        className="flex min-h-0 flex-1 bg-[var(--bg-inset)] p-0"
       >
         {/* Left Column Stack: Terminal Box + Optional Bottom Goal/Sibling Dock */}
         <div
@@ -2438,7 +2438,7 @@ export function PaneWorkspace({
               : undefined
           }
           className={clsx(
-            'flex min-h-0 flex-col gap-2.5',
+            'flex min-h-0 flex-col',
             !resizingSideReader && 'transition-[width] duration-150 ease-out',
             !isFullscreen && terminalDockedWidthPx !== null ? 'shrink-0' : 'min-w-0 flex-1',
           )}
@@ -2464,11 +2464,14 @@ export function PaneWorkspace({
               isFullscreen
                 ? 'fixed inset-x-0 top-0 z-[45] h-[100dvh] w-screen rounded-none border-0'
                 : clsx(
-                    'rounded-lg border',
+                    'rounded-none',
                     terminalSnugHeightPx !== null ? 'shrink-0' : 'flex-1',
-                    terminalTheme === 'dark'
-                      ? 'border-[#2b3441] shadow-[0_2px_10px_rgba(0,0,0,0.24)]'
-                      : 'border-[var(--border-panel)] shadow-xs',
+                    showSideReader && 'border-r',
+                    terminalSnugHeightPx !== null && 'border-b',
+                    (showSideReader || terminalSnugHeightPx !== null) &&
+                      (terminalTheme === 'dark'
+                        ? 'border-[#2b3441]'
+                        : 'border-[var(--border-panel)]'),
                   ),
             )}
           >
@@ -2529,7 +2532,7 @@ export function PaneWorkspace({
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: 6 }}
                 transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-                className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto"
+                className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-2.5"
               >
                 {showBottomGoalCard && goalProgress && (
                   <section
@@ -2708,7 +2711,7 @@ export function PaneWorkspace({
               animate={{ opacity: 1, x: 0 }}
               exit={{ opacity: 0, x: 14 }}
               transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-              className="flex min-h-0 min-w-[340px] flex-1 flex-col overflow-hidden rounded-lg border border-[var(--border-panel)] bg-[var(--bg-surface-1)] shadow-xs"
+              className="flex min-h-0 min-w-[340px] flex-1 flex-col overflow-hidden rounded-none border-l border-[var(--border-panel)] bg-[var(--bg-surface-1)]"
             >
               {/* Header Strip (h-8 aligns flush with Single-Pane Terminal toolbar) */}
               <div className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-header-strip)] px-3.5">
