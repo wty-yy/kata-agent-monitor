@@ -294,6 +294,8 @@ export interface PaneInfo {
   status: PaneActivityStatus;
   statusReason: string | null;
   unread: boolean;
+  /** True when the user asked a follow-up question inside an active monitoring/Goal/Swarm pane and received a completed reply that has not yet been read. */
+  monitoringReplyUnread?: boolean;
   pinned: boolean;
   lastCompletedAt: number | null;
   lastActivityAt: number;

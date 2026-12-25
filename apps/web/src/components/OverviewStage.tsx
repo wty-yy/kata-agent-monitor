@@ -177,6 +177,16 @@ function isActivePane(p: PaneInfo): boolean {
   return p.status === 'running' || p.status === 'monitoring' || Boolean(p.goalProgress?.active);
 }
 
+function isDualMonitoringUnreadPane(p: PaneInfo): boolean {
+  return (
+    p.status !== 'running' &&
+    p.status !== 'needs_attention' &&
+    Boolean(p.unread) &&
+    Boolean(p.monitoringReplyUnread) &&
+    (p.status === 'monitoring' || Boolean(p.goalProgress?.active))
+  );
+}
+
 function resolveCardContext(
   pane: PaneInfo,
   isAttention: boolean,
@@ -596,27 +606,40 @@ function OverviewPaneCard({
   const { locale, t } = useI18n();
   const title = getPaneDisplayTitle(pane, locale);
   const activePane = isActivePane(pane);
-  const effectiveUnread = activePane || mutedArchived ? false : pane.unread;
+  const dualMonitoringUnread = !mutedArchived && isDualMonitoringUnreadPane(pane);
+  const effectiveUnread = mutedArchived
+    ? false
+    : dualMonitoringUnread
+      ? true
+      : activePane
+        ? false
+        : pane.unread;
   const isAttentionVariant = variant === 'attention';
   const isRunningVariant = variant === 'running';
   const isMonitoringVariant = variant === 'monitoring';
   const isUnreadVariant = variant === 'unread';
 
   const ts =
-    isRunningVariant || isMonitoringVariant || isAttentionVariant || activePane
-      ? pane.lastPromptAt ?? pane.lastActivityAt
-      : getCompletedTimestamp(pane);
+    isUnreadVariant || dualMonitoringUnread
+      ? getCompletedTimestamp(pane)
+      : isRunningVariant || isMonitoringVariant || isAttentionVariant || activePane
+        ? pane.lastPromptAt ?? pane.lastActivityAt
+        : getCompletedTimestamp(pane);
 
   const rawWindowName = showWindowName ? getInformativeWindowName(pane, title) : null;
   const windowName = rawWindowName ? localizeWindowName(rawWindowName, locale) : null;
-  const lampBucket =
-    isMonitoringVariant && pane.status !== 'monitoring' ? 'monitoring' : undefined;
+  const lampBucket = dualMonitoringUnread
+    ? 'monitoring'
+    : isMonitoringVariant && pane.status !== 'monitoring'
+      ? 'monitoring'
+      : undefined;
 
   return (
     <div
       role="button"
       tabIndex={0}
       data-archived-card={mutedArchived ? pane.key : undefined}
+      data-dual-status={dualMonitoringUnread ? 'monitoring-completed' : undefined}
       onClick={() => onSelect(pane.key)}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
@@ -628,25 +651,36 @@ function OverviewPaneCard({
         'am-card group flex min-w-0 cursor-pointer flex-col justify-between overflow-hidden text-left active:scale-[0.995]',
         mutedArchived && 'opacity-80 hover:opacity-100',
         isAttentionVariant && 'border-[var(--border-attention)]',
-        isUnreadVariant && 'border-[var(--border-completed)]',
+        dualMonitoringUnread && 'border-[var(--border-monitoring)] border-l-2 border-l-[var(--color-completed)]',
+        !dualMonitoringUnread && isUnreadVariant && 'border-[var(--border-completed)]',
         isRunningVariant && 'border-[var(--border-running)]/75',
-        isMonitoringVariant && 'border-[var(--border-monitoring)]/80',
+        !dualMonitoringUnread && isMonitoringVariant && 'border-[var(--border-monitoring)]/80',
       )}
     >
       <div className="min-w-0">
         {/* Distinct Card Header Strip */}
         <div
+          style={
+            dualMonitoringUnread
+              ? {
+                  background:
+                    'linear-gradient(90deg, var(--bg-completed-tint) 0%, var(--bg-monitoring-tint) 100%)',
+                }
+              : undefined
+          }
           className={clsx(
             'relative flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-2.5',
-            isAttentionVariant
-              ? 'bg-[var(--bg-attention-tint)]/55'
-              : isUnreadVariant
-                ? 'bg-[var(--bg-completed-tint)]/45'
-                : isRunningVariant
-                  ? 'bg-[var(--bg-running-tint)]/40'
-                  : isMonitoringVariant
-                    ? 'bg-[var(--bg-monitoring-tint)]/50'
-                    : 'bg-[var(--bg-header-strip)]',
+            dualMonitoringUnread
+              ? ''
+              : isAttentionVariant
+                ? 'bg-[var(--bg-attention-tint)]/55'
+                : isUnreadVariant
+                  ? 'bg-[var(--bg-completed-tint)]/45'
+                  : isRunningVariant
+                    ? 'bg-[var(--bg-running-tint)]/40'
+                    : isMonitoringVariant
+                      ? 'bg-[var(--bg-monitoring-tint)]/50'
+                      : 'bg-[var(--bg-header-strip)]',
           )}
         >
           <div className="flex min-w-0 items-center gap-2">
@@ -656,6 +690,7 @@ function OverviewPaneCard({
               <StatusLamp
                 status={pane.status}
                 unread={effectiveUnread}
+                monitoringReplyUnread={dualMonitoringUnread ? true : pane.monitoringReplyUnread}
                 pinned={pane.pinned}
                 bucket={lampBucket}
               />
@@ -698,6 +733,7 @@ function OverviewPaneCard({
               <StatusLamp
                 status={pane.status}
                 unread={effectiveUnread}
+                monitoringReplyUnread={dualMonitoringUnread ? true : pane.monitoringReplyUnread}
                 bucket={lampBucket}
                 showLabel
                 compact
@@ -964,13 +1000,13 @@ export function OverviewStage({
     };
   }, [activeOnlyPanes, attentionQueue]);
 
-  // Section 2: Unread Completed (never include actively running or monitoring panes)
+  // Section 2: Unread Completed (includes follow-up replies answered inside active monitoring/Goal/Swarm panes)
   const { unreadCompletedPanes, unreadKeys } = useMemo(() => {
     const list = activeOnlyPanes
       .filter(
         (p) =>
           !attentionKeys.has(p.key) &&
-          !isActivePane(p) &&
+          (!isActivePane(p) || isDualMonitoringUnreadPane(p)) &&
           p.unread &&
           p.status !== 'needs_attention',
       )
@@ -1072,6 +1108,9 @@ export function OverviewStage({
         group.runningCount += 1;
       } else if (pane.status === 'monitoring' || Boolean(pane.goalProgress?.active)) {
         group.monitoringCount += 1;
+        if (isDualMonitoringUnreadPane(pane)) {
+          group.unreadCount += 1;
+        }
       } else if (pane.unread) {
         group.unreadCount += 1;
       }
@@ -1676,6 +1715,7 @@ export function OverviewStage({
 
                       const title = getPaneDisplayTitle(pane, locale);
                       const isRunning = pane.status === 'running';
+                      const dualMonitoringUnread = isDualMonitoringUnreadPane(pane);
                       const goalLampBucket =
                         !isRunning && pane.status !== 'monitoring' ? 'monitoring' : undefined;
 
@@ -1684,6 +1724,7 @@ export function OverviewStage({
                           key={pane.key}
                           role="button"
                           tabIndex={0}
+                          data-dual-status={dualMonitoringUnread ? 'monitoring-completed' : undefined}
                           onClick={() => onSelectPane(pane.key)}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter' || e.key === ' ') {
@@ -1695,22 +1736,35 @@ export function OverviewStage({
                             'am-card group flex min-w-0 cursor-pointer flex-col justify-between overflow-hidden text-left active:scale-[0.995]',
                             isRunning
                               ? 'border-[var(--border-running)]/80'
-                              : 'border-[var(--border-monitoring)]',
+                              : dualMonitoringUnread
+                                ? 'border-[var(--border-monitoring)] border-l-2 border-l-[var(--color-completed)]'
+                                : 'border-[var(--border-monitoring)]',
                           )}
                         >
                           <div className="min-w-0">
                             <div
+                              style={
+                                dualMonitoringUnread
+                                  ? {
+                                      background:
+                                        'linear-gradient(90deg, var(--bg-completed-tint) 0%, var(--bg-monitoring-tint) 100%)',
+                                    }
+                                  : undefined
+                              }
                               className={clsx(
                                 'relative flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4 py-2.5',
-                                isRunning
-                                  ? 'bg-[var(--bg-running-tint)]/45'
-                                  : 'bg-[var(--bg-monitoring-tint)]/55',
+                                dualMonitoringUnread
+                                  ? ''
+                                  : isRunning
+                                    ? 'bg-[var(--bg-running-tint)]/45'
+                                    : 'bg-[var(--bg-monitoring-tint)]/55',
                               )}
                             >
                               <div className="flex min-w-0 items-center gap-2">
                                 <StatusLamp
                                   status={pane.status}
-                                  unread={false}
+                                  unread={dualMonitoringUnread}
+                                  monitoringReplyUnread={pane.monitoringReplyUnread}
                                   pinned={pane.pinned}
                                   bucket={goalLampBucket}
                                 />
@@ -1724,7 +1778,8 @@ export function OverviewStage({
                               <div className="flex shrink-0 items-center gap-2 tabular-nums">
                                 <StatusLamp
                                   status={pane.status}
-                                  unread={false}
+                                  unread={dualMonitoringUnread}
+                                  monitoringReplyUnread={pane.monitoringReplyUnread}
                                   bucket={goalLampBucket}
                                   showLabel
                                   compact

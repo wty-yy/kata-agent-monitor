@@ -165,6 +165,18 @@ function isPaneActivelyWorkingShared(pane: Pick<PaneInfo, 'status' | 'goalProgre
   );
 }
 
+function hasUnreadMonitoringReplyShared(
+  pane: Pick<PaneInfo, 'status' | 'unread' | 'monitoringReplyUnread' | 'goalProgress'>
+): boolean {
+  return (
+    pane.status !== 'running' &&
+    pane.status !== 'needs_attention' &&
+    Boolean(pane.unread) &&
+    Boolean(pane.monitoringReplyUnread) &&
+    (pane.status === 'monitoring' || Boolean(pane.goalProgress?.active))
+  );
+}
+
 function buildHostSessionTrees(
   hostId: string,
   panes: PaneInfo[],
@@ -247,7 +259,10 @@ function buildHostSessionTrees(
           continue;
         }
         activePaneCount++;
-        if (!isPaneActivelyWorkingShared(pane) && pane.status !== 'needs_attention' && pane.unread) {
+        if (
+          hasUnreadMonitoringReplyShared(pane) ||
+          (!isPaneActivelyWorkingShared(pane) && pane.status !== 'needs_attention' && pane.unread)
+        ) {
           unreadCount++;
         }
         if (pane.status === 'needs_attention') attentionCount++;

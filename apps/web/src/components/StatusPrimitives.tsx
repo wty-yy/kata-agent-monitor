@@ -48,6 +48,7 @@ export function HostStatusDot({
 export function StatusLamp({
   status,
   unread,
+  monitoringReplyUnread,
   pinned,
   bucket,
   showLabel = false,
@@ -55,6 +56,7 @@ export function StatusLamp({
 }: {
   status: PaneActivityStatus;
   unread?: boolean;
+  monitoringReplyUnread?: boolean;
   pinned?: boolean;
   bucket?: AttentionBucket;
   showLabel?: boolean;
@@ -62,17 +64,39 @@ export function StatusLamp({
 }) {
   const { locale } = useI18n();
   const isAttention = status === 'needs_attention' || bucket === 'needs_attention';
-  const isUnreadCompleted =
-    !isAttention && (bucket === 'unread_completed' || (unread && status !== 'running' && status !== 'monitoring'));
   const isRunning = !isAttention && status === 'running';
-  const isMonitoring = !isAttention && !isRunning && (status === 'monitoring' || bucket === 'monitoring');
+  const isDualMonitoringUnread =
+    !isAttention &&
+    !isRunning &&
+    Boolean(monitoringReplyUnread) &&
+    Boolean(unread) &&
+    (status === 'monitoring' || bucket === 'monitoring' || bucket === 'unread_completed');
+  const isUnreadCompleted =
+    !isAttention &&
+    !isDualMonitoringUnread &&
+    (bucket === 'unread_completed' || (unread && status !== 'running' && status !== 'monitoring'));
+  const isMonitoring =
+    !isAttention &&
+    !isRunning &&
+    !isDualMonitoringUnread &&
+    (status === 'monitoring' || bucket === 'monitoring');
   const isError = !isAttention && status === 'error';
 
-  const label = getStatusLabel(status, unread, locale);
+  const label = isDualMonitoringUnread
+    ? getStatusLabel('monitoring', true, locale, true)
+    : getStatusLabel(status, unread, locale, monitoringReplyUnread);
 
   const indicator = isAttention ? (
     <span className="relative flex h-2 w-2 shrink-0 items-center justify-center">
       <span className="h-2 w-2 rounded-full bg-[var(--color-attention)] am-pulse-attention" />
+    </span>
+  ) : isDualMonitoringUnread ? (
+    <span className="inline-flex shrink-0 items-center gap-1">
+      <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--color-completed)] shadow-[0_0_5px_var(--color-completed)]" />
+      <Radar
+        className="h-3 w-3 shrink-0 text-[var(--color-monitoring)] am-pulse-attention"
+        strokeWidth={2}
+      />
     </span>
   ) : isUnreadCompleted ? (
     <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--color-completed)]" />
@@ -96,7 +120,11 @@ export function StatusLamp({
 
   if (!showLabel) {
     return (
-      <span className="inline-flex items-center justify-center" title={label}>
+      <span
+        className="inline-flex items-center justify-center"
+        title={label}
+        data-dual-status={isDualMonitoringUnread ? 'monitoring-completed' : undefined}
+      >
         {indicator}
       </span>
     );
@@ -104,18 +132,31 @@ export function StatusLamp({
 
   const pillTone = isAttention
     ? 'bg-[var(--bg-attention-tint)] text-[var(--color-attention)] border-[var(--border-attention)]'
-    : isUnreadCompleted
-      ? 'bg-[var(--bg-completed-tint)] text-[var(--color-completed)] border-[var(--border-completed)]'
-      : isRunning
-        ? 'bg-[var(--bg-running-tint)] text-[var(--color-running)] border-[var(--border-running)]'
-        : isMonitoring
-          ? 'bg-[var(--bg-monitoring-tint)] text-[var(--color-monitoring)] border-[var(--border-monitoring)]'
-          : isError
-            ? 'bg-[var(--bg-error-tint)] text-[var(--color-error)] border-[var(--border-error)]'
-            : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] border-[var(--border-subtle)]';
+    : isDualMonitoringUnread
+      ? 'border-[var(--border-monitoring)] border-l-2 border-l-[var(--color-completed)] text-[var(--color-completed)]'
+      : isUnreadCompleted
+        ? 'bg-[var(--bg-completed-tint)] text-[var(--color-completed)] border-[var(--border-completed)]'
+        : isRunning
+          ? 'bg-[var(--bg-running-tint)] text-[var(--color-running)] border-[var(--border-running)]'
+          : isMonitoring
+            ? 'bg-[var(--bg-monitoring-tint)] text-[var(--color-monitoring)] border-[var(--border-monitoring)]'
+            : isError
+              ? 'bg-[var(--bg-error-tint)] text-[var(--color-error)] border-[var(--border-error)]'
+              : 'bg-[var(--bg-surface-2)] text-[var(--text-secondary)] border-[var(--border-subtle)]';
+
+  const dualLabelParts = isDualMonitoringUnread ? label.split(' · ') : null;
 
   return (
     <span
+      data-dual-status={isDualMonitoringUnread ? 'monitoring-completed' : undefined}
+      style={
+        isDualMonitoringUnread
+          ? {
+              background:
+                'linear-gradient(90deg, var(--bg-completed-tint) 0%, var(--bg-monitoring-tint) 100%)',
+            }
+          : undefined
+      }
       className={clsx(
         'inline-flex items-center gap-1.5 whitespace-nowrap rounded border font-medium tabular-nums',
         compact ? 'px-1.5 py-0.5 text-[11px] leading-none' : 'px-2 py-0.5 text-[11px] leading-4',
@@ -123,7 +164,15 @@ export function StatusLamp({
       )}
     >
       {indicator}
-      <span>{label}</span>
+      {dualLabelParts && dualLabelParts.length === 2 ? (
+        <span className="inline-flex items-center gap-1">
+          <span className="text-[var(--color-completed)]">{dualLabelParts[0]}</span>
+          <span className="text-[var(--text-muted)]">·</span>
+          <span className="text-[var(--color-monitoring)]">{dualLabelParts[1]}</span>
+        </span>
+      ) : (
+        <span>{label}</span>
+      )}
     </span>
   );
 }

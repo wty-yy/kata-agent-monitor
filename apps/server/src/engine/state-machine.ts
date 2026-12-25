@@ -62,6 +62,8 @@ export interface PaneRuntimeState {
   status: PaneActivityStatus;
   statusReason: string | null;
   unread: boolean;
+  /** True when a follow-up user question inside an active monitoring/Goal/Swarm pane received an unread reply. */
+  monitoringReplyUnread?: boolean;
   /**
    * Preserves an unread completion flag across transient post-completion `running`/`monitoring`
    * blips (e.g. a Swarm `monitor` worker waking up briefly after `[done]`). Restored only if
@@ -69,6 +71,21 @@ export interface PaneRuntimeState {
    * explicitly marked read or aborted by Esc.
    */
   savedUnreadBeforeActive?: boolean;
+  /**
+   * Preserves `monitoringReplyUnread` across routine background Swarm/cron wakeups
+   * (same prompt, NOT a new user question) so an unread follow-up reply badge is not lost.
+   */
+  savedMonitoringReplyUnread?: boolean;
+  /**
+   * Set to true when a new follow-up user prompt arrives inside an active monitoring/Goal/Swarm
+   * pane and is awaiting a completed reply before returning to monitoring.
+   */
+  pendingMonitoringReply?: boolean;
+  /**
+   * Signature of the latest prompt that already produced a reply in this pane,
+   * preventing routine Swarm/cron wakeups on the same prompt from re-emitting completion events.
+   */
+  lastAnsweredPromptSig?: string | null;
   pinned: boolean;
   customAlias: string | null;
   lastCompletedAt: number | null;
@@ -120,6 +137,47 @@ export function isPaneActivelyWorking(pane: {
     pane.status === 'monitoring' ||
     Boolean(pane.goalProgress?.active)
   );
+}
+
+export function hasUnreadMonitoringReply(pane: {
+  status: PaneActivityStatus;
+  unread?: boolean;
+  monitoringReplyUnread?: boolean;
+  goalProgress?: GoalProgress | null;
+}): boolean {
+  return (
+    pane.status !== 'running' &&
+    pane.status !== 'needs_attention' &&
+    Boolean(pane.unread) &&
+    Boolean(pane.monitoringReplyUnread) &&
+    (pane.status === 'monitoring' || Boolean(pane.goalProgress?.active))
+  );
+}
+
+function normalizePromptText(prompt: string | null | undefined): string {
+  return (prompt ?? '').trim().replace(/\s+/g, ' ');
+}
+
+function makePromptSignature(
+  prompt: string | null | undefined,
+  promptAt?: number | null
+): string | null {
+  const normalized = normalizePromptText(prompt);
+  const ts = normalizePositiveTimestamp(promptAt);
+  if (!normalized && ts === null) return null;
+  if (ts !== null) {
+    return `${ts}:${normalized}`;
+  }
+  return normalized;
+}
+
+function isFollowUpQuestionPrompt(prompt: string | null | undefined): boolean {
+  const normalized = normalizePromptText(prompt);
+  if (!normalized) return false;
+  if (/^\/(?:goal|swarm|schedule)(?:\b|\s|$)/i.test(normalized)) {
+    return false;
+  }
+  return true;
 }
 
 const RESIZE_REDRAW_GRACE_MS = 5500;
@@ -357,10 +415,31 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     const lastActivityAt =
       native?.isRunning || isMonitoring ? (realActivityAt || now) : realActivityAt;
 
+    const initialTerminalPrompt =
+      plainCapture !== null ? extractTerminalPromptAndProgress(plainCapture).latestPrompt : null;
+    const initialPromptCandidate =
+      native !== null ? (native.latestPrompt ?? initialTerminalPrompt) : initialTerminalPrompt;
+
     const nativeHasStatus =
       native !== null && typeof native.status === 'string' && native.status.length > 0;
     const initialInProgress = status === 'running' || status === 'monitoring';
-    if (initialInProgress) {
+    let monitoringReplyUnread = false;
+    if (status === 'monitoring') {
+      const canPreserveMonitoringReplyUnread =
+        Boolean(persisted?.unread) &&
+        persisted?.lastCompletedAt !== null &&
+        persisted?.lastCompletedAt !== undefined &&
+        native?.hasReplyForLatestPrompt === true &&
+        Boolean(native?.latestReply) &&
+        isFollowUpQuestionPrompt(initialPromptCandidate);
+      if (canPreserveMonitoringReplyUnread) {
+        unread = true;
+        monitoringReplyUnread = true;
+      } else {
+        unread = false;
+        if (persisted?.unread) shouldPersist = true;
+      }
+    } else if (status === 'running') {
       unread = false;
       if (persisted?.unread) shouldPersist = true;
     }
@@ -412,6 +491,10 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       lastPromptAt = realActivityAt || now;
     }
 
+    const initialAnsweredPromptSig = initialPromptProgress.hasReplyForLatestPrompt
+      ? makePromptSignature(initialPromptProgress.latestPrompt, lastPromptAt)
+      : null;
+
     const runtime: PaneRuntimeState = {
       lastHash: currentHash,
       lastWidth: raw.width,
@@ -426,14 +509,21 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       lastNativeStepCount:
         nativeHasStatus && typeof native.stepCount === 'number' ? native.stepCount : null,
       lastCompletedStepCount:
-        !initialInProgress && nativeHasStatus && typeof native.stepCount === 'number'
+        (!initialInProgress || monitoringReplyUnread) &&
+        nativeHasStatus &&
+        typeof native.stepCount === 'number'
           ? native.stepCount
           : null,
-      lastCompletedReplyHash: !initialInProgress ? computeReplyHash(latestReply) : null,
+      lastCompletedReplyHash:
+        !initialInProgress || monitoringReplyUnread ? computeReplyHash(latestReply) : null,
       status,
       statusReason,
       unread,
+      monitoringReplyUnread,
       savedUnreadBeforeActive: false,
+      savedMonitoringReplyUnread: false,
+      pendingMonitoringReply: false,
+      lastAnsweredPromptSig: initialAnsweredPromptSig,
       pinned,
       customAlias,
       lastCompletedAt,
@@ -554,17 +644,89 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       ? tmuxAttention
       : { waiting: false, hint: null };
 
+  const incomingTerminalContext =
+    plainCapture !== null
+      ? extractTerminalPromptAndProgress(plainCapture)
+      : { latestPrompt: null, currentProgress: null };
+  const prevPromptText = conversationChanged ? null : prev.latestPrompt;
+  const nextPrompt: string | null =
+    native !== null
+      ? (native.latestPrompt ?? incomingTerminalContext.latestPrompt ?? prevPromptText)
+      : nativeTemporarilyUnavailable
+        ? (prevPromptText ?? incomingTerminalContext.latestPrompt ?? null)
+        : (incomingTerminalContext.latestPrompt ?? prevPromptText);
+
+  const nativePromptAt = normalizePositiveTimestamp(native?.lastPromptAtMs);
+  const prevPromptAt = conversationChanged ? null : prev.lastPromptAt;
+  const promptTextChanged =
+    normalizePromptText(nextPrompt) !== '' &&
+    normalizePromptText(nextPrompt) !== normalizePromptText(prevPromptText);
+  const effectiveCurrentPromptAt =
+    nativePromptAt ?? (promptTextChanged ? now : prevPromptAt);
+  const currentPromptSig = makePromptSignature(nextPrompt, effectiveCurrentPromptAt);
+
+  const prevLastAnsweredPromptSig = conversationChanged ? null : (prev.lastAnsweredPromptSig ?? null);
+  const incomingHasReply =
+    native !== null && typeof native.hasReplyForLatestPrompt === 'boolean'
+      ? native.hasReplyForLatestPrompt
+      : native !== null
+        ? !(nativeRunning && (!native.latestReply && !prev.latestReply)) &&
+          Boolean(native.latestReply ?? prev.latestReply)
+        : nativeTemporarilyUnavailable
+          ? prev.hasReplyForLatestPrompt
+          : !nativeRunning &&
+            !outputChanged &&
+            Boolean(
+              prev.latestReply ||
+                (plainCapture !== null ? extractTerminalReply(plainCapture, turnStartPlain, now) : null)
+            );
+
+  const wasInMonitoringContext =
+    !conversationChanged &&
+    (prev.status === 'monitoring' ||
+      Boolean(prev.goalProgress?.active) ||
+      Boolean(prev.pendingMonitoringReply));
+
+  const hasAuthoritativeSamePromptTimestamp =
+    nativePromptAt !== null &&
+    prevLastAnsweredPromptSig !== null &&
+    currentPromptSig !== null &&
+    currentPromptSig === prevLastAnsweredPromptSig;
+
+  const promptSigChanged =
+    currentPromptSig !== null && currentPromptSig !== prevLastAnsweredPromptSig;
+
+  const hasReplyDroppedToFalse =
+    !hasAuthoritativeSamePromptTimestamp &&
+    !conversationChanged &&
+    prev.hasReplyForLatestPrompt === true &&
+    incomingHasReply === false;
+
+  const isNewUserPrompt = promptSigChanged || hasReplyDroppedToFalse;
+  const isFollowUpPrompt = isFollowUpQuestionPrompt(nextPrompt);
+
   let status: PaneActivityStatus = prev.status;
   let statusReason: string | null = prev.statusReason;
   let unread = prev.unread;
+  let monitoringReplyUnread = conversationChanged ? false : Boolean(prev.monitoringReplyUnread);
   let savedUnreadBeforeActive = conversationChanged ? false : Boolean(prev.savedUnreadBeforeActive);
+  let savedMonitoringReplyUnread = conversationChanged
+    ? false
+    : Boolean(prev.savedMonitoringReplyUnread);
+  let pendingMonitoringReply = conversationChanged ? false : Boolean(prev.pendingMonitoringReply);
+  let nextAnsweredPromptSig = prevLastAnsweredPromptSig;
+  let shouldRecordAnsweredPromptSig = false;
   let lastCompletedAt = prev.lastCompletedAt;
   let nextCompletedStepCount = prevCompletedStepCount;
   let nextCompletedReplyHash = prevCompletedReplyHash;
   let emittedEvent: 'needs_attention' | 'completed' | 'running' | null = null;
   let justCompleted = false;
 
-  const checkCompletionDedup = (): { duplicate: boolean; replyHash: string | null } => {
+  const checkCompletionDedup = (): {
+    duplicate: boolean;
+    replyHash: string | null;
+    candidateReply: LatestReplySummary | null;
+  } => {
     const candidateReply =
       native?.latestReply ??
       (plainCapture !== null ? extractTerminalReply(plainCapture, turnStartPlain, now) : null) ??
@@ -578,17 +740,30 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       ? !stepAdvanced && !replyChanged
       : prevCompletedReplyHash !== null && replyHash === prevCompletedReplyHash;
 
-    return { duplicate, replyHash };
+    return { duplicate, replyHash, candidateReply };
   };
 
   if (raw.dead) {
     status = 'error';
     statusReason = 'Pane exited';
     hadOutputChangeSinceIdle = false;
+    monitoringReplyUnread = false;
     savedUnreadBeforeActive = false;
+    savedMonitoringReplyUnread = false;
+    pendingMonitoringReply = false;
   } else if (effectiveAttention.waiting) {
     status = 'needs_attention';
     statusReason = effectiveAttention.hint;
+    if (wasInMonitoringContext && isNewUserPrompt) {
+      savedMonitoringReplyUnread = false;
+      if (isFollowUpPrompt) {
+        pendingMonitoringReply = true;
+      }
+    } else {
+      savedMonitoringReplyUnread =
+        !conversationChanged && (Boolean(prev.monitoringReplyUnread) || savedMonitoringReplyUnread);
+    }
+    monitoringReplyUnread = false;
     if (prev.status !== 'needs_attention') {
       lastActivityAt = now;
       emittedEvent = 'needs_attention';
@@ -598,8 +773,19 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     statusReason = goalProgress?.currentStep
       ? `执行中：${goalProgress.currentStep}`
       : goalProgress?.phaseLabel ?? 'Agent running';
-    savedUnreadBeforeActive = !conversationChanged && (prev.unread || savedUnreadBeforeActive);
+    if (wasInMonitoringContext && isNewUserPrompt) {
+      savedMonitoringReplyUnread = false;
+      savedUnreadBeforeActive = false;
+      if (isFollowUpPrompt) {
+        pendingMonitoringReply = true;
+      }
+    } else {
+      savedUnreadBeforeActive = !conversationChanged && (prev.unread || savedUnreadBeforeActive);
+      savedMonitoringReplyUnread =
+        !conversationChanged && (Boolean(prev.monitoringReplyUnread) || savedMonitoringReplyUnread);
+    }
     unread = false;
+    monitoringReplyUnread = false;
     hadOutputChangeSinceIdle = true;
     lastActivityAt = now;
     if (prev.status !== 'running') {
@@ -607,17 +793,75 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     }
   } else if (isMonitoring) {
     // Active /goal, /schedule, Swarm, or background supervisory task — stay visibly monitoring
-    // instead of dropping to idle or spamming fake "completed" alerts between timer wakeups!
+    // instead of dropping to idle or spamming fake "completed" alerts between timer wakeups,
+    // while surfacing real follow-up user question replies with dual green+purple unread!
     status = 'monitoring';
     statusReason = goalProgress?.phaseLabel ?? '持续监督中';
-    savedUnreadBeforeActive = !conversationChanged && (prev.unread || savedUnreadBeforeActive);
-    unread = false;
     hadOutputChangeSinceIdle = false;
-    if (outputChanged || nativeTransitionedToIdle || nativeStepAdvancedWhileIdle) {
+
+    const dedup = checkCompletionDedup();
+    const hasMonitoringReply =
+      native !== null
+        ? native.hasReplyForLatestPrompt === true && Boolean(native.latestReply)
+        : Boolean(dedup.candidateReply);
+    const shouldEmitFollowUpReply =
+      (pendingMonitoringReply || (wasInMonitoringContext && isNewUserPrompt && isFollowUpPrompt)) &&
+      hasMonitoringReply &&
+      !dedup.duplicate;
+
+    if (shouldEmitFollowUpReply) {
+      unread = true;
+      monitoringReplyUnread = true;
+      savedUnreadBeforeActive = false;
+      savedMonitoringReplyUnread = false;
+      pendingMonitoringReply = false;
+      lastCompletedAt = now;
       lastActivityAt = now;
+      justCompleted = true;
+      emittedEvent = 'completed';
+      nextCompletedStepCount = currentNativeStepCount ?? prevCompletedStepCount;
+      nextCompletedReplyHash = dedup.replyHash ?? prevCompletedReplyHash;
+      shouldRecordAnsweredPromptSig = true;
+    } else if (
+      !conversationChanged &&
+      !isNewUserPrompt &&
+      (Boolean(prev.monitoringReplyUnread) || savedMonitoringReplyUnread)
+    ) {
+      // Preserve unread dual badge across routine Swarm/cron worker ticks until user reads it
+      unread = true;
+      monitoringReplyUnread = true;
+      savedMonitoringReplyUnread = false;
+      savedUnreadBeforeActive = false;
+      if (outputChanged || nativeTransitionedToIdle || nativeStepAdvancedWhileIdle) {
+        lastActivityAt = now;
+      }
+    } else {
+      if (wasInMonitoringContext && isNewUserPrompt) {
+        savedMonitoringReplyUnread = false;
+        if (isFollowUpPrompt && !hasMonitoringReply) {
+          pendingMonitoringReply = true;
+        } else {
+          pendingMonitoringReply = false;
+        }
+      } else if (hasMonitoringReply) {
+        pendingMonitoringReply = false;
+      }
+      savedUnreadBeforeActive = !conversationChanged && (prev.unread || savedUnreadBeforeActive);
+      savedMonitoringReplyUnread = false;
+      unread = false;
+      monitoringReplyUnread = false;
+      if (incomingHasReply || (!isFollowUpPrompt && currentPromptSig !== null)) {
+        shouldRecordAnsweredPromptSig = true;
+      }
+      if (outputChanged || nativeTransitionedToIdle || nativeStepAdvancedWhileIdle) {
+        lastActivityAt = now;
+      }
     }
   } else if (nativeTransitionedToIdle || nativeStepAdvancedWhileIdle || monitoringFinished) {
     hadOutputChangeSinceIdle = false;
+    monitoringReplyUnread = false;
+    savedMonitoringReplyUnread = false;
+    pendingMonitoringReply = false;
     const abortedWithoutReply =
       nativeTransitionedToIdle &&
       !monitoringFinished &&
@@ -647,6 +891,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       emittedEvent = 'completed';
       nextCompletedStepCount = currentNativeStepCount ?? prevCompletedStepCount;
       nextCompletedReplyHash = dedup.replyHash ?? prevCompletedReplyHash;
+      shouldRecordAnsweredPromptSig = true;
     } else {
       // Transient running/monitoring blip ended with identical stepCount & replyHash:
       // restore the unread completion badge if it was unread prior to the blip.
@@ -659,8 +904,19 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
   } else if (outputChanged) {
     status = 'running';
     statusReason = isAgent ? 'Streaming output' : 'Active output';
-    savedUnreadBeforeActive = !conversationChanged && (prev.unread || savedUnreadBeforeActive);
+    if (wasInMonitoringContext && isNewUserPrompt) {
+      savedMonitoringReplyUnread = false;
+      savedUnreadBeforeActive = false;
+      if (isFollowUpPrompt) {
+        pendingMonitoringReply = true;
+      }
+    } else {
+      savedUnreadBeforeActive = !conversationChanged && (prev.unread || savedUnreadBeforeActive);
+      savedMonitoringReplyUnread =
+        !conversationChanged && (Boolean(prev.monitoringReplyUnread) || savedMonitoringReplyUnread);
+    }
     unread = false;
+    monitoringReplyUnread = false;
     if (prev.status !== 'running') {
       emittedEvent = 'running';
     }
@@ -668,6 +924,9 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     const silenceMs = lastOutputChangeAt !== null ? now - lastOutputChangeAt : silenceThresholdMs;
     if (silenceMs >= silenceThresholdMs) {
       hadOutputChangeSinceIdle = false;
+      monitoringReplyUnread = false;
+      savedMonitoringReplyUnread = false;
+      pendingMonitoringReply = false;
       if (isAgent || prev.pinned) {
         const dedup = checkCompletionDedup();
         if (!dedup.duplicate) {
@@ -681,6 +940,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
           emittedEvent = 'completed';
           nextCompletedStepCount = currentNativeStepCount ?? prevCompletedStepCount;
           nextCompletedReplyHash = dedup.replyHash ?? prevCompletedReplyHash;
+          shouldRecordAnsweredPromptSig = true;
         } else {
           const shouldRestoreUnread = (unread || savedUnreadBeforeActive) && lastCompletedAt !== null;
           unread = shouldRestoreUnread;
@@ -696,20 +956,30 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     } else {
       status = 'running';
       unread = false;
+      monitoringReplyUnread = false;
     }
   } else if (prev.status === 'needs_attention') {
     // Attention prompt was cleared without triggering output change (e.g. prompt dismissed)
     status = unread && lastCompletedAt !== null ? 'completed' : 'idle';
     statusReason = status === 'completed' ? 'Completed' : null;
+    monitoringReplyUnread = false;
     savedUnreadBeforeActive = false;
+    savedMonitoringReplyUnread = false;
+    pendingMonitoringReply = false;
   } else if (unread && (prev.status === 'completed' || lastCompletedAt !== null)) {
     status = 'completed';
     statusReason = prev.statusReason ?? 'Completed';
+    monitoringReplyUnread = false;
     savedUnreadBeforeActive = false;
+    savedMonitoringReplyUnread = false;
+    pendingMonitoringReply = false;
   } else {
     status = 'idle';
     statusReason = null;
+    monitoringReplyUnread = false;
     savedUnreadBeforeActive = false;
+    savedMonitoringReplyUnread = false;
+    pendingMonitoringReply = false;
   }
 
   // Compute latestReply & enrichmentSource
@@ -762,8 +1032,6 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     conversationChanged,
   });
 
-  const nativePromptAt = normalizePositiveTimestamp(native?.lastPromptAtMs);
-  const prevPromptAt = conversationChanged ? null : prev.lastPromptAt;
   let lastPromptAt: number | null = nativePromptAt ?? prevPromptAt;
   if (nativePromptAt === null && !nativeTemporarilyUnavailable) {
     const promptChangedToNew =
@@ -778,6 +1046,13 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       (status === 'running' || status === 'monitoring' || status === 'needs_attention')
     ) {
       lastPromptAt = now;
+    }
+  }
+
+  if (shouldRecordAnsweredPromptSig) {
+    const sig = makePromptSignature(promptProgress.latestPrompt, lastPromptAt);
+    if (sig !== null) {
+      nextAnsweredPromptSig = sig;
     }
   }
 
@@ -798,7 +1073,11 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     status,
     statusReason,
     unread,
+    monitoringReplyUnread,
     savedUnreadBeforeActive,
+    savedMonitoringReplyUnread,
+    pendingMonitoringReply,
+    lastAnsweredPromptSig: nextAnsweredPromptSig,
     pinned: prev.pinned,
     customAlias: prev.customAlias,
     lastCompletedAt,
@@ -816,6 +1095,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
 
   const shouldPersist =
     runtime.unread !== prev.unread ||
+    Boolean(runtime.monitoringReplyUnread) !== Boolean(prev.monitoringReplyUnread) ||
     runtime.pinned !== prev.pinned ||
     runtime.customAlias !== prev.customAlias ||
     runtime.lastCompletedAt !== prev.lastCompletedAt ||
@@ -871,6 +1151,7 @@ export function buildPaneInfo(
     status: runtime.status,
     statusReason: runtime.statusReason,
     unread: runtime.unread,
+    ...(runtime.monitoringReplyUnread ? { monitoringReplyUnread: true } : {}),
     pinned: runtime.pinned,
     lastCompletedAt: runtime.lastCompletedAt,
     lastActivityAt: runtime.lastActivityAt,
@@ -908,6 +1189,9 @@ export function computeHostStats(panes: PaneInfo[]): HostStats {
       running++;
     } else if (pane.status === 'monitoring' || Boolean(pane.goalProgress?.active)) {
       monitoring++;
+      if (hasUnreadMonitoringReply(pane)) {
+        unreadCompleted++;
+      }
     } else if (
       !isPaneActivelyWorking(pane) &&
       pane.unread &&
@@ -1009,7 +1293,10 @@ export function buildSessionTrees(
           continue;
         }
         activePaneCount++;
-        if (!isPaneActivelyWorking(pane) && pane.status !== 'needs_attention' && pane.unread) {
+        if (
+          hasUnreadMonitoringReply(pane) ||
+          (!isPaneActivelyWorking(pane) && pane.status !== 'needs_attention' && pane.unread)
+        ) {
           unreadCount++;
         }
         if (pane.status === 'needs_attention') attentionCount++;
@@ -1137,9 +1424,10 @@ export function buildAttentionQueue(allPanes: PaneInfo[]): AttentionItem[] {
     if (pane.status === 'needs_attention') {
       bucket = 'needs_attention';
     } else if (
-      !isPaneActivelyWorking(pane) &&
-      pane.unread &&
-      (pane.status === 'completed' || pane.lastCompletedAt !== null)
+      hasUnreadMonitoringReply(pane) ||
+      (!isPaneActivelyWorking(pane) &&
+        pane.unread &&
+        (pane.status === 'completed' || pane.lastCompletedAt !== null))
     ) {
       bucket = 'unread_completed';
     } else if (pane.pinned) {

@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { HostInfo, HostTree, PaneInfo } from '@agent-monitor/shared';
+import {
+  applySnapshotDelta,
+  computeSnapshotDelta,
+  materializeSnapshot,
+  normalizeSnapshot,
+} from '@agent-monitor/shared';
 import type { RawTmuxPane } from '../drivers/types.js';
 import {
   assembleSnapshot,
@@ -7,6 +13,7 @@ import {
   buildSessionTrees,
   computeHostStats,
   evaluatePaneTransition,
+  hasUnreadMonitoringReply,
   isPaneActivelyWorking,
   type NativeEnrichmentSignal,
 } from '../engine/state-machine.js';
@@ -2036,5 +2043,702 @@ describe('State machine & priority queue', () => {
     expect(p3.pane.status).toBe('running');
     expect(p3.pane.lastActivityAt).toBe(25_000);
     expect(p3.pane.lastPromptAt).toBe(20_000);
+  });
+
+  it('surfaces follow-up user question replies inside an active monitoring/Swarm pane with dual green+purple monitoringReplyUnread', () => {
+    const raw = makeRawPane({ paneId: '%301', windowName: 'swarm-main' });
+    const convId = '33333333-4444-5555-6666-777777777777';
+    const activeSwarm = {
+      mode: 'swarm' as const,
+      active: true,
+      goalTitle: '重构雷达护罩 v28',
+      phaseLabel: 'Swarm 协作中 · 2/3 成员',
+      steps: [],
+      doneSteps: 0,
+      totalSteps: 0,
+      percent: null,
+      currentStep: null,
+      scheduleInfo: null,
+      swarmInfo: { title: 'v28', activeWorkers: 2, totalWorkers: 3, postCount: 14 },
+      updatedAt: 10_000,
+    };
+    const initialReply = {
+      format: 'markdown' as const,
+      preview: '已派发 3 个 worker 并行优化雷达护罩结构。',
+      fullText: '已派发 3 个 worker 并行优化雷达护罩结构。',
+      capturedAt: 10_000,
+    };
+    const followUpReply = {
+      format: 'markdown' as const,
+      preview: '4 cm 平底是指底面保留 4 cm 宽的平面支撑区，便于无支撑打印。',
+      fullText: '4 cm 平底是指底面保留 4 cm 宽的平面支撑区，便于无支撑打印。',
+      capturedAt: 30_000,
+    };
+
+    // Poll 1: active Swarm monitoring baseline
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'Waiting for swarm workers...\n> ',
+      native: {
+        conversationTitle: 'v28 Shroud',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 40,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '/swarm 并行优化 v28 护罩',
+        lastPromptAtMs: 9_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: initialReply,
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 10_000,
+    });
+    expect(p1.pane.status).toBe('monitoring');
+    expect(p1.pane.unread).toBe(false);
+    expect(p1.pane.monitoringReplyUnread).toBeUndefined();
+    expect(hasUnreadMonitoringReply(p1.pane)).toBe(false);
+
+    // Poll 2: user asks follow-up question while Swarm is active -> running
+    const p2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '> 4 cm 平底是什么意思\n⠋ Thinking...',
+      native: {
+        conversationTitle: 'v28 Shroud',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 41,
+        isRunning: true,
+        isMonitoring: false,
+        latestPrompt: '4 cm 平底是什么意思',
+        lastPromptAtMs: 20_000,
+        hasReplyForLatestPrompt: false,
+        latestReply: initialReply,
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 20_000,
+    });
+    expect(p2.pane.status).toBe('running');
+    expect(p2.pane.unread).toBe(false);
+    expect(p2.pane.monitoringReplyUnread).toBeUndefined();
+    expect(p2.runtime.pendingMonitoringReply).toBe(true);
+
+    // Poll 3: agent answers follow-up and returns to monitoring -> dual green+purple unread + completed event!
+    const p3 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '4 cm 平底是指底面保留 4 cm 宽的平面支撑区，便于无支撑打印。\n> ',
+      native: {
+        conversationTitle: 'v28 Shroud',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 43,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '4 cm 平底是什么意思',
+        lastPromptAtMs: 20_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: followUpReply,
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: p2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 30_000,
+    });
+    expect(p3.pane.status).toBe('monitoring');
+    expect(p3.pane.unread).toBe(true);
+    expect(p3.pane.monitoringReplyUnread).toBe(true);
+    expect(p3.pane.lastCompletedAt).toBe(30_000);
+    expect(p3.emittedEvent).toBe('completed');
+    expect(p3.shouldPersist).toBe(true);
+    expect(hasUnreadMonitoringReply(p3.pane)).toBe(true);
+
+    // Classified into unread_completed in attentionQueue, AND counted in BOTH unreadCompleted and monitoring!
+    const queue = buildAttentionQueue([p3.pane]);
+    expect(queue.map((q) => [q.paneKey, q.bucket])).toEqual([['local::%301', 'unread_completed']]);
+
+    const stats = computeHostStats([p3.pane]);
+    expect(stats.unreadCompleted).toBe(1);
+    expect(stats.monitoring).toBe(1);
+
+    const trees = buildSessionTrees([p3.pane], new Map([['$1', true]]), new Map([['@1', true]]));
+    expect(trees[0].unreadCount).toBe(1);
+    expect(trees[0].monitoringCount).toBe(1);
+    expect(trees[0].windows[0].unreadCount).toBe(1);
+    expect(trees[0].windows[0].monitoringCount).toBe(1);
+
+    // Snapshot-delta round-trip MUST preserve monitoringReplyUnread and dual unreadCount + monitoringCount parity!
+    const hostInfo: HostInfo = {
+      id: 'local',
+      name: '本机',
+      type: 'local',
+      enabled: true,
+      isLocal: true,
+      order: 0,
+      connectionState: 'connected',
+      lastSeenAt: 30_000,
+      latencyMs: 1,
+      errorMessage: null,
+      stats,
+    };
+    const snap1 = assembleSnapshot([{ host: hostInfo, sessions: buildSessionTrees([p1.pane], new Map([['$1', true]]), new Map([['@1', true]])) }], 10_000);
+    const snap3 = assembleSnapshot([{ host: hostInfo, sessions: trees }], 30_000);
+    const norm1 = normalizeSnapshot(snap1);
+    const norm3 = normalizeSnapshot(snap3);
+    const diff = computeSnapshotDelta(norm1, norm3, 2, 1);
+    expect(diff).not.toBeNull();
+    const applied = applySnapshotDelta(norm1, 1, diff!.delta);
+    expect(applied.ok).toBe(true);
+    if (applied.ok) {
+      const rematerialized = materializeSnapshot(applied.state);
+      const sess = rematerialized.trees[0].sessions[0];
+      expect(sess.unreadCount).toBe(1);
+      expect(sess.monitoringCount).toBe(1);
+      expect(sess.windows[0].unreadCount).toBe(1);
+      expect(sess.windows[0].monitoringCount).toBe(1);
+      expect(sess.windows[0].panes[0].monitoringReplyUnread).toBe(true);
+    }
+  });
+
+  it('catches fast follow-up replies answered between two polls (monitoring -> monitoring) without missing unread completion', () => {
+    const raw = makeRawPane({ paneId: '%302', windowName: 'fast-followup' });
+    const convId = '44444444-5555-6666-7777-888888888888';
+    const routineSchedule = {
+      mode: 'schedule' as const,
+      active: true,
+      goalTitle: '每小时巡检',
+      phaseLabel: '定时巡检 · 每 1h',
+      steps: [],
+      doneSteps: 0,
+      totalSteps: 0,
+      percent: null,
+      currentStep: null,
+      scheduleInfo: { kind: 'cron' as const, intervalText: '每 1h', prompt: null, nextWakeAt: null },
+      swarmInfo: null,
+      updatedAt: 10_000,
+    };
+
+    // Poll 1: sleeping routine schedule monitor
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'Scheduled check active.\n> ',
+      native: {
+        conversationTitle: 'Hourly Patrol',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 15,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '/schedule 每小时巡检一次',
+        lastPromptAtMs: 5_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: {
+          format: 'markdown',
+          preview: '已设置每小时巡检。',
+          fullText: '已设置每小时巡检。',
+          capturedAt: 5_500,
+        },
+        goalProgress: routineSchedule,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 10_000,
+    });
+    expect(p1.pane.status).toBe('monitoring');
+    expect(p1.pane.unread).toBe(false);
+    // Routine schedule sleeping without follow-up reply stays out of attentionQueue
+    expect(buildAttentionQueue([p1.pane])).toHaveLength(0);
+
+    // Poll 2: user asked a quick question and agent answered before next poll (monitoring -> monitoring)
+    const p2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '当前显存占用 14.2 GB。\n> ',
+      native: {
+        conversationTitle: 'Hourly Patrol',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 17,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '现在显存占用多少？',
+        lastPromptAtMs: 18_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: {
+          format: 'markdown',
+          preview: '当前显存占用 14.2 GB。',
+          fullText: '当前显存占用 14.2 GB。',
+          capturedAt: 19_000,
+        },
+        goalProgress: routineSchedule,
+        source: 'hybrid',
+      },
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 20_000,
+    });
+    expect(p2.pane.status).toBe('monitoring');
+    expect(p2.pane.unread).toBe(true);
+    expect(p2.pane.monitoringReplyUnread).toBe(true);
+    expect(p2.emittedEvent).toBe('completed');
+    // Even for a routine scheduled monitor, an explicit user follow-up reply surfaces in unread_completed!
+    expect(buildAttentionQueue([p2.pane]).map((q) => [q.paneKey, q.bucket])).toEqual([
+      ['local::%302', 'unread_completed'],
+    ]);
+  });
+
+  it('preserves unread monitoringReplyUnread across routine Swarm/cron wakeups on the same prompt and never re-emits completed after read', () => {
+    const raw = makeRawPane({ paneId: '%303', windowName: 'swarm-ticks' });
+    const convId = '55555555-6666-7777-8888-999999999999';
+    const activeSwarm = {
+      mode: 'swarm' as const,
+      active: true,
+      goalTitle: 'Swarm Task',
+      phaseLabel: 'Swarm 协作中 · 2/2 成员',
+      steps: [],
+      doneSteps: 0,
+      totalSteps: 0,
+      percent: null,
+      currentStep: null,
+      scheduleInfo: null,
+      swarmInfo: { title: 'Swarm Task', activeWorkers: 2, totalWorkers: 2, postCount: 10 },
+      updatedAt: 10_000,
+    };
+    const answerReply = {
+      format: 'markdown' as const,
+      preview: '平底宽度已调整为 4 cm。',
+      fullText: '平底宽度已调整为 4 cm。',
+      capturedAt: 20_000,
+    };
+
+    // Baseline monitoring -> fast follow-up reply completes
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '> ',
+      native: {
+        conversationTitle: 'Swarm Task',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 20,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '/swarm 启动任务',
+        lastPromptAtMs: 5_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: { format: 'markdown', preview: '已启动。', fullText: '已启动。', capturedAt: 6_000 },
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 10_000,
+    });
+
+    const p2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '平底宽度已调整为 4 cm。\n> ',
+      native: {
+        conversationTitle: 'Swarm Task',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 22,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '改成 4 cm 平底',
+        lastPromptAtMs: 18_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: answerReply,
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 20_000,
+    });
+    expect(p2.pane.monitoringReplyUnread).toBe(true);
+    expect(p2.emittedEvent).toBe('completed');
+
+    // Routine Swarm worker wakeup while still UNREAD (same prompt + same lastPromptAtMs) -> running
+    const p3 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'Reading board update...',
+      native: {
+        conversationTitle: 'Swarm Task',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 24,
+        isRunning: true,
+        isMonitoring: false,
+        latestPrompt: '改成 4 cm 平底',
+        lastPromptAtMs: 18_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: answerReply,
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: p2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 25_000,
+    });
+    expect(p3.pane.status).toBe('running');
+    expect(p3.pane.unread).toBe(false);
+    expect(p3.runtime.savedMonitoringReplyUnread).toBe(true);
+    expect(p3.runtime.pendingMonitoringReply).toBe(false);
+
+    // Coordinator parks back in monitoring -> MUST preserve monitoringReplyUnread=true with NO duplicate completed event!
+    const p4 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'Waiting on swarm...',
+      native: {
+        conversationTitle: 'Swarm Task',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 26,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '改成 4 cm 平底',
+        lastPromptAtMs: 18_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: answerReply,
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: p3.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 28_000,
+    });
+    expect(p4.pane.status).toBe('monitoring');
+    expect(p4.pane.unread).toBe(true);
+    expect(p4.pane.monitoringReplyUnread).toBe(true);
+    expect(p4.emittedEvent).toBeNull();
+
+    // User reads the pane (simulating monitor.setPaneRead(key, false))
+    const readRuntime = {
+      ...p4.runtime,
+      unread: false,
+      monitoringReplyUnread: false,
+      savedMonitoringReplyUnread: false,
+      lastReadAt: 30_000,
+    };
+
+    // Another routine Swarm wakeup on the SAME prompt after being read -> MUST NOT re-emit completed or re-set unread!
+    const p5 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'Worker 2 posted status...',
+      native: {
+        conversationTitle: 'Swarm Task',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 28,
+        isRunning: true,
+        isMonitoring: false,
+        latestPrompt: '改成 4 cm 平底',
+        lastPromptAtMs: 18_000,
+        hasReplyForLatestPrompt: false, // Even if a source forces false while running, identical lastPromptAtMs identifies routine wakeup
+        latestReply: answerReply,
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: readRuntime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 35_000,
+    });
+    expect(p5.pane.status).toBe('running');
+    expect(p5.runtime.pendingMonitoringReply).toBe(false);
+
+    const p6 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: 'Waiting on swarm...',
+      native: {
+        conversationTitle: 'Swarm Task',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 30,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '改成 4 cm 平底',
+        lastPromptAtMs: 18_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: {
+          format: 'markdown',
+          preview: '已收到 worker-2 进展，继续等待 worker-3。',
+          fullText: '已收到 worker-2 进展，继续等待 worker-3。',
+          capturedAt: 37_000,
+        },
+        goalProgress: activeSwarm,
+        source: 'hybrid',
+      },
+      prev: p5.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 38_000,
+    });
+    expect(p6.pane.status).toBe('monitoring');
+    expect(p6.pane.unread).toBe(false);
+    expect(p6.pane.monitoringReplyUnread).toBeUndefined();
+    expect(p6.emittedEvent).toBeNull();
+  });
+
+  it('does not false-trigger monitoringReplyUnread when launching /goal, /swarm, or /schedule and preserves real unread monitoring reply across restart hydration', () => {
+    const raw = makeRawPane({ paneId: '%304', windowName: 'goal-launch' });
+    const convId = '66666666-7777-8888-9999-000000000000';
+    const activeGoal = {
+      mode: 'goal' as const,
+      active: true,
+      goalTitle: '监督编译并验证',
+      phaseLabel: 'Goal 巡检 · 1/3 步',
+      steps: [{ title: '编译', status: 'done' as const }, { title: '测试', status: 'in_progress' as const }],
+      doneSteps: 1,
+      totalSteps: 2,
+      percent: 50,
+      currentStep: '测试',
+      scheduleInfo: { kind: 'timer' as const, intervalText: '每 2 分钟', prompt: null, nextWakeAt: null },
+      swarmInfo: null,
+      updatedAt: 10_000,
+    };
+
+    // Start from idle -> launch /goal -> running -> monitoring: MUST NOT trigger monitoringReplyUnread
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '> ',
+      native: {
+        conversationTitle: 'Goal Launch',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 5,
+        isRunning: false,
+        isMonitoring: false,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 5_000,
+    });
+
+    const p2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '> /goal 监督编译并验证\nWorking...',
+      native: {
+        conversationTitle: 'Goal Launch',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 7,
+        isRunning: true,
+        isMonitoring: false,
+        latestPrompt: '/goal 监督编译并验证',
+        lastPromptAtMs: 8_000,
+        hasReplyForLatestPrompt: false,
+        goalProgress: activeGoal,
+        source: 'hybrid',
+      },
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 8_000,
+    });
+
+    const p3 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '已启动 Goal 巡检。\n> ',
+      native: {
+        conversationTitle: 'Goal Launch',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 9,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '/goal 监督编译并验证',
+        lastPromptAtMs: 8_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: {
+          format: 'markdown',
+          preview: '已启动 Goal 巡检。',
+          fullText: '已启动 Goal 巡检。',
+          capturedAt: 10_000,
+        },
+        goalProgress: activeGoal,
+        source: 'hybrid',
+      },
+      prev: p2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 10_000,
+    });
+    expect(p3.pane.status).toBe('monitoring');
+    expect(p3.pane.unread).toBe(false);
+    expect(p3.pane.monitoringReplyUnread).toBeUndefined();
+    expect(p3.emittedEvent).toBeNull();
+
+    // Launching /swarm while already monitoring also does NOT false-trigger monitoringReplyUnread
+    const p4 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '已启动 Swarm 协作。\n> ',
+      native: {
+        conversationTitle: 'Goal Launch',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 12,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '/swarm 派发测试 worker',
+        lastPromptAtMs: 15_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: {
+          format: 'markdown',
+          preview: '已启动 Swarm 协作。',
+          fullText: '已启动 Swarm 协作。',
+          capturedAt: 16_000,
+        },
+        goalProgress: { ...activeGoal, mode: 'swarm' },
+        source: 'hybrid',
+      },
+      prev: p3.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 16_000,
+    });
+    expect(p4.pane.status).toBe('monitoring');
+    expect(p4.pane.unread).toBe(false);
+    expect(p4.pane.monitoringReplyUnread).toBeUndefined();
+    expect(p4.emittedEvent).toBeNull();
+
+    // Restart hydration: real unread monitoring follow-up reply survives restart!
+    const hydratedFollowUp = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: '构建耗时的瓶颈在测试并发。\n> ',
+      native: {
+        conversationTitle: 'Goal Launch',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 20,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '为什么这一步变慢了？',
+        lastPromptAtMs: 25_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: {
+          format: 'markdown',
+          preview: '构建耗时的瓶颈在测试并发。',
+          fullText: '构建耗时的瓶颈在测试并发。',
+          capturedAt: 26_000,
+        },
+        goalProgress: activeGoal,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: {
+        paneKey: 'local::%304',
+        unread: true,
+        pinned: false,
+        customAlias: null,
+        lastCompletedAt: 26_000,
+        lastReadAt: null,
+        latestReply: null,
+        updatedAt: 26_000,
+      },
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 30_000,
+    });
+    expect(hydratedFollowUp.pane.status).toBe('monitoring');
+    expect(hydratedFollowUp.pane.unread).toBe(true);
+    expect(hydratedFollowUp.pane.monitoringReplyUnread).toBe(true);
+    expect(hydratedFollowUp.emittedEvent).toBeNull();
   });
 });

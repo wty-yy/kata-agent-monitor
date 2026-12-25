@@ -60,6 +60,7 @@ export function getStatusLabel(
   status: PaneActivityStatus,
   unread?: boolean,
   locale: Locale = getCurrentLocale(),
+  monitoringReplyUnread?: boolean,
 ): string {
   switch (status) {
     case 'needs_attention':
@@ -69,6 +70,9 @@ export function getStatusLabel(
     case 'running':
       return translate(locale, 'status.running');
     case 'monitoring':
+      if (unread && monitoringReplyUnread) {
+        return translate(locale, 'status.monitoringUnread');
+      }
       return translate(locale, 'status.monitoring');
     case 'error':
       return translate(locale, 'status.error');
