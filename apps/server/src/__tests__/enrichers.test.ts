@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import { AgyEnricher, parseAgyTimestamp } from '../enrichment/agy-enricher.js';
+import { AgyEnricher, estimateCronMaxIntervalMs, parseAgyTimestamp } from '../enrichment/agy-enricher.js';
 import { detectAgent, extractConversationId } from '../enrichment/agent-detector.js';
 import { ClaudeCodexEnricher } from '../enrichment/claude-codex-enricher.js';
 import type { RawTmuxPane } from '../drivers/types.js';
@@ -1418,6 +1418,246 @@ describe('Native Agent Enrichers (Agy, Claude, Codex)', () => {
       expect(res!.goalProgress?.active).toBe(true);
       expect(res!.goalProgress?.mode).toBe('swarm');
       expect(res!.goalProgress?.swarmInfo?.activeWorkers).toBeGreaterThanOrEqual(1);
+    } finally {
+      enricher.close();
+    }
+  });
+
+  it('expires stale daemon crons, Wait-cancelled/TimerCondition timers, and abandoned IDLE /goal checklists while preserving active 24h daily crons at 18h elapsed', () => {
+    // 1. Unit assertions on estimateCronMaxIntervalMs
+    expect(estimateCronMaxIntervalMs('* * * * *')).toBe(60_000);
+    expect(estimateCronMaxIntervalMs('*/5 * * * *')).toBe(5 * 60_000);
+    expect(estimateCronMaxIntervalMs('0 * * * *')).toBe(60 * 60_000);
+    expect(estimateCronMaxIntervalMs('0 */2 * * *')).toBe(2 * 60 * 60_000);
+    expect(estimateCronMaxIntervalMs('0 23 * * *')).toBe(24 * 60 * 60_000);
+    expect(estimateCronMaxIntervalMs('0 9 * * 1-5')).toBe(3 * 24 * 60 * 60_000);
+    expect(estimateCronMaxIntervalMs('0 9 * * 0')).toBe(7 * 24 * 60 * 60_000);
+    expect(estimateCronMaxIntervalMs('@daily')).toBe(24 * 60 * 60_000);
+    expect(estimateCronMaxIntervalMs('@hourly')).toBe(60 * 60_000);
+
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'am-agy-stale-sched-'));
+    dirs.push(baseDir);
+
+    const dbPath = path.join(baseDir, 'conversation_summaries.db');
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        not_fully_idle INTEGER NOT NULL DEFAULT 0,
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time TEXT NOT NULL DEFAULT '',
+        last_user_input_time TEXT NOT NULL DEFAULT ''
+      );
+    `);
+
+    const nowMs = Date.parse('2026-12-25T10:00:00.000Z');
+    const twentyDaysAgoIso = new Date(nowMs - 20 * 24 * 60 * 60 * 1000).toISOString();
+    const eighteenHoursAgoIso = new Date(nowMs - 18 * 60 * 60 * 1000).toISOString();
+    const fourDaysAgoIso = new Date(nowMs - 4 * 24 * 60 * 60 * 1000).toISOString();
+    const tenMinAgoIso = new Date(nowMs - 10 * 60 * 1000).toISOString();
+
+    const staleDaemonId = 'aaaa0001-1111-4222-8333-000000000001';
+    const activeDailyId = 'aaaa0002-1111-4222-8333-000000000002';
+    const expiredDailyId = 'aaaa0003-1111-4222-8333-000000000003';
+    const abandonedGoalId = 'aaaa0004-1111-4222-8333-000000000004';
+    const condCancelledId = 'aaaa0005-1111-4222-8333-000000000005';
+
+    const insert = db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    insert.run(staleDaemonId, 'Stale 1m Daemon', 'done', 'CASCADE_RUN_STATUS_IDLE', 0, 50, twentyDaysAgoIso, twentyDaysAgoIso);
+    insert.run(activeDailyId, 'Daily 23:00 Diary', 'done', 'CASCADE_RUN_STATUS_IDLE', 0, 80, eighteenHoursAgoIso, eighteenHoursAgoIso);
+    insert.run(expiredDailyId, 'Dead 23:00 Diary', 'done', 'CASCADE_RUN_STATUS_IDLE', 0, 80, fourDaysAgoIso, fourDaysAgoIso);
+    insert.run(abandonedGoalId, 'Abandoned Goal', 'stopped', 'CASCADE_RUN_STATUS_IDLE', 0, 30, tenMinAgoIso, tenMinAgoIso);
+    insert.run(condCancelledId, 'TimerCondition Done', 'done', 'CASCADE_RUN_STATUS_IDLE', 1, 20, tenMinAgoIso, tenMinAgoIso);
+    db.close();
+
+    const writeLog = (cid: string, entries: unknown[]) => {
+      const logsDir = path.join(baseDir, 'brain', cid, '.system_generated', 'logs');
+      fs.mkdirSync(logsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(logsDir, 'transcript_full.jsonl'),
+        entries.map((e) => JSON.stringify(e)).join('\n') + '\n'
+      );
+    };
+
+    // 1. Stale 1-minute daemon cron silent for 20 days -> MUST expire
+    writeLog(staleDaemonId, [
+      {
+        step_index: 10,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: twentyDaysAgoIso,
+        tool_calls: [{ name: 'schedule', args: { CronExpression: '* * * * *', IsDaemon: true, Prompt: 'check' } }],
+      },
+      {
+        step_index: 11,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: twentyDaysAgoIso,
+        content: '已配置定时巡检。',
+      },
+    ]);
+
+    // 2. Active 24h daily daemon cron (`0 23 * * *`) with 18h elapsed since last trigger -> MUST stay monitoring!
+    writeLog(activeDailyId, [
+      {
+        step_index: 10,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: fourDaysAgoIso,
+        tool_calls: [{ name: 'schedule', args: { CronExpression: '0 23 * * *', IsDaemon: true, Prompt: '每日日记' } }],
+      },
+      {
+        step_index: 11,
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: fourDaysAgoIso,
+        content: `Tool is running as a background task with task id: ${activeDailyId}/task-11\nTask Description: Cron: 0 23 * * *`,
+      },
+      {
+        step_index: 70,
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: eighteenHoursAgoIso,
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${eighteenHoursAgoIso} sender=${activeDailyId}/task-11 content=每日日记`,
+      },
+      {
+        step_index: 71,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: eighteenHoursAgoIso,
+        content: '昨晚 23:00 每日总结已写入。',
+      },
+    ]);
+
+    // 3. Dead 24h daily daemon cron silent for 4 days (> 36h15m grace, not_fully_idle=0) -> MUST expire
+    writeLog(expiredDailyId, [
+      {
+        step_index: 10,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: fourDaysAgoIso,
+        tool_calls: [{ name: 'schedule', args: { CronExpression: '0 23 * * *', IsDaemon: true, Prompt: '每日日记' } }],
+      },
+      {
+        step_index: 11,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: fourDaysAgoIso,
+        content: '已设置。',
+      },
+    ]);
+
+    // 4. Abandoned /goal with 3/4 unfinished steps, IDLE + not_fully_idle=0, no schedule/swarm, 10m ago -> MUST be idle!
+    writeLog(abandonedGoalId, [
+      {
+        step_index: 1,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: tenMinAgoIso,
+        content: '<USER_REQUEST>\n/goal 完成 4 步发布检查\n</USER_REQUEST>',
+      },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: tenMinAgoIso,
+        tool_calls: [
+          {
+            name: 'update_steps',
+            args: {
+              steps: [
+                { status: 'done', title: 'Step 1' },
+                { status: 'done', title: 'Step 2' },
+                { status: 'done', title: 'Step 3' },
+                { status: 'in_progress', title: 'Step 4' },
+              ],
+            },
+          },
+        ],
+      },
+      {
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: tenMinAgoIso,
+        content: '前 3 步已完成，先暂停等待你的进一步指示。',
+      },
+    ]);
+
+    // 5. Timer with explicit TimerCondition cancelled early by its watched task finishing
+    writeLog(condCancelledId, [
+      {
+        step_index: 10,
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: tenMinAgoIso,
+        content: `Tool is running as a background task with task id: ${condCancelledId}/task-10\nTask Description: make pdf`,
+      },
+      {
+        step_index: 11,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: tenMinAgoIso,
+        tool_calls: [
+          {
+            name: 'schedule',
+            args: {
+              DurationSeconds: 3600,
+              Prompt: 'build done?',
+              TimerCondition: `${condCancelledId}/task-10`,
+            },
+          },
+        ],
+      },
+      {
+        step_index: 12,
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: tenMinAgoIso,
+        content: `Tool is running as a background task with task id: ${condCancelledId}/task-12\nTask Description: Timer: 1h`,
+      },
+      {
+        step_index: 13,
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: tenMinAgoIso,
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${tenMinAgoIso} sender=${condCancelledId}/task-10 content=Task id "${condCancelledId}/task-10" finished with result:\nOK`,
+      },
+      {
+        step_index: 14,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: tenMinAgoIso,
+        content: '编译完成。',
+      },
+    ]);
+
+    const enricher = new AgyEnricher(baseDir);
+    try {
+      const staleDaemon = enricher.enrich(staleDaemonId, nowMs)!;
+      expect(staleDaemon.isMonitoring).toBe(false);
+      expect(staleDaemon.goalProgress).toBeNull();
+
+      const activeDaily = enricher.enrich(activeDailyId, nowMs)!;
+      expect(activeDaily.isMonitoring).toBe(true);
+      expect(activeDaily.goalProgress?.active).toBe(true);
+      expect(activeDaily.goalProgress?.scheduleInfo?.kind).toBe('cron');
+      expect(activeDaily.goalProgress?.scheduleInfo?.intervalText).toBe('Cron 0 23 * * *');
+
+      const expiredDaily = enricher.enrich(expiredDailyId, nowMs)!;
+      expect(expiredDaily.isMonitoring).toBe(false);
+      expect(expiredDaily.goalProgress).toBeNull();
+
+      const abandonedGoal = enricher.enrich(abandonedGoalId, nowMs)!;
+      expect(abandonedGoal.isMonitoring).toBe(false);
+      expect(abandonedGoal.goalProgress?.active ?? false).toBe(false);
+
+      const condCancelled = enricher.enrich(condCancelledId, nowMs)!;
+      expect(condCancelled.isMonitoring).toBe(false);
+      expect(condCancelled.goalProgress).toBeNull();
     } finally {
       enricher.close();
     }

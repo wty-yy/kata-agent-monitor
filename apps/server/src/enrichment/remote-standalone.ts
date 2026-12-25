@@ -14,7 +14,7 @@ import type {
 } from '@agent-monitor/shared';
 import { makeStandalonePaneId, parseStandalonePaneId } from '@agent-monitor/shared';
 import { extractConversationId } from './agent-detector.js';
-import { parseAgyTimestamp } from './agy-enricher.js';
+import { estimateCronMaxIntervalMs, parseAgyTimestamp } from './agy-enricher.js';
 import { parseAgyTranscriptTurns } from './feishu-agent.js';
 import {
   classifyHostTerminal,
@@ -422,28 +422,46 @@ export function parseRemoteStandaloneScanOutput(
         null;
       const percent = totalSteps > 0 ? Math.round((doneSteps / totalSteps) * 100) : null;
 
+      const hasSummaryStatus = Boolean(rec.status);
       let scheduleInfo: GoalProgress['scheduleInfo'] = null;
-      if (rec.schedule && (rec.notFullyIdle || rec.hasRunningBg)) {
+      if (rec.schedule && Boolean(rec.notFullyIdle)) {
         const cron =
           typeof rec.schedule.cron === 'string' && rec.schedule.cron.trim()
-            ? rec.schedule.cron.replace(/^"|"$/g, '')
+            ? rec.schedule.cron.replace(/^"|"$/g, '').trim()
             : null;
         const durNum = Number.parseFloat(String(rec.schedule.dur ?? '').replace(/^"|"$/g, ''));
+        const createdAtMs = parseAgyTimestamp(rec.schedule.createdAt);
         if (cron) {
-          scheduleInfo = {
-            kind: 'cron',
-            intervalText: `Cron ${cron}`,
-            prompt: rec.schedule.prompt ?? null,
-            nextWakeAt: null,
-          };
+          const expectedIntervalMs = estimateCronMaxIntervalMs(cron);
+          const cronElapsedMs =
+            createdAtMs !== null ? Math.max(0, now - createdAtMs) : 0;
+          const cronHardStale =
+            createdAtMs !== null &&
+            cronElapsedMs > Math.max(expectedIntervalMs * 3 + 60 * 60_000, 6 * 60 * 60_000);
+          if (!cronHardStale) {
+            scheduleInfo = {
+              kind: 'cron',
+              intervalText: `Cron ${cron}`,
+              prompt: rec.schedule.prompt ?? null,
+              nextWakeAt: null,
+            };
+          }
         } else if (Number.isFinite(durNum) && durNum > 0) {
-          scheduleInfo = {
-            kind: 'timer',
-            intervalText:
-              durNum < 60 ? `每 ${Math.round(durNum)}s` : `每 ${Math.round(durNum / 60)} 分钟`,
-            prompt: rec.schedule.prompt ?? null,
-            nextWakeAt: null,
-          };
+          const timerHardExpired =
+            createdAtMs !== null && now > createdAtMs + durNum * 1000 + 120_000;
+          if (!timerHardExpired) {
+            scheduleInfo = {
+              kind: 'timer',
+              intervalText:
+                durNum < 60
+                  ? `每 ${Math.round(durNum)}s`
+                  : durNum < 3600
+                    ? `每 ${Math.round(durNum / 60)} 分钟`
+                    : `每 ${(durNum / 3600).toFixed(1).replace(/\.0$/, '')} 小时`,
+              prompt: rec.schedule.prompt ?? null,
+              nextWakeAt: createdAtMs !== null ? createdAtMs + durNum * 1000 : null,
+            };
+          }
         }
       }
 
@@ -464,9 +482,9 @@ export function parseRemoteStandaloneScanOutput(
         !isRunning &&
         (Boolean(scheduleInfo) ||
           swarmActive ||
-          Boolean(rec.hasRunningBg) ||
+          Boolean(rec.notFullyIdle && rec.hasRunningBg && isFresh) ||
           Boolean(rec.notFullyIdle && allowNotFullyIdleFallback && isFresh) ||
-          Boolean(rec.isGoal && hasUnfinished && isFresh));
+          Boolean(rec.isGoal && hasUnfinished && !hasSummaryStatus && isFresh && !rec.hasCleanFinalReply));
 
       if (
         isMonitoring ||
@@ -568,7 +586,7 @@ export function parseRemoteStandaloneScanOutput(
           currentProgress = parts.slice(0, 2).join('\n');
         } else if (waitingForUser && promptHint) {
           currentProgress = `等待确认：${promptHint}`;
-        } else if (rec.hasRunningBg) {
+        } else if (rec.hasRunningBg && rec.notFullyIdle && isFresh) {
           currentProgress = '后台任务执行中...';
         } else if (isRunning) {
           currentProgress = '正在思考并处理中...';

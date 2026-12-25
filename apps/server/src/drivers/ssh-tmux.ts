@@ -20,7 +20,7 @@ import type {
   PaneInfo,
   StandaloneTranscriptResponse,
 } from '@agent-monitor/shared';
-import { parseAgyTimestamp } from '../enrichment/agy-enricher.js';
+import { estimateCronMaxIntervalMs, parseAgyTimestamp } from '../enrichment/agy-enricher.js';
 import {
   buildRemoteStandaloneTranscriptResponse,
   parseRemoteStandaloneScanOutput,
@@ -1102,8 +1102,11 @@ export class SshTmuxDriver implements HostDriver {
       'SYS_ONLY_RE = re.compile(r"<SYSTEM_MESSAGE>|<CONTEXT_SUMMARY>|^The following is a <SYSTEM_MESSAGE>|^\\[Message\\]\\s+timestamp=|^\\[board\\]\\s+", re.I)',
       'BG_TID_RE = re.compile(r"Tool is running as a background task with task id:\\s*([^\\s\\r\\n]+)", re.I)',
       'BG_SCHED_RE = re.compile(r"Task Description:\\s*(?:Timer|Cron)\\b", re.I)',
+      'SCHED_CANCEL_RE = re.compile(r"\\b(?:Wait|Timer|Cron|Schedule)\\s+cancel(?:led|ed)\\b|\\bhas already finished\\b", re.I)',
+      'WAIT_CANCEL_TID_RE = re.compile(r"\\bWait cancel(?:led|ed)\\s*\\(\\s*task\\s+([^\\s)]+)\\s+has already finished", re.I)',
       'SENDER_RE = re.compile(r"\\bsender=([^\\s\\]]+)", re.I)',
       'TASK_FIN_RE = re.compile(r"\\bcontent=Task id\\s+\\"[^\\"]+\\"\\s+finished with result:", re.I)',
+      'TASK_FIN_TID_RE = re.compile(r"\\bcontent=Task id\\s+\\"([^\\"]+)\\"\\s+finished with result:", re.I)',
       'def load_tail_ents(tp, max_bytes=524288):',
       '  sz = os.path.getsize(tp)',
       '  with open(tp, "rb") as f:',
@@ -1133,13 +1136,21 @@ export class SshTmuxDriver implements HostDriver {
       '        if not isinstance(args, dict): continue',
       '        if nm == "schedule":',
       '          tid = None',
+      '          started_active = True',
       '          for j in range(i + 1, min(len(ents), i + 9)):',
       '            ne = ents[j]',
       '            if ne.get("type") in ("PLANNER_RESPONSE", "USER_INPUT", "SYSTEM_MESSAGE"): break',
-      '            if ne.get("type") == "GENERIC" and isinstance(ne.get("content"), str):',
-      '              m = BG_TID_RE.search(ne["content"])',
-      '              if m and (only_sched or BG_SCHED_RE.search(ne["content"])):',
+      '            if ne.get("type") == "GENERIC":',
+      '              nc = ne.get("content") if isinstance(ne.get("content"), str) else ""',
+      '              m = BG_TID_RE.search(nc)',
+      '              if m and (only_sched or BG_SCHED_RE.search(nc)):',
       '                tid = m.group(1).strip()',
+      '                break',
+      '              if nc and SCHED_CANCEL_RE.search(nc) and not m:',
+      '                started_active = False',
+      '                break',
+      '              if only_sched and (str(ne.get("status") or "").upper() == "ERROR" or (isinstance(ne.get("exit_code"), int) and ne.get("exit_code") != 0)):',
+      '                started_active = False',
       '                break',
       '          cron = unquote_str(args.get("CronExpression")) or None',
       '          dur = args.get("DurationSeconds")',
@@ -1148,8 +1159,9 @@ export class SshTmuxDriver implements HostDriver {
       '          except Exception: mi = None',
       '          if mi is not None and mi <= 0: mi = None',
       '          is_daemon = (args.get("IsDaemon") is True) or (str(args.get("IsDaemon")).lower() == "true")',
+      '          tcond = unquote_str(args.get("TimerCondition")) or None',
       '          if cron or dur is not None:',
-      '            tracked.append({"dur": dur, "cron": cron, "prompt": unquote_str(str(args.get("Prompt") or ""))[:120], "createdAt": e.get("created_at"), "isDaemon": is_daemon, "maxIter": mi, "fires": 0, "tid": tid, "idx": i, "active": True})',
+      '            tracked.append({"dur": dur, "cron": cron, "prompt": unquote_str(str(args.get("Prompt") or ""))[:120], "createdAt": e.get("created_at"), "lastFiredAt": None, "isDaemon": is_daemon, "maxIter": mi, "fires": 0, "tid": tid, "tcond": None if cron else tcond, "idx": i, "active": started_active})',
       '        elif nm == "manage_task":',
       '          act = unquote_str(args.get("Action") or args.get("action") or "").lower()',
       '          if act == "kill":',
@@ -1162,16 +1174,27 @@ export class SshTmuxDriver implements HostDriver {
       '                sc["active"] = False',
       '    elif e.get("type") == "SYSTEM_MESSAGE":',
       '      ct = e.get("content") if isinstance(e.get("content"), str) else ""',
-      '      if "[board]" in ct or TASK_FIN_RE.search(ct): continue',
+      '      if "[board]" in ct: continue',
+      '      is_tfin = bool(TASK_FIN_RE.search(ct))',
       '      sm = SENDER_RE.search(ct)',
       '      sid = sm.group(1).strip() if sm else None',
       '      for sc in tracked:',
       '        if not sc["active"] or i <= sc["idx"]: continue',
+      '        tc_val = (sc.get("tcond") or "").strip()',
+      '        tc_low = tc_val.lower()',
+      '        cond_hit = (not sc["cron"]) and bool(tc_val) and tc_low != "never" and (tc_low == "any" or (sid is not None and tc_val == sid))',
+      '        if is_tfin:',
+      '          if cond_hit: sc["active"] = False',
+      '          continue',
+      '        if cond_hit:',
+      '          sc["active"] = False',
+      '          continue',
       '        if sc["tid"] and sid and sc["tid"] != sid: continue',
       '        if not sc["cron"]:',
       '          sc["active"] = False',
       '        else:',
       '          sc["fires"] += 1',
+      '          sc["lastFiredAt"] = e.get("created_at")',
       '          if sc["maxIter"] is not None and sc["fires"] >= sc["maxIter"]: sc["active"] = False',
       '  for sc in reversed(tracked):',
       '    if sc["active"]: return sc',
@@ -1296,7 +1319,7 @@ export class SshTmuxDriver implements HostDriver {
       '              sched_rec = scan_schedules(cents)',
       '          except Exception: pass',
       '        if sched_rec:',
-      '          item["schedule"] = {"dur": sched_rec["dur"], "cron": sched_rec["cron"], "prompt": sched_rec["prompt"], "createdAt": sched_rec["createdAt"], "isDaemon": sched_rec["isDaemon"]}',
+      '          item["schedule"] = {"dur": sched_rec["dur"], "cron": sched_rec["cron"], "prompt": sched_rec["prompt"], "createdAt": sched_rec["createdAt"], "lastFiredAt": sched_rec.get("lastFiredAt"), "isDaemon": sched_rec["isDaemon"]}',
       '        scan_start = max(0, uidx if uidx >= 0 else len(ents)-80)',
       '        for idx in range(scan_start, len(ents)):',
       '          e = ents[idx]',
@@ -1335,8 +1358,40 @@ export class SshTmuxDriver implements HostDriver {
       '                if isinstance(st, list) and st: item["steps"] = st',
       '          elif e.get("type") == "SYSTEM_MESSAGE":',
       '            if isinstance(e.get("content"), str) and "[board]" in e["content"]: has_swarm_turn = True',
-      '        for e in ents[max(scan_start, len(ents)-5):]:',
-      '          if e.get("type") == "GENERIC" and str(e.get("status","")).upper() == "RUNNING": item["hasRunningBg"] = True',
+      '        bg_start = max(scan_start, len(ents)-12)',
+      '        anon_start = max(scan_start, len(ents)-5)',
+      '        bg_tids = set()',
+      '        anon_bg = False',
+      '        for idx in range(bg_start, len(ents)):',
+      '          e = ents[idx]',
+      '          ct = e.get("content") if isinstance(e.get("content"), str) else ""',
+      '          if e.get("type") == "GENERIC":',
+      '            if str(e.get("status","")).upper() == "RUNNING":',
+      '              if BG_SCHED_RE.search(ct): continue',
+      '              bm = BG_TID_RE.search(ct)',
+      '              if bm: bg_tids.add(bm.group(1).strip())',
+      '              elif idx >= anon_start: anon_bg = True',
+      '            elif ct:',
+      '              wm = WAIT_CANCEL_TID_RE.search(ct)',
+      '              if wm: bg_tids.discard(wm.group(1).strip())',
+      '          elif e.get("type") == "SYSTEM_MESSAGE" and "[board]" not in ct:',
+      '            fm = TASK_FIN_TID_RE.search(ct)',
+      '            if fm: bg_tids.discard(fm.group(1).strip())',
+      '            sm = SENDER_RE.search(ct)',
+      '            if sm: bg_tids.discard(sm.group(1).strip())',
+      '            if anon_bg: anon_bg = False',
+      '          elif isinstance(e.get("tool_calls"), list):',
+      '            for tc in (e.get("tool_calls") or []):',
+      '              if not isinstance(tc, dict) or tc.get("name") != "manage_task": continue',
+      '              ta = tc.get("args") or tc.get("arguments") or {}',
+      '              if isinstance(ta, str):',
+      '                try: ta = json.loads(ta)',
+      '                except Exception: ta = {}',
+      '              if isinstance(ta, dict) and unquote_str(ta.get("Action") or ta.get("action") or "").lower() == "kill":',
+      '                kt = unquote_str(ta.get("TaskId") or ta.get("taskId") or "")',
+      '                if kt: bg_tids.discard(kt)',
+      '                else: bg_tids.clear(); anon_bg = False',
+      '        item["hasRunningBg"] = bool(bg_tids) or anon_bg',
       '        if item["hasReplyForLatestPrompt"] and ridx >= 0 and not item["hasRunningBg"]:',
       '          rentry = ents[ridx]',
       '          r_has_tc = isinstance(rentry.get("tool_calls"), list) and len(rentry["tool_calls"]) > 0',
@@ -1432,7 +1487,7 @@ export class SshTmuxDriver implements HostDriver {
           steps?: Array<{ title?: string; status?: string }>;
           isGoal?: boolean;
           goalTitle?: string | null;
-          schedule?: { dur?: unknown; cron?: unknown; prompt?: string; createdAt?: string; isDaemon?: boolean } | null;
+          schedule?: { dur?: unknown; cron?: unknown; prompt?: string; createdAt?: string; lastFiredAt?: string | null; isDaemon?: boolean } | null;
           hasRunningBg?: boolean;
           dispatchedWorkInCurrentTurn?: boolean;
           hasCleanFinalReply?: boolean;
@@ -1476,6 +1531,7 @@ export class SshTmuxDriver implements HostDriver {
           null;
         const percent = totalSteps > 0 ? Math.round((doneSteps / totalSteps) * 100) : null;
 
+        const hasSummaryStatus = Boolean(rec.status);
         let scheduleInfo: GoalProgress['scheduleInfo'] = null;
         if (rec.schedule) {
           const cron =
@@ -1484,8 +1540,28 @@ export class SshTmuxDriver implements HostDriver {
               : null;
           const durNum = Number.parseFloat(String(rec.schedule.dur ?? '').replace(/^"|"$/g, ''));
           const createdAtMs = parseAgyTimestamp(rec.schedule.createdAt);
+          const lastFiredAtMs = parseAgyTimestamp(rec.schedule.lastFiredAt);
           if (cron) {
-            if (rec.notFullyIdle || rec.hasRunningBg || rec.schedule.isDaemon) {
+            const expectedIntervalMs = estimateCronMaxIntervalMs(cron);
+            const lastCronActivityMs = Math.max(lastFiredAtMs ?? 0, createdAtMs ?? 0);
+            const cronElapsedMs =
+              lastCronActivityMs > 0 ? Math.max(0, now - lastCronActivityMs) : 0;
+            const cronHardStale =
+              lastCronActivityMs > 0 &&
+              cronElapsedMs > Math.max(expectedIntervalMs * 3 + 60 * 60_000, 6 * 60 * 60_000);
+            const daemonWindowAlive =
+              lastCronActivityMs > 0 &&
+              cronElapsedMs <= Math.max(expectedIntervalMs * 1.5 + 15 * 60_000, 30 * 60_000);
+            const noSummaryWindowAlive =
+              !hasSummaryStatus &&
+              lastCronActivityMs > 0 &&
+              cronElapsedMs <= Math.max(expectedIntervalMs + 15 * 60_000, 30 * 60_000);
+            if (
+              !cronHardStale &&
+              (Boolean(rec.notFullyIdle) ||
+                (Boolean(rec.schedule.isDaemon) && daemonWindowAlive) ||
+                noSummaryWindowAlive)
+            ) {
               scheduleInfo = {
                 kind: 'cron',
                 intervalText: `Cron ${cron}`,
@@ -1498,9 +1574,11 @@ export class SshTmuxDriver implements HostDriver {
               createdAtMs !== null && createdAtMs + durNum * 1000 + 45_000 > now;
             const timerHardExpired =
               createdAtMs !== null && now > createdAtMs + durNum * 1000 + 120_000;
+            const recentlyCreatedTimer = createdAtMs !== null && now - createdAtMs <= 30_000;
             const timerActive =
-              (!timerHardExpired && (Boolean(rec.notFullyIdle) || timerNotExpired)) ||
-              Boolean(rec.hasRunningBg);
+              !timerHardExpired &&
+              (Boolean(rec.notFullyIdle) ||
+                (timerNotExpired && (!hasSummaryStatus || recentlyCreatedTimer)));
             if (timerActive) {
               const intervalText =
                 durNum < 60
@@ -1534,9 +1612,9 @@ export class SshTmuxDriver implements HostDriver {
           !isRunning &&
           (Boolean(scheduleInfo) ||
             swarmActive ||
-            Boolean(rec.hasRunningBg) ||
+            Boolean(rec.notFullyIdle && rec.hasRunningBg && isFresh) ||
             Boolean(rec.notFullyIdle && allowNotFullyIdleFallback && isFresh) ||
-            Boolean(rec.isGoal && hasUnfinished && isFresh));
+            Boolean(rec.isGoal && hasUnfinished && !hasSummaryStatus && isFresh && !rec.hasCleanFinalReply));
 
         let goalProgress: GoalProgress | null = null;
         if (isMonitoring || (isRunning && (rec.isGoal || totalSteps > 0 || swarmActive)) || (totalSteps > 0 && (rec.isGoal || isFresh))) {
@@ -1631,7 +1709,7 @@ export class SshTmuxDriver implements HostDriver {
           }
           if (parts.length > 0) {
             currentProgress = parts.slice(0, 2).join('\n');
-          } else if (rec.hasRunningBg) {
+          } else if (rec.hasRunningBg && rec.notFullyIdle && isFresh) {
             currentProgress = '后台任务执行中...';
           } else if (isRunning) {
             currentProgress = '正在思考并处理中...';

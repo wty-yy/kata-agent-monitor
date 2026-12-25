@@ -25,6 +25,7 @@ const DEFAULT_PROC_SCAN_CACHE_MS = 1500;
 const DB_REOPEN_COOLDOWN_MS = 4000;
 const MAX_ANNOTATION_CACHE_ENTRIES = 512;
 const DEFAULT_MAX_TURNS = 40;
+const FRESH_RUNNING_SUBAGENT_WINDOW_MS = 60 * 60 * 1000; // 60 minutes
 
 const PRESENCE_LOCK_FILE_RE = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/i;
 const LANGUAGE_SERVER_EXE_RE = /^language_server(?:[._-].*)?$/i;
@@ -56,6 +57,8 @@ export interface AntigravityAppAnnotation {
 
 export interface AntigravityAppProcState {
   isAppRunning: boolean;
+  /** True when `/proc` was actually readable with live PIDs (so `isAppRunning === false` proves App is closed). */
+  procScanVerified?: boolean;
   languageServerPids: number[];
   openConversationIds: ReadonlySet<string>;
 }
@@ -184,6 +187,17 @@ interface SubagentCountRow {
   parent_conversation_id: string;
   total_count: number;
   active_count: number;
+  running_count: number;
+  has_zero_ts_running: number;
+  latest_running_modified_time: string | null;
+}
+
+interface SubagentStats {
+  total: number;
+  active: number;
+  running: number;
+  hasZeroTsRunning: boolean;
+  latestRunningModifiedMs: number | null;
 }
 
 interface CachedAnnotationEntry {
@@ -577,6 +591,7 @@ export class AntigravityAppMonitor {
 
     const empty: AntigravityAppProcState = {
       isAppRunning: false,
+      procScanVerified: false,
       languageServerPids: [],
       openConversationIds: new Set<string>(),
     };
@@ -593,6 +608,8 @@ export class AntigravityAppMonitor {
       this.procScanCache = { at: now, state: empty };
       return empty;
     }
+
+    const procScanVerified = entries.some((name) => /^\d+$/.test(name));
 
     const presenceDirResolved = path.resolve(this.baseDir, 'presence');
     let presenceDirReal: string | null = null;
@@ -669,6 +686,7 @@ export class AntigravityAppMonitor {
 
     const state: AntigravityAppProcState = {
       isAppRunning: languageServerPids.length > 0,
+      procScanVerified,
       languageServerPids,
       openConversationIds,
     };
@@ -697,16 +715,21 @@ export class AntigravityAppMonitor {
     return map;
   }
 
-  private querySubagentCountsMap(
-    db: Database.Database
-  ): Map<string, { total: number; active: number }> {
-    const map = new Map<string, { total: number; active: number }>();
+  private querySubagentCountsMap(db: Database.Database): Map<string, SubagentStats> {
+    const map = new Map<string, SubagentStats>();
     try {
       const rows = db
         .prepare(
           `SELECT parent_conversation_id,
                   COUNT(*) AS total_count,
-                  SUM(CASE WHEN killed = 0 THEN 1 ELSE 0 END) AS active_count
+                  SUM(CASE WHEN killed = 0 THEN 1 ELSE 0 END) AS active_count,
+                  SUM(CASE WHEN killed = 0 AND status = 'CASCADE_RUN_STATUS_RUNNING' THEN 1 ELSE 0 END) AS running_count,
+                  MAX(CASE WHEN killed = 0 AND status = 'CASCADE_RUN_STATUS_RUNNING'
+                                AND (last_modified_time = '' OR last_modified_time LIKE '0001-01-01%')
+                           THEN 1 ELSE 0 END) AS has_zero_ts_running,
+                  MAX(CASE WHEN killed = 0 AND status = 'CASCADE_RUN_STATUS_RUNNING'
+                                AND last_modified_time != '' AND last_modified_time NOT LIKE '0001-01-01%'
+                           THEN last_modified_time ELSE '' END) AS latest_running_modified_time
            FROM conversation_summaries
            WHERE app_data_dir = 'antigravity'
              AND nesting_depth = 1
@@ -719,6 +742,9 @@ export class AntigravityAppMonitor {
           map.set(row.parent_conversation_id, {
             total: Number(row.total_count) || 0,
             active: Number(row.active_count) || 0,
+            running: Number(row.running_count) || 0,
+            hasZeroTsRunning: Boolean(Number(row.has_zero_ts_running)),
+            latestRunningModifiedMs: parseAgyTimestamp(row.latest_running_modified_time),
           });
         }
       }
@@ -731,7 +757,7 @@ export class AntigravityAppMonitor {
   private buildSession(
     row: AppSummaryRow,
     fts: FtsMetaRow | null,
-    subagentCounts: { total: number; active: number },
+    subagentCounts: SubagentStats,
     procState: AntigravityAppProcState,
     now: number
   ): AntigravityAppSession {
@@ -755,17 +781,35 @@ export class AntigravityAppMonitor {
         (Number(fts.archived) === 1 || String(fts.archived).toLowerCase() === 'true')
     );
     const isAppRunning = procState.isAppRunning;
+    const isAppVerifiedClosed = procState.procScanVerified === true && !isAppRunning;
     const isOpenInApp = procState.openConversationIds.has(conversationId.toLowerCase());
     const languageServerPid = procState.languageServerPids[0] ?? 0;
 
     const status = agy?.status || row.status || '';
     const notFullyIdle = agy ? agy.notFullyIdle : Boolean(Number(row.not_fully_idle));
-    const isRunning = agy ? agy.isRunning : status === 'CASCADE_RUN_STATUS_RUNNING';
-    const isMonitoring = agy ? agy.isMonitoring : false;
-    const waitingForUser = agy
-      ? agy.waitingForUser
-      : status.toUpperCase().includes('WAITING') || status.toUpperCase().includes('PENDING');
-    const promptHint = agy?.promptHint ?? (waitingForUser && status ? `Status: ${status}` : null);
+    const hasLiveRunningSubagent =
+      !isAppVerifiedClosed &&
+      subagentCounts.running > 0 &&
+      (subagentCounts.hasZeroTsRunning ||
+        (subagentCounts.latestRunningModifiedMs !== null &&
+          now - subagentCounts.latestRunningModifiedMs <= FRESH_RUNNING_SUBAGENT_WINDOW_MS));
+
+    let isRunning = isAppVerifiedClosed
+      ? false
+      : agy
+        ? agy.isRunning
+        : status === 'CASCADE_RUN_STATUS_RUNNING';
+    let isMonitoring = isAppVerifiedClosed
+      ? false
+      : Boolean(!isRunning && ((agy ? agy.isMonitoring : false) || hasLiveRunningSubagent));
+    const waitingForUser = isAppVerifiedClosed
+      ? false
+      : agy
+        ? agy.waitingForUser
+        : status.toUpperCase().includes('WAITING') || status.toUpperCase().includes('PENDING');
+    const promptHint = waitingForUser
+      ? (agy?.promptHint ?? (status ? `Status: ${status}` : null))
+      : null;
 
     const summaryModifiedMs = parseAgyTimestamp(row.last_modified_time);
     const summaryUserInputMs = parseAgyTimestamp(row.last_user_input_time);
@@ -789,6 +833,44 @@ export class AntigravityAppMonitor {
     const model = agy?.model ?? null;
     const subagentCount = subagentCounts.total;
 
+    let goalProgress: GoalProgress | null = agy?.goalProgress ?? null;
+    if (isAppVerifiedClosed) {
+      if (goalProgress?.active) {
+        goalProgress =
+          goalProgress.totalSteps > 0
+            ? {
+                ...goalProgress,
+                active: false,
+                scheduleInfo: null,
+                phaseLabel: `已完成 ${goalProgress.doneSteps}/${goalProgress.totalSteps} 步`,
+              }
+            : null;
+      }
+    } else if (isMonitoring && hasLiveRunningSubagent && (!goalProgress || !goalProgress.active)) {
+      const subagentPhase = `子代理执行中 · ${subagentCounts.running}/${subagentCount} 活跃`;
+      goalProgress = goalProgress
+        ? {
+            ...goalProgress,
+            active: true,
+            phaseLabel: subagentPhase,
+            updatedAt: subagentCounts.latestRunningModifiedMs ?? lastModifiedMs ?? now,
+          }
+        : {
+            mode: 'background',
+            active: true,
+            goalTitle: null,
+            phaseLabel: subagentPhase,
+            steps: [],
+            doneSteps: 0,
+            totalSteps: 0,
+            percent: null,
+            currentStep: subagentPhase,
+            scheduleInfo: null,
+            swarmInfo: null,
+            updatedAt: subagentCounts.latestRunningModifiedMs ?? lastModifiedMs ?? now,
+          };
+    }
+
     const meta: AntigravityAppPaneMeta = {
       conversationId,
       projectId,
@@ -809,9 +891,9 @@ export class AntigravityAppMonitor {
         ? (agy?.hasReplyForLatestPrompt ?? Boolean(agy?.latestReply))
         : true;
     const currentProgress =
-      !isRunning && !isMonitoring && !waitingForUser && !latestPrompt
+      !isRunning && !isMonitoring && !waitingForUser && (hasReplyForLatestPrompt || !latestPrompt)
         ? null
-        : (agy?.currentProgress ?? null);
+        : (agy?.currentProgress ?? (isMonitoring ? (goalProgress?.phaseLabel ?? null) : null));
 
     return {
       paneId,
@@ -835,7 +917,7 @@ export class AntigravityAppMonitor {
       latestReply: agy?.latestReply ?? null,
       hasReplyForLatestPrompt,
       currentProgress,
-      goalProgress: agy?.goalProgress ?? null,
+      goalProgress,
       lastModifiedMs,
       lastUserInputMs,
       lastPromptAtMs,
@@ -898,7 +980,13 @@ export class AntigravityAppMonitor {
       if (!this.hasLocalConversationArtifacts(conversationId)) continue;
 
       const fts = ftsMap.get(conversationId) ?? null;
-      const subagents = subagentMap.get(conversationId) ?? { total: 0, active: 0 };
+      const subagents = subagentMap.get(conversationId) ?? {
+        total: 0,
+        active: 0,
+        running: 0,
+        hasZeroTsRunning: false,
+        latestRunningModifiedMs: null,
+      };
       sessions.push(this.buildSession(row, fts, subagents, procState, now));
     }
 
@@ -966,22 +1054,46 @@ export class AntigravityAppMonitor {
       fts = null;
     }
 
-    let subagents = { total: 0, active: 0 };
+    let subagents: SubagentStats = {
+      total: 0,
+      active: 0,
+      running: 0,
+      hasZeroTsRunning: false,
+      latestRunningModifiedMs: null,
+    };
     try {
       const subRow = db
         .prepare(
           `SELECT COUNT(*) AS total_count,
-                  SUM(CASE WHEN killed = 0 THEN 1 ELSE 0 END) AS active_count
+                  SUM(CASE WHEN killed = 0 THEN 1 ELSE 0 END) AS active_count,
+                  SUM(CASE WHEN killed = 0 AND status = 'CASCADE_RUN_STATUS_RUNNING' THEN 1 ELSE 0 END) AS running_count,
+                  MAX(CASE WHEN killed = 0 AND status = 'CASCADE_RUN_STATUS_RUNNING'
+                                AND (last_modified_time = '' OR last_modified_time LIKE '0001-01-01%')
+                           THEN 1 ELSE 0 END) AS has_zero_ts_running,
+                  MAX(CASE WHEN killed = 0 AND status = 'CASCADE_RUN_STATUS_RUNNING'
+                                AND last_modified_time != '' AND last_modified_time NOT LIKE '0001-01-01%'
+                           THEN last_modified_time ELSE '' END) AS latest_running_modified_time
            FROM conversation_summaries
            WHERE app_data_dir = 'antigravity'
              AND nesting_depth = 1
              AND parent_conversation_id = ?`
         )
-        .get(conversationId) as { total_count: number; active_count: number } | undefined;
+        .get(conversationId) as
+        | {
+            total_count: number;
+            active_count: number;
+            running_count: number;
+            has_zero_ts_running: number;
+            latest_running_modified_time: string | null;
+          }
+        | undefined;
       if (subRow) {
         subagents = {
           total: Number(subRow.total_count) || 0,
           active: Number(subRow.active_count) || 0,
+          running: Number(subRow.running_count) || 0,
+          hasZeroTsRunning: Boolean(Number(subRow.has_zero_ts_running)),
+          latestRunningModifiedMs: parseAgyTimestamp(subRow.latest_running_modified_time),
         };
       }
     } catch {

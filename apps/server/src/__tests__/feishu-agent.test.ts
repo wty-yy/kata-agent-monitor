@@ -948,4 +948,191 @@ workspaces:
       offlineMonitor.close();
     }
   });
+
+  it('keeps real active Feishu schedules and Goals in monitoring (日记 24h alarm at 18h elapsed & skillmoe-go2 3h goal)', () => {
+    const feishuDir = makeTempDir('am-feishu-active-goals-');
+    const agyBaseDir = makeTempDir('am-feishu-active-agy-');
+    const dataDir = path.join(feishuDir, 'data');
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    const nowMs = Date.now();
+    const eighteenHoursAgoIso = new Date(nowMs - 18 * 60 * 60 * 1000).toISOString();
+    const sixHoursFromNowIso = new Date(nowMs + 6 * 60 * 60 * 1000).toISOString();
+    const oneHourAgoIso = new Date(nowMs - 60 * 60 * 1000).toISOString();
+    const twoHoursFromNowIso = new Date(nowMs + 2 * 60 * 60 * 1000).toISOString();
+
+    const diaryConvId = 'c55bf620-0bd0-4f6b-98a1-89dc012a23d1';
+    const go2ConvId = 'abac1ced-ed14-4841-a353-90b2f58e31de';
+
+    fs.writeFileSync(
+      path.join(feishuDir, 'config.yaml'),
+      `app:\n  db_path: ./data/feishu_agent.db\nworkspaces:\n  default: notes\n  items:\n    notes:\n      path: /tmp/notes\n`
+    );
+
+    const db = new Database(path.join(dataDir, 'feishu_agent.db'));
+    db.exec(`
+      CREATE TABLE chat_sessions (
+        chat_id TEXT PRIMARY KEY,
+        workspace_name TEXT NOT NULL,
+        doc_alias TEXT NOT NULL DEFAULT '',
+        agy_conversation_id TEXT,
+        model_override TEXT,
+        account_override TEXT,
+        auto_approve_mode TEXT,
+        topic_title TEXT,
+        topic_root_message_id TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE active_turns (
+        turn_token TEXT PRIMARY KEY,
+        chat_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+      CREATE TABLE pending_approvals (
+        approval_id TEXT PRIMARY KEY,
+        chat_id TEXT NOT NULL,
+        action_type TEXT NOT NULL,
+        doc_label TEXT NOT NULL DEFAULT '',
+        summary TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+      CREATE TABLE goal_tasks (
+        goal_id TEXT PRIMARY KEY,
+        session_key TEXT NOT NULL,
+        feishu_chat_id TEXT NOT NULL,
+        task_kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        goal_prompt TEXT NOT NULL,
+        interval_seconds INTEGER NOT NULL,
+        max_iterations INTEGER NOT NULL DEFAULT 0,
+        iteration_count INTEGER NOT NULL DEFAULT 0,
+        next_run_at TEXT NOT NULL,
+        last_run_at TEXT,
+        last_summary TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      );
+    `);
+
+    const diaryChat = 'oc_group::thread::om_diary';
+    const go2Chat = 'oc_group::thread::om_go2';
+    db.prepare(
+      `INSERT INTO chat_sessions VALUES (?, 'notes', '', ?, NULL, NULL, NULL, ?, NULL, ?)`
+    ).run(diaryChat, diaryConvId, '日记', eighteenHoursAgoIso);
+    db.prepare(
+      `INSERT INTO chat_sessions VALUES (?, 'notes', '', ?, NULL, NULL, NULL, ?, NULL, ?)`
+    ).run(go2Chat, go2ConvId, 'skillmoe-go2', oneHourAgoIso);
+
+    db.prepare(
+      `INSERT INTO goal_tasks VALUES (?, ?, 'oc_group', 'agent_alarm', 'active', ?, 86400, 0, 5, ?, ?, ?, ?)`
+    ).run(
+      'alarm_diary',
+      diaryChat,
+      '【每晚 23:00 全自动每日日志任务】',
+      sixHoursFromNowIso,
+      eighteenHoursAgoIso,
+      '已完成昨日日志整理。',
+      eighteenHoursAgoIso
+    );
+    db.prepare(
+      `INSERT INTO goal_tasks VALUES (?, ?, 'oc_group', 'goal', 'active', ?, 10800, 0, 2, ?, ?, ?, ?)`
+    ).run(
+      'goal_go2',
+      go2Chat,
+      'Supervise Go2 v0.3.post18 Phase 1 completion',
+      twoHoursFromNowIso,
+      oneHourAgoIso,
+      'Phase 1 收尾中',
+      oneHourAgoIso
+    );
+    db.close();
+
+    // Seed idle agy DB rows (not_fully_idle=0) to confirm Feishu goal_tasks remain authoritative
+    const agyDb = new Database(path.join(agyBaseDir, 'conversation_summaries.db'));
+    agyDb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT, preview TEXT, status TEXT, not_fully_idle INTEGER,
+        step_count INTEGER, last_modified_time TEXT, last_user_input_time TEXT
+      );
+    `);
+    agyDb.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      diaryConvId, '日记', 'done', 'CASCADE_RUN_STATUS_IDLE', 0, 120, eighteenHoursAgoIso, eighteenHoursAgoIso
+    );
+    agyDb.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      go2ConvId, 'skillmoe-go2', 'done', 'CASCADE_RUN_STATUS_IDLE', 0, 90, oneHourAgoIso, oneHourAgoIso
+    );
+    agyDb.close();
+
+    const monitor = new FeishuAgentMonitor({ feishuDir, agyBaseDir, enableFeishuApiLookup: false });
+    const agyEnricher = new AgyEnricher(agyBaseDir);
+    try {
+      const list = monitor.listSessions({ includeAll: true, agyEnricher });
+      const diary = list.find((s) => s.conversationId === diaryConvId)!;
+      const go2 = list.find((s) => s.conversationId === go2ConvId)!;
+
+      expect(diary.feishuGoalProgress?.active).toBe(true);
+      expect(diary.feishuGoalProgress?.mode).toBe('schedule');
+      expect(diary.feishuGoalProgress?.scheduleInfo?.intervalText).toBe('每 24h');
+
+      expect(go2.feishuGoalProgress?.active).toBe(true);
+      expect(go2.feishuGoalProgress?.mode).toBe('goal');
+      expect(go2.feishuGoalProgress?.scheduleInfo?.intervalText).toBe('每 3h');
+
+      for (const sess of [diary, go2]) {
+        const agy = agyEnricher.enrich(sess.conversationId!, nowMs);
+        const evalRes = evaluatePaneTransition({
+          hostId: 'local',
+          hostName: '本机',
+          raw: {
+            sessionId: '$feishu-agent',
+            sessionName: 'feishu-agent',
+            sessionAttached: true,
+            windowId: '@feishu-agent',
+            windowIndex: 1,
+            windowName: '飞书对话',
+            windowActive: false,
+            paneId: sess.paneId,
+            paneIndex: 1,
+            width: 120,
+            height: 40,
+            windowPaneCount: 2,
+            windowZoomed: false,
+            active: false,
+            dead: false,
+            currentCommand: 'agy',
+            paneTitle: sess.topicTitle ?? '飞书对话',
+            currentPath: sess.workspacePath,
+            pid: 0,
+          },
+          isAgent: true,
+          agentKind: 'agy',
+          conversationId: sess.conversationId,
+          plainCapture: null,
+          native: {
+            conversationTitle: sess.topicTitle,
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            stepCount: agy?.stepCount ?? 0,
+            isRunning: false,
+            isMonitoring: Boolean(sess.feishuGoalProgress?.active) || Boolean(agy?.isMonitoring),
+            goalProgress: sess.feishuGoalProgress ?? agy?.goalProgress ?? null,
+            lastModifiedMs: agy?.lastModifiedMs ?? sess.updatedAtMs,
+            source: 'native',
+          },
+          prev: null,
+          persisted: null,
+          isInitialPoll: true,
+          silenceThresholdMs: 5000,
+          now: nowMs,
+        });
+        expect(evalRes.pane.status).toBe('monitoring');
+        expect(evalRes.pane.goalProgress?.active).toBe(true);
+      }
+    } finally {
+      monitor.close();
+      agyEnricher.close();
+    }
+  });
 });

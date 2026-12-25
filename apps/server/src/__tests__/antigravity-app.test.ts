@@ -1013,4 +1013,352 @@ describe('Antigravity App Read-Only Discovery & Transcript Driver', () => {
     expect(parsed.turns[0].assistantReply).toBe('First answer');
     expect(parsed.turns[1].userPrompt).toBe('Reused step index after reply');
   });
+
+  it('does NOT keep stale IDLE App conversations stuck in monitoring (3h-old unfinished 3/4 checklist + idle subagent + fired 35s timer, or 20d-old Wait-cancelled 1m schedule)', () => {
+    const baseDir = makeTempDir('am-agyapp-stale-mon-');
+    const procRoot = makeTempDir('am-agyapp-stale-proc-');
+    const db = createAppSummaryDb(baseDir);
+
+    const nowMs = Date.parse('2026-12-25T09:30:00.000Z');
+    const threeHoursAgoIso = new Date(nowMs - 3 * 60 * 60 * 1000).toISOString();
+    const fiveDaysAgoIso = new Date(nowMs - 5 * 24 * 60 * 60 * 1000).toISOString();
+    const twentyDaysAgoIso = new Date(nowMs - 20 * 24 * 60 * 60 * 1000).toISOString();
+
+    const themeConvId = '7ab2fcda-7169-4f39-a740-7b64f38bf89a';
+    const themeSubagentId = '1c5c2dea-b0a1-4494-b210-95fc19000dd6';
+    const paperConvId = 'b6eebb91-9673-4164-a1f1-d78384ba3412';
+
+    // Repro 1: 7ab2fcda ("Antigravity Theme Missing Issue") — IDLE, not_fully_idle=0, 3h ago, open in App,
+    // 1 IDLE subagent from 5d ago, 5d-old fired 35s timer, 3h-old unfinished 3/4 steps + uncompleted GENERIC RUNNING run_command
+    insertSummaryRow(db, {
+      conversationId: themeConvId,
+      title: 'Antigravity Theme Missing Issue',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      stepCount: 239,
+      lastModifiedTime: threeHoursAgoIso,
+      lastUserInputTime: threeHoursAgoIso,
+      workspaceUris: '["file:///home/yy/workspace/theme"]',
+    });
+    insertSummaryRow(db, {
+      conversationId: themeSubagentId,
+      title: '',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      stepCount: 8,
+      lastModifiedTime: fiveDaysAgoIso,
+      parentConversationId: themeConvId,
+      nestingDepth: 1,
+      killed: 0,
+    });
+
+    // Repro 2: b6eebb91 ("写论文opus") — IDLE, not_fully_idle=0, 20d ago, NOT open in App,
+    // GENERIC RUNNING run_command -> schedule(60s, TimerCondition) -> GENERIC DONE "Wait cancelled" -> SYSTEM_MESSAGE finished -> clean reply
+    insertSummaryRow(db, {
+      conversationId: paperConvId,
+      title: '写论文opus',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      stepCount: 1191,
+      lastModifiedTime: twentyDaysAgoIso,
+      lastUserInputTime: twentyDaysAgoIso,
+      workspaceUris: '["file:///home/yy/Documents/Papers/rss2027"]',
+    });
+    db.close();
+
+    touchConvDb(baseDir, themeConvId);
+    touchConvDb(baseDir, paperConvId);
+
+    // Fake running Antigravity App language_server holding presence lock for themeConvId only
+    const presenceDir = path.join(baseDir, 'presence');
+    fs.mkdirSync(presenceDir, { recursive: true });
+    const lockFile = path.join(presenceDir, `${themeConvId}.lock`);
+    fs.writeFileSync(lockFile, '');
+    const appProcDir = path.join(procRoot, '1483');
+    const appFdDir = path.join(appProcDir, 'fd');
+    fs.mkdirSync(appFdDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(appProcDir, 'cmdline'),
+      ['/home/yy/Programs/Antigravity/resources/bin/language_server', '--app_data_dir', 'antigravity'].join('\0') + '\0'
+    );
+    fs.symlinkSync(lockFile, path.join(appFdDir, '144'));
+
+    writeTranscriptFiles(baseDir, themeConvId, {
+      full:
+        [
+          JSON.stringify({
+            step_index: 197,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: fiveDaysAgoIso,
+            tool_calls: [
+              {
+                name: 'schedule',
+                args: { DurationSeconds: 35, Prompt: 'Retry uploading spirit-dusk-theme.zip to Google Drive' },
+              },
+            ],
+          }),
+          JSON.stringify({
+            step_index: 198,
+            type: 'GENERIC',
+            status: 'RUNNING',
+            created_at: fiveDaysAgoIso,
+            content: `Tool is running as a background task with task id: ${themeConvId}/task-198\nTask Description: Timer: 35s`,
+          }),
+          JSON.stringify({
+            step_index: 200,
+            type: 'SYSTEM_MESSAGE',
+            status: 'DONE',
+            created_at: fiveDaysAgoIso,
+            content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${fiveDaysAgoIso} sender=${themeConvId}/task-198 content=Retry uploading`,
+          }),
+          JSON.stringify({
+            step_index: 220,
+            type: 'USER_INPUT',
+            status: 'DONE',
+            created_at: threeHoursAgoIso,
+            content: '<USER_REQUEST>\n可以的帮我更新appimage吧\n</USER_REQUEST>',
+          }),
+          JSON.stringify({
+            step_index: 235,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: threeHoursAgoIso,
+            tool_calls: [
+              {
+                name: 'update_steps',
+                args: {
+                  steps: [
+                    { status: 'done', title: 'Download official Antigravity.AppImage v2.43.1' },
+                    { status: 'done', title: 'Update AppArmor userns profile for AppImage' },
+                    { status: 'done', title: 'Switch launcher config and disable legacy timer' },
+                    { status: 'in_progress', title: 'Verify AppImage startup and built-in AutoUpdater' },
+                  ],
+                },
+              },
+              {
+                name: 'run_command',
+                args: { CommandLine: 'timeout 15s Antigravity.AppImage', toolSummary: 'Test AppImage launch' },
+              },
+            ],
+          }),
+          JSON.stringify({
+            step_index: 237,
+            type: 'GENERIC',
+            status: 'RUNNING',
+            created_at: threeHoursAgoIso,
+            content: `Tool is running as a background task with task id: ${themeConvId}/task-237\nTask Description: timeout 15s Antigravity.AppImage`,
+          }),
+          JSON.stringify({
+            step_index: 238,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: threeHoursAgoIso,
+            content: '正在运行 15 秒实测以观察 AppImage 的内置 [AutoUpdater] 日志，马上反馈结果。',
+          }),
+        ].join('\n') + '\n',
+    });
+
+    writeTranscriptFiles(baseDir, paperConvId, {
+      full:
+        [
+          JSON.stringify({
+            step_index: 1182,
+            type: 'USER_INPUT',
+            status: 'DONE',
+            created_at: twentyDaysAgoIso,
+            content: '<USER_REQUEST>\n可以的按照你的方案修改\n</USER_REQUEST>',
+          }),
+          JSON.stringify({
+            step_index: 1186,
+            type: 'GENERIC',
+            status: 'RUNNING',
+            created_at: twentyDaysAgoIso,
+            content: `Tool is running as a background task with task id: ${paperConvId}/task-1186\nTask Description: cd paper_stage1 && make pdf`,
+          }),
+          JSON.stringify({
+            step_index: 1187,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: twentyDaysAgoIso,
+            tool_calls: [
+              {
+                name: 'schedule',
+                args: {
+                  DurationSeconds: 60,
+                  Prompt: 'compress done?',
+                  TimerCondition: `${paperConvId}/task-1186`,
+                },
+              },
+            ],
+          }),
+          JSON.stringify({
+            step_index: 1188,
+            type: 'GENERIC',
+            status: 'DONE',
+            created_at: twentyDaysAgoIso,
+            content: `Wait cancelled (task ${paperConvId}/task-1186 has already finished).`,
+          }),
+          JSON.stringify({
+            step_index: 1189,
+            type: 'SYSTEM_MESSAGE',
+            status: 'DONE',
+            created_at: twentyDaysAgoIso,
+            content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${twentyDaysAgoIso} sender=${paperConvId}/task-1186 priority=MESSAGE_PRIORITY_HIGH content=Task id "${paperConvId}/task-1186" finished with result:\nCommand exited with code 0.`,
+          }),
+          JSON.stringify({
+            step_index: 1190,
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: twentyDaysAgoIso,
+            content: '两处已按方案改好，重新编译后论文仍是 6 页。',
+          }),
+        ].join('\n') + '\n',
+    });
+
+    const monitor = new AntigravityAppMonitor({
+      baseDir,
+      procRoot,
+      now: () => nowMs,
+    });
+    try {
+      const sessions = monitor.listSessions();
+      const byId = new Map(sessions.map((s) => [s.conversationId, s]));
+
+      const theme = byId.get(themeConvId)!;
+      expect(theme.isAppRunning).toBe(true);
+      expect(theme.isOpenInApp).toBe(true);
+      expect(theme.isRunning).toBe(false);
+      expect(theme.isMonitoring).toBe(false);
+      expect(theme.goalProgress).toBeNull();
+      expect(theme.currentProgress).toBeNull();
+      expect(theme.subagentCount).toBe(1);
+      expect(theme.activeSubagentCount).toBe(1);
+
+      const paper = byId.get(paperConvId)!;
+      expect(paper.isOpenInApp).toBe(false);
+      expect(paper.isRunning).toBe(false);
+      expect(paper.isMonitoring).toBe(false);
+      expect(paper.goalProgress).toBeNull();
+      expect(paper.currentProgress).toBeNull();
+    } finally {
+      monitor.close();
+    }
+  });
+
+  it('keeps genuinely running App cascades & live running subagents active while clearing stale states when App is verified closed', () => {
+    const baseDir = makeTempDir('am-agyapp-live-vs-closed-');
+    const procRootRunning = makeTempDir('am-agyapp-proc-up-');
+    const procRootClosed = makeTempDir('am-agyapp-proc-down-');
+    const db = createAppSummaryDb(baseDir);
+
+    const nowMs = Date.parse('2026-12-25T10:00:00.000Z');
+    const freshIso = new Date(nowMs - 2 * 60 * 1000).toISOString();
+    const oldIso = new Date(nowMs - 5 * 24 * 60 * 60 * 1000).toISOString();
+
+    const runningCascadeId = '11110000-aaaa-4bbb-8ccc-000000000001';
+    const liveSubParentId = '11110000-aaaa-4bbb-8ccc-000000000002';
+    const liveSubChildId = '11110000-aaaa-4bbb-8ccc-000000000003';
+    const staleSubParentId = '11110000-aaaa-4bbb-8ccc-000000000004';
+    const staleSubChildId = '11110000-aaaa-4bbb-8ccc-000000000005';
+
+    insertSummaryRow(db, {
+      conversationId: runningCascadeId,
+      title: 'Live Cascade',
+      status: 'CASCADE_RUN_STATUS_RUNNING',
+      notFullyIdle: 1,
+      lastModifiedTime: freshIso,
+    });
+    insertSummaryRow(db, {
+      conversationId: liveSubParentId,
+      title: 'Parent With Live Subagent',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      lastModifiedTime: freshIso,
+    });
+    insertSummaryRow(db, {
+      conversationId: liveSubChildId,
+      title: 'Live Worker',
+      status: 'CASCADE_RUN_STATUS_RUNNING',
+      notFullyIdle: 1,
+      lastModifiedTime: '0001-01-01 00:00:00+00:00',
+      parentConversationId: liveSubParentId,
+      nestingDepth: 1,
+      killed: 0,
+    });
+    insertSummaryRow(db, {
+      conversationId: staleSubParentId,
+      title: 'Parent With Stale Crashed Subagent',
+      status: 'CASCADE_RUN_STATUS_IDLE',
+      notFullyIdle: 0,
+      lastModifiedTime: oldIso,
+    });
+    insertSummaryRow(db, {
+      conversationId: staleSubChildId,
+      title: 'Stale Crashed Worker',
+      status: 'CASCADE_RUN_STATUS_RUNNING',
+      notFullyIdle: 1,
+      lastModifiedTime: oldIso,
+      parentConversationId: staleSubParentId,
+      nestingDepth: 1,
+      killed: 0,
+    });
+    db.close();
+
+    touchConvDb(baseDir, runningCascadeId);
+    touchConvDb(baseDir, liveSubParentId);
+    touchConvDb(baseDir, staleSubParentId);
+
+    // Running App proc root (contains Antigravity App language_server)
+    fs.mkdirSync(path.join(procRootRunning, '1483', 'fd'), { recursive: true });
+    fs.writeFileSync(
+      path.join(procRootRunning, '1483', 'cmdline'),
+      ['/opt/Antigravity/language_server', '--app_data_dir', 'antigravity'].join('\0') + '\0'
+    );
+
+    // Closed App proc root (contains numeric PID for unrelated CLI process, zero App language_server)
+    fs.mkdirSync(path.join(procRootClosed, '2001'), { recursive: true });
+    fs.writeFileSync(
+      path.join(procRootClosed, '2001', 'cmdline'),
+      ['/home/yy/.local/bin/language_server', '--app_data_dir', 'antigravity-cli'].join('\0') + '\0'
+    );
+
+    const monitorUp = new AntigravityAppMonitor({
+      baseDir,
+      procRoot: procRootRunning,
+      now: () => nowMs,
+    });
+    try {
+      const byId = new Map(monitorUp.listSessions().map((s) => [s.conversationId, s]));
+      expect(byId.get(runningCascadeId)?.isRunning).toBe(true);
+      expect(byId.get(runningCascadeId)?.isMonitoring).toBe(false);
+
+      expect(byId.get(liveSubParentId)?.isRunning).toBe(false);
+      expect(byId.get(liveSubParentId)?.isMonitoring).toBe(true);
+      expect(byId.get(liveSubParentId)?.goalProgress?.active).toBe(true);
+      expect(byId.get(liveSubParentId)?.goalProgress?.phaseLabel).toContain('子代理执行中');
+
+      // 5-day-old crashed subagent row must NOT keep parent in monitoring
+      expect(byId.get(staleSubParentId)?.isRunning).toBe(false);
+      expect(byId.get(staleSubParentId)?.isMonitoring).toBe(false);
+    } finally {
+      monitorUp.close();
+    }
+
+    const monitorDown = new AntigravityAppMonitor({
+      baseDir,
+      procRoot: procRootClosed,
+      now: () => nowMs,
+    });
+    try {
+      const byId = new Map(monitorDown.listSessions().map((s) => [s.conversationId, s]));
+      // Verified App closed -> neither stale cascade nor stale subagent stays active
+      expect(byId.get(runningCascadeId)?.isAppRunning).toBe(false);
+      expect(byId.get(runningCascadeId)?.isRunning).toBe(false);
+      expect(byId.get(runningCascadeId)?.isMonitoring).toBe(false);
+      expect(byId.get(liveSubParentId)?.isMonitoring).toBe(false);
+    } finally {
+      monitorDown.close();
+    }
+  });
 });

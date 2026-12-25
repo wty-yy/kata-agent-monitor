@@ -87,9 +87,11 @@ interface ParsedTranscriptInfo {
   steps: GoalStepItem[];
   schedule: {
     kind: 'timer' | 'cron';
+    cronExpr: string | null;
     intervalText: string;
     prompt: string | null;
     createdAtMs: number;
+    lastFiredAtMs: number | null;
     durationSec: number | null;
     isDaemon: boolean;
     activeByTranscript: boolean;
@@ -715,22 +717,132 @@ function extractTranscriptProgress(entries: TranscriptEntry[], fromIdx: number):
 
 interface ParsedScheduleEntry {
   kind: 'timer' | 'cron';
+  cronExpr: string | null;
   intervalText: string;
   prompt: string | null;
   createdAtMs: number;
+  lastFiredAtMs: number | null;
   durationSec: number | null;
   isDaemon: boolean;
   maxIterations: number | null;
   fireCount: number;
   taskId: string | null;
+  timerCondition: string | null;
   entryIdx: number;
   activeByTranscript: boolean;
 }
 
 const BG_TASK_ID_RE = /Tool is running as a background task with task id:\s*([^\s\r\n]+)/i;
 const BG_TASK_SCHEDULE_DESC_RE = /Task Description:\s*(?:Timer|Cron)\b/i;
+const SCHEDULE_CANCELLED_RE =
+  /\b(?:Wait|Timer|Cron|Schedule)\s+cancel(?:led|ed)\b|\bhas already finished\b/i;
 const SYS_MSG_SENDER_RE = /\bsender=([^\s\]]+)/i;
 const SYS_MSG_TASK_FINISHED_RE = /\bcontent=Task id\s+"[^"]+"\s+finished with result:/i;
+const TASK_FINISHED_ID_RE = /\bcontent=Task id\s+"([^"]+)"\s+finished with result:/i;
+const WAIT_CANCELLED_TASK_ID_RE =
+  /\bWait cancel(?:led|ed)\s*\(\s*task\s+([^\s)]+)\s+has already finished/i;
+
+function parseCronFieldMaxGap(field: string, minVal: number, maxVal: number): number | null {
+  const trimmed = field.trim();
+  if (!trimmed) return null;
+  const span = maxVal - minVal + 1;
+  if (trimmed === '*' || trimmed === '?') return 1;
+
+  const starStep = trimmed.match(/^\*\/(\d+)$/);
+  if (starStep) {
+    const step = Number.parseInt(starStep[1], 10);
+    return Number.isFinite(step) && step > 0 ? Math.min(span, step) : null;
+  }
+
+  const values = new Set<number>();
+  const normalizeVal = (v: number): number | null => {
+    if (!Number.isFinite(v)) return null;
+    if (minVal === 0 && maxVal === 6 && v === 7) return 0; // Sunday = 0 or 7
+    if (v < minVal || v > maxVal) return null;
+    return v;
+  };
+
+  for (const part of trimmed.split(',')) {
+    const token = part.trim();
+    if (!token) continue;
+    const [rangePart, stepPart] = token.split('/');
+    const step = stepPart !== undefined ? Number.parseInt(stepPart, 10) : 1;
+    if (!Number.isFinite(step) || step <= 0) return null;
+
+    if (rangePart === '*') {
+      for (let v = minVal; v <= maxVal; v += step) values.add(v);
+      continue;
+    }
+
+    const dashIdx = rangePart.indexOf('-');
+    if (dashIdx > 0) {
+      const a = Number.parseInt(rangePart.slice(0, dashIdx), 10);
+      const b = Number.parseInt(rangePart.slice(dashIdx + 1), 10);
+      if (!Number.isFinite(a) || !Number.isFinite(b) || a > b) return null;
+      for (let v = a; v <= b; v += step) {
+        const norm = normalizeVal(v);
+        if (norm !== null) values.add(norm);
+      }
+    } else {
+      const single = Number.parseInt(rangePart, 10);
+      const norm = normalizeVal(single);
+      if (norm === null) return null;
+      if (stepPart !== undefined) {
+        for (let v = norm; v <= maxVal; v += step) values.add(v);
+      } else {
+        values.add(norm);
+      }
+    }
+  }
+
+  if (values.size === 0) return null;
+  if (values.size === 1) return span;
+
+  const sorted = Array.from(values).sort((a, b) => a - b);
+  let maxGap = 0;
+  for (let i = 1; i < sorted.length; i++) {
+    maxGap = Math.max(maxGap, sorted[i] - sorted[i - 1]);
+  }
+  maxGap = Math.max(maxGap, sorted[0] + span - sorted[sorted.length - 1]);
+  return Math.max(1, maxGap);
+}
+
+/**
+ * Estimates the maximum expected interval between consecutive firings of a 5-field cron expression
+ * (or standard `@hourly`/`@daily`/`@weekly`/`@monthly` macro) in milliseconds.
+ * Falls back conservatively to 24 hours for unrecognized syntax.
+ */
+export function estimateCronMaxIntervalMs(cronExpr: string): number {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const HOUR_MS = 60 * 60 * 1000;
+  const MIN_MS = 60 * 1000;
+
+  const trimmed = (cronExpr ?? '').trim().toLowerCase();
+  if (!trimmed) return DAY_MS;
+
+  if (trimmed === '@hourly') return HOUR_MS;
+  if (trimmed === '@daily' || trimmed === '@midnight') return DAY_MS;
+  if (trimmed === '@weekly') return 7 * DAY_MS;
+  if (trimmed === '@monthly') return 31 * DAY_MS;
+  if (trimmed === '@yearly' || trimmed === '@annually') return 366 * DAY_MS;
+
+  const fields = trimmed.split(/\s+/);
+  if (fields.length !== 5) return DAY_MS;
+  const [minField, hourField, domField, monthField, dowField] = fields;
+
+  if (monthField !== '*') return 366 * DAY_MS;
+  if (domField !== '*' && domField !== '?') return 31 * DAY_MS;
+  if (dowField !== '*' && dowField !== '?') {
+    const gapDays = parseCronFieldMaxGap(dowField, 0, 6) ?? 7;
+    return gapDays * DAY_MS;
+  }
+  if (hourField !== '*') {
+    const gapHours = parseCronFieldMaxGap(hourField, 0, 23) ?? 24;
+    return gapHours * HOUR_MS;
+  }
+  const gapMins = parseCronFieldMaxGap(minField, 0, 59) ?? 60;
+  return gapMins * MIN_MS;
+}
 
 function scanEntriesForSchedule(
   entries: TranscriptEntry[],
@@ -769,9 +881,12 @@ function scanEntriesForSchedule(
             Number.isFinite(maxIterNum) && maxIterNum > 0 ? maxIterNum : null;
           const prompt = unquoteJsonString(args.Prompt);
           const isDaemon = args.IsDaemon === true || String(args.IsDaemon) === 'true';
+          const timerCondition = unquoteJsonString(args.TimerCondition);
 
-          // Look ahead at immediately following GENERIC tool outputs to capture the exact schedule taskId
+          // Look ahead at immediately following GENERIC tool outputs to capture the exact schedule
+          // taskId or detect immediate synchronous cancellation (e.g. `Wait cancelled (task ... has already finished)`) / error.
           let taskId: string | null = null;
+          let startedActive = true;
           for (let j = i + 1; j < Math.min(entries.length, i + 9); j++) {
             const next = entries[j];
             if (
@@ -781,10 +896,23 @@ function scanEntriesForSchedule(
             ) {
               break;
             }
-            if (next.type === 'GENERIC' && typeof next.content === 'string') {
-              const idMatch = next.content.match(BG_TASK_ID_RE);
-              if (idMatch && (hasOnlySchedule || BG_TASK_SCHEDULE_DESC_RE.test(next.content))) {
+            if (next.type === 'GENERIC') {
+              const nextContent = typeof next.content === 'string' ? next.content : '';
+              const idMatch = nextContent.match(BG_TASK_ID_RE);
+              if (idMatch && (hasOnlySchedule || BG_TASK_SCHEDULE_DESC_RE.test(nextContent))) {
                 taskId = idMatch[1].trim();
+                break;
+              }
+              if (nextContent && SCHEDULE_CANCELLED_RE.test(nextContent) && !idMatch) {
+                startedActive = false;
+                break;
+              }
+              if (
+                hasOnlySchedule &&
+                (String(next.status ?? '').toUpperCase() === 'ERROR' ||
+                  (typeof next.exit_code === 'number' && next.exit_code !== 0))
+              ) {
+                startedActive = false;
                 break;
               }
             }
@@ -793,30 +921,36 @@ function scanEntriesForSchedule(
           if (cron) {
             tracked.push({
               kind: 'cron',
+              cronExpr: cron,
               intervalText: `Cron ${cron}`,
               prompt,
               createdAtMs: entryTime,
+              lastFiredAtMs: null,
               durationSec: null,
               isDaemon,
               maxIterations,
               fireCount: 0,
               taskId,
+              timerCondition: null,
               entryIdx: i,
-              activeByTranscript: true,
+              activeByTranscript: startedActive,
             });
           } else if (Number.isFinite(durNum) && durNum > 0) {
             tracked.push({
               kind: 'timer',
+              cronExpr: null,
               intervalText: `每 ${formatDurationLabel(durNum)}`,
               prompt,
               createdAtMs: entryTime,
+              lastFiredAtMs: null,
               durationSec: durNum,
               isDaemon,
               maxIterations: null,
               fireCount: 0,
               taskId,
+              timerCondition,
               entryIdx: i,
-              activeByTranscript: true,
+              activeByTranscript: startedActive,
             });
           }
         } else if (tc.name === 'manage_task') {
@@ -839,13 +973,34 @@ function scanEntriesForSchedule(
       }
     } else if (entry.type === 'SYSTEM_MESSAGE') {
       const content = typeof entry.content === 'string' ? entry.content : '';
-      // Ignore Swarm board notifications and unrelated run_command background task completions
-      if (content.includes('[board]') || SYS_MSG_TASK_FINISHED_RE.test(content)) {
+      // Ignore Swarm board notifications
+      if (content.includes('[board]')) {
         continue;
       }
+      const isTaskFinished = SYS_MSG_TASK_FINISHED_RE.test(content);
       const senderId = content.match(SYS_MSG_SENDER_RE)?.[1]?.trim() ?? null;
       for (const sched of tracked) {
         if (!sched.activeByTranscript || i <= sched.entryIdx) continue;
+        const cond = sched.timerCondition?.trim() ?? '';
+        const condLower = cond.toLowerCase();
+        const cancelledByCondition =
+          sched.kind === 'timer' &&
+          cond.length > 0 &&
+          condLower !== 'never' &&
+          (condLower === 'any' || (senderId !== null && cond === senderId));
+
+        if (isTaskFinished) {
+          // Unrelated run_command task completions must NOT cancel independent timers/crons,
+          // UNLESS the timer explicitly registered TimerCondition matching this task (or 'any').
+          if (cancelledByCondition) {
+            sched.activeByTranscript = false;
+          }
+          continue;
+        }
+        if (cancelledByCondition) {
+          sched.activeByTranscript = false;
+          continue;
+        }
         if (sched.taskId && senderId && sched.taskId !== senderId) {
           continue;
         }
@@ -853,6 +1008,7 @@ function scanEntriesForSchedule(
           sched.activeByTranscript = false;
         } else if (sched.kind === 'cron') {
           sched.fireCount += 1;
+          sched.lastFiredAtMs = entryTime;
           if (sched.maxIterations !== null && sched.fireCount >= sched.maxIterations) {
             sched.activeByTranscript = false;
           }
@@ -866,7 +1022,7 @@ function scanEntriesForSchedule(
       return tracked[i];
     }
   }
-  return tracked.length > 0 ? tracked[tracked.length - 1] : null;
+  return null;
 }
 
 interface SwarmSnapshotInfo {
@@ -1477,15 +1633,16 @@ export class AgyEnricher {
       const schedule: ParsedTranscriptInfo['schedule'] = scannedSchedule
         ? {
             kind: scannedSchedule.kind,
+            cronExpr: scannedSchedule.cronExpr,
             intervalText: scannedSchedule.intervalText,
             prompt: scannedSchedule.prompt,
             createdAtMs: scannedSchedule.createdAtMs,
+            lastFiredAtMs: scannedSchedule.lastFiredAtMs,
             durationSec: scannedSchedule.durationSec,
             isDaemon: scannedSchedule.isDaemon,
             activeByTranscript: scannedSchedule.activeByTranscript,
           }
         : null;
-      const scheduleEntryIdx = scannedSchedule ? scannedSchedule.entryIdx : -1;
 
       for (let i = scanStart; i < entries.length; i++) {
         const entry = entries[i];
@@ -1519,16 +1676,67 @@ export class AgyEnricher {
         }
       }
 
-      // Inspect last few entries for active GENERIC RUNNING background task (e.g. schedule timer or long command)
-      for (let i = Math.max(scanStart, entries.length - 5); i < entries.length; i++) {
+      // Track genuinely uncompleted non-schedule background tools near the tail of the append-only
+      // JSONL transcript. Note: a `GENERIC status=RUNNING` line is never mutated in place when its
+      // task completes — completion arrives later as a `SYSTEM_MESSAGE` / `Wait cancelled` / `manage_task(kill)`.
+      // Never resurrect a previously fired/cancelled schedule from an unrelated `GENERIC status=RUNNING` entry!
+      const bgScanStart = Math.max(scanStart, entries.length - 12);
+      const anonBgWindowStart = Math.max(scanStart, entries.length - 5);
+      const activeBgTaskIds = new Set<string>();
+      let hasAnonymousBgRunning = false;
+
+      for (let i = bgScanStart; i < entries.length; i++) {
         const entry = entries[i];
-        if (entry.type === 'GENERIC' && String(entry.status ?? '').toUpperCase() === 'RUNNING') {
-          hasRunningBackgroundTool = true;
-          if (schedule && i > scheduleEntryIdx) {
-            schedule.activeByTranscript = true;
+        const content = typeof entry.content === 'string' ? entry.content : '';
+        if (entry.type === 'GENERIC') {
+          const upperStatus = String(entry.status ?? '').toUpperCase();
+          if (upperStatus === 'RUNNING') {
+            if (BG_TASK_SCHEDULE_DESC_RE.test(content)) {
+              // Timer/Cron background tasks are governed strictly by scanEntriesForSchedule + scheduleActive
+              continue;
+            }
+            const idMatch = content.match(BG_TASK_ID_RE);
+            if (idMatch?.[1]) {
+              activeBgTaskIds.add(idMatch[1].trim());
+            } else if (i >= anonBgWindowStart) {
+              hasAnonymousBgRunning = true;
+            }
+          } else if (content) {
+            const cancelledMatch = content.match(WAIT_CANCELLED_TASK_ID_RE);
+            if (cancelledMatch?.[1]) {
+              activeBgTaskIds.delete(cancelledMatch[1].trim());
+            }
+          }
+        } else if (entry.type === 'SYSTEM_MESSAGE') {
+          if (content.includes('[board]')) continue;
+          const finId = content.match(TASK_FINISHED_ID_RE)?.[1]?.trim();
+          if (finId) {
+            activeBgTaskIds.delete(finId);
+          }
+          const senderId = content.match(SYS_MSG_SENDER_RE)?.[1]?.trim();
+          if (senderId) {
+            activeBgTaskIds.delete(senderId);
+          }
+          if (hasAnonymousBgRunning) {
+            hasAnonymousBgRunning = false;
+          }
+        } else if (isAssistantEntry(entry) && Array.isArray(entry.tool_calls)) {
+          for (const tc of entry.tool_calls) {
+            if (tc?.name !== 'manage_task') continue;
+            const args = parseToolArgs(tc);
+            const action = unquoteJsonString(args?.Action ?? args?.action)?.toLowerCase();
+            if (action !== 'kill') continue;
+            const killedTaskId = unquoteJsonString(args?.TaskId ?? args?.taskId);
+            if (killedTaskId) {
+              activeBgTaskIds.delete(killedTaskId);
+            } else {
+              activeBgTaskIds.clear();
+              hasAnonymousBgRunning = false;
+            }
           }
         }
       }
+      hasRunningBackgroundTool = activeBgTaskIds.size > 0 || hasAnonymousBgRunning;
 
       // Determine whether the transcript already ended on a clean final assistant reply
       // with no trailing tool calls or running background tasks (prevents post-turn not_fully_idle
@@ -1644,6 +1852,7 @@ export class AgyEnricher {
       const percent = totalSteps > 0 ? Math.round((doneSteps / totalSteps) * 100) : null;
 
       // Determine whether a schedule timer/cron is actively waiting
+      const hasSummaryStatus = Boolean(status);
       let scheduleActive = false;
       let scheduleInfo: GoalProgress['scheduleInfo'] = null;
       if (transcript.schedule) {
@@ -1655,14 +1864,33 @@ export class AgyEnricher {
           const timerHardExpired =
             sched.durationSec !== null &&
             now > sched.createdAtMs + sched.durationSec * 1000 + 120_000;
+          const recentlyCreatedTimer = now - sched.createdAtMs <= 30_000;
           scheduleActive =
             sched.activeByTranscript &&
-            ((!timerHardExpired && (notFullyIdle || timerNotExpired)) ||
-              transcript.hasRunningBackgroundTool);
+            !timerHardExpired &&
+            (notFullyIdle ||
+              (timerNotExpired && (!hasSummaryStatus || recentlyCreatedTimer)));
         } else {
+          const expectedIntervalMs = estimateCronMaxIntervalMs(sched.cronExpr ?? '');
+          const lastCronActivityMs = Math.max(sched.lastFiredAtMs ?? 0, sched.createdAtMs);
+          const cronElapsedMs =
+            lastCronActivityMs > 0 ? Math.max(0, now - lastCronActivityMs) : 0;
+          const cronHardStale =
+            lastCronActivityMs > 0 &&
+            cronElapsedMs > Math.max(expectedIntervalMs * 3 + 60 * 60_000, 6 * 60 * 60_000);
+          const daemonWindowAlive =
+            lastCronActivityMs > 0 &&
+            cronElapsedMs <= Math.max(expectedIntervalMs * 1.5 + 15 * 60_000, 30 * 60_000);
+          const noSummaryWindowAlive =
+            !hasSummaryStatus &&
+            lastCronActivityMs > 0 &&
+            cronElapsedMs <= Math.max(expectedIntervalMs + 15 * 60_000, 30 * 60_000);
           scheduleActive =
             sched.activeByTranscript &&
-            (notFullyIdle || sched.isDaemon || transcript.hasRunningBackgroundTool);
+            !cronHardStale &&
+            (notFullyIdle ||
+              (sched.isDaemon && daemonWindowAlive) ||
+              noSummaryWindowAlive);
         }
 
         if (scheduleActive) {
@@ -1744,7 +1972,11 @@ export class AgyEnricher {
       const goalStepsActive =
         (transcript.isGoalTurn || Boolean(transcript.goalTitle)) &&
         hasUnfinishedSteps &&
-        (isRunning || backgroundActive || scheduleActive || swarmActive || isRecentlyUpdated);
+        (isRunning ||
+          backgroundActive ||
+          scheduleActive ||
+          swarmActive ||
+          (!hasSummaryStatus && isRecentlyUpdated && !transcript.hasCleanFinalReply));
 
       const isMonitoring = !isRunning && (scheduleActive || swarmActive || goalStepsActive || backgroundActive);
 
@@ -1833,7 +2065,7 @@ export class AgyEnricher {
           currentProgress = parts.slice(0, 2).join('\n');
         } else if (waitingForUser && promptHint) {
           currentProgress = `等待确认：${promptHint}`;
-        } else if (transcript.hasRunningBackgroundTool) {
+        } else if (transcript.hasRunningBackgroundTool && notFullyIdle && isRecentlyUpdated) {
           currentProgress = '后台任务执行中...';
         } else if (isRunning) {
           currentProgress = '正在思考并处理中...';
