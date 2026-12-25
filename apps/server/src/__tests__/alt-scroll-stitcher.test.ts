@@ -2488,6 +2488,327 @@ describe('AltScrollStitcher', () => {
     expect(vimVp.lines).toHaveLength(10);
     expect(vimVp.lines[6]).toBe('line 7');
   });
+
+  it('leaves zero residual /usage modal lines after Esc across 108x28 (%13 layout), 213x56, scrolled /usage, and /model /help /agents /mcp / alt+s Swarm modals', () => {
+    const RESIDUE_RE =
+      /GEMINI MODELS|CLAUDE AND GPT MODELS|Weekly Limit Remaining|Five Hour Limit Remaining|Models & Quota|Switch Model|Create New Agents|MCP Servers|Swarm Board Overlay|esc Close|esc Go Back/;
+
+    const makeNormalBottom = (W: number, promptText = '') => {
+      const DIV = '─'.repeat(W);
+      return [
+        DIV,
+        promptText ? `> ${promptText}` : '>',
+        DIV,
+        '  ● Swarm(Fix outdoor SLAM tilt drift (todo2))  Done · 24 posts · alt+s board · alt+x dismiss',
+        DIV,
+        `? for shortcuts${' '.repeat(Math.max(2, W - 34))}Gemini Neon · xhigh`,
+      ];
+    };
+
+    const quotaPanelLines = [
+      '└ Models & Quota',
+      '',
+      '  Account: user@example.com',
+      '',
+      'GEMINI MODELS',
+      '  Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini',
+      '  Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)',
+      '',
+      '  Weekly Limit Remaining',
+      '    [██████████████████████████████████████░░░░░░░░░░░░] 77.62%',
+      '    Refreshes in 2d 0h 7m',
+      '',
+      '  Five Hour Limit Remaining',
+      '    [██████████████████████████████████████████████░░░░] 94.77%',
+      '    Refreshes in 4h 14m',
+      '',
+      '',
+      'CLAUDE AND GPT MODELS',
+      '  Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+      '',
+      '  Weekly Limit Remaining',
+      '    [░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░] 0.00%',
+      '    Refreshes in 1d 14h 37m',
+      '',
+      '  Five Hour Limit Remaining',
+      '    Disabled: You have hit your weekly limit, the 5-hour limit does not currently apply.',
+      '',
+      'PLAN  Google AI Ultra',
+      '  You are subscribed to the best Google AI plan.',
+      '',
+      '  │Within each group, models share a weekly limit and a 5-hour limit.',
+      '  │consumed proportionally to the cost of the tokens.',
+      '  │longer with shorter tasks.',
+      '  │limit smooths out aggregate demand.',
+      '  │across all users.',
+      '  │tier.',
+      '',
+      '  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close',
+      '                                                                                         Gemini Neon · xhigh',
+    ];
+
+    const expectZeroResidue = (
+      stitcher: AltScrollStitcher,
+      expectedNormalLines: string[],
+      viewportOpts: { viewportRows: number; chromeMode?: 'pinned' | 'inline'; wrapCols?: number | null; overscanRows?: number }
+    ) => {
+      const snap = stitcher.getSnapshot();
+      expect(snap.topChrome.some((l) => RESIDUE_RE.test(l))).toBe(false);
+      expect(snap.bodyLines.some((b) => RESIDUE_RE.test(b.raw))).toBe(false);
+      expect(snap.bottomChrome.some((l) => RESIDUE_RE.test(l))).toBe(false);
+      const vp = stitcher.renderViewport(viewportOpts);
+      expect(vp.isAtLiveBottom).toBe(true);
+      expect(vp.remoteScrolledUp).toBe(false);
+      expect(vp.lines.some((l) => RESIDUE_RE.test(l))).toBe(false);
+      if (
+        viewportOpts.chromeMode !== 'inline' &&
+        !viewportOpts.wrapCols &&
+        viewportOpts.viewportRows === expectedNormalLines.length
+      ) {
+        expect(vp.lines).toEqual(expectedNormalLines);
+      }
+    };
+
+    // Case 1: Real 213x56 desktop agy /usage -> Esc (previously leaked all 42 rows of /usage at tail of body!)
+    {
+      const W = 213;
+      const H = 56;
+      const DIV = '─'.repeat(W);
+      const body50 = Array.from({ length: 50 }, (_, i) => `  • transcript row ${String(i).padStart(2, '0')}: SLAM check`);
+      const normal = [...body50, ...makeNormalBottom(W)];
+      const usage56 = [...body50.slice(36), DIV, '>', DIV, ...quotaPanelLines];
+      expect(usage56).toHaveLength(H);
+      expect(detectAltScreenOverlayRegions(usage56, 45, W).bottomChromeStart).toBe(14);
+
+      const s = new AltScrollStitcher();
+      s.ingestFrame({ paneKey: 'local::%13-56', width: W, height: H, lines: normal, cursorX: 2, cursorY: 51, alternateOn: true });
+      s.ingestFrame({ paneKey: 'local::%13-56', width: W, height: H, lines: usage56, cursorX: 48, cursorY: 45, cursorVisible: false, alternateOn: true });
+      const vpOpen = s.renderViewport({ viewportRows: H, chromeMode: 'pinned' });
+      expect(vpOpen.lines.some((l) => l.includes('GEMINI MODELS'))).toBe(true);
+      expect(vpOpen.lines.some((l) => l.includes('CLAUDE AND GPT MODELS'))).toBe(true);
+
+      s.ingestFrame({ paneKey: 'local::%13-56', width: W, height: H, lines: normal, cursorX: 2, cursorY: 51, alternateOn: true });
+      expectZeroResidue(s, normal, { viewportRows: H, chromeMode: 'pinned' });
+    }
+
+    // Case 2: Exact %13 108x28 geometry — normal (with Helium banner + Swarm bar) -> /usage autocomplete ->
+    // /usage modal (only 2 body rows above composer!) -> scroll inside /usage -> Esc
+    {
+      const W = 108;
+      const H = 28;
+      const DIV = '─'.repeat(W);
+      const body22 = [
+        ...Array.from({ length: 17 }, (_, i) => `  • %13 transcript row ${String(i).padStart(2, '0')}: bundle verified`),
+        '',
+        '',
+        ' ┃ Introducing Gemini Helium',
+        ' ┃ The next evolution of Gemini models for efficient, fast tasks.',
+        ' ┃ esc to dismiss',
+      ];
+      const normal = [...body22, ...makeNormalBottom(W)];
+      const autocomplete = [
+        ...body22.slice(2),
+        DIV,
+        '> /usage',
+        DIV,
+        '> /usage  View model quota usage',
+        '',
+        '  ↑/↓ Navigate · enter Select · tab Complete',
+        '-- INSERT -- esc to cancel                                                               Gemini Neon · xhigh',
+      ];
+      const usage28Open = [
+        ' ┃ esc to dismiss',
+        '',
+        DIV,
+        '>',
+        DIV,
+        ...quotaPanelLines.slice(0, 19),
+        '  (1–15 of 32 lines)',
+        '',
+        '  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close',
+        '                                                                                         Gemini Neon · xhigh',
+      ];
+      const usage28Scrolled = [
+        ' ┃ esc to dismiss',
+        '',
+        DIV,
+        '>',
+        DIV,
+        ...quotaPanelLines.slice(0, 4),
+        ...quotaPanelLines.slice(8, 23),
+        '  (5–19 of 32 lines)',
+        '',
+        '  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close',
+        '                                                                                         Gemini Neon · xhigh',
+      ];
+      expect(usage28Open).toHaveLength(H);
+      expect(detectAltScreenOverlayRegions(usage28Open, 27, W).bottomChromeStart).toBe(2);
+
+      const s = new AltScrollStitcher();
+      s.ingestFrame({ paneKey: 'local::%13', width: W, height: H, lines: normal, cursorX: 2, cursorY: 23, alternateOn: true });
+      s.ingestFrame({ paneKey: 'local::%13', width: W, height: H, lines: autocomplete, cursorX: 8, cursorY: 21, alternateOn: true });
+      s.ingestFrame({ paneKey: 'local::%13', width: W, height: H, lines: usage28Open, cursorX: 90, cursorY: 27, cursorVisible: false, alternateOn: true });
+      expect(s.renderViewport({ viewportRows: H, chromeMode: 'pinned' }).lines.some((l) => l.includes('GEMINI MODELS'))).toBe(true);
+      s.ingestFrame({ paneKey: 'local::%13', width: W, height: H, lines: usage28Scrolled, cursorX: 90, cursorY: 27, cursorVisible: false, alternateOn: true });
+      expect(s.renderViewport({ viewportRows: H, chromeMode: 'pinned' }).lines.some((l) => l.includes('0.00%'))).toBe(true);
+
+      s.ingestFrame({ paneKey: 'local::%13', width: W, height: H, lines: normal, cursorX: 2, cursorY: 23, alternateOn: true });
+      expectZeroResidue(s, normal, { viewportRows: H, chromeMode: 'pinned' });
+      // Also verify mobile inline + overscan viewport renders cleanly with zero residue
+      expectZeroResidue(s, normal, { viewportRows: 33, wrapCols: 49, chromeMode: 'inline', overscanRows: 10 });
+    }
+
+    // Case 3: Tall cached history (80 lines) + 108x28 /model (with Esc appending `Exited /model command`) &
+    // alt+s Swarm board opened while draft text is in composer -> Esc preserves all history with zero residue
+    {
+      const W = 108;
+      const H = 28;
+      const DIV = '─'.repeat(W);
+      const fullHist = Array.from({ length: 80 }, (_, i) => `  history line ${String(i).padStart(2, '0')}: SLAM log`);
+      const s = new AltScrollStitcher();
+      for (const st of [0, 8, 16, 24, 32, 40, 48, 56, 58]) {
+        s.ingestFrame({
+          paneKey: 'local::%13-hist',
+          width: W,
+          height: H,
+          lines: [...fullHist.slice(st, st + 22), ...makeNormalBottom(W)],
+          cursorX: 2,
+          cursorY: 23,
+          alternateOn: true,
+        });
+      }
+      expect(s.getBodyLineCount()).toBe(80);
+
+      // Open /model on 108x28 (composer pushed to row 2, 2 body rows visible)
+      const model28 = [
+        fullHist[78],
+        fullHist[79],
+        DIV,
+        '>',
+        DIV,
+        'Switch Model',
+        '',
+        '  Search:',
+        '          ────────────────────',
+        '',
+        '> Gemini Neon       (current)',
+        '  Gemini Carbon',
+        '  Gemini Helium',
+        '  Gemini Hydrogen',
+        '  Orchestrator',
+        '  Claude Opus 5.5',
+        '  Claude Sonnet 5.5',
+        '',
+        '  Effort  ◂  ●━━━━●━━━━●━━━━◉  ▸',
+        '             low  med  high xhigh',
+        '',
+        '',
+        'Keyboard: ↑/↓ Navigate  ←/→ Effort  enter Select  esc Go Back',
+        '',
+        '                                                                                         Gemini Neon · xhigh',
+      ];
+      s.ingestFrame({ paneKey: 'local::%13-hist', width: W, height: H, lines: model28, cursorX: 90, cursorY: 27, cursorVisible: false, alternateOn: true });
+      const afterModel = [...fullHist.slice(61, 80), '> /model', '  ⎿  Exited /model command', '', ...makeNormalBottom(W, 'fix tilt drift')];
+      s.ingestFrame({ paneKey: 'local::%13-hist', width: W, height: H, lines: afterModel, cursorX: 16, cursorY: 23, alternateOn: true });
+      expectZeroResidue(s, afterModel, { viewportRows: H, chromeMode: 'pinned' });
+      expect(s.getBodyLineCount()).toBe(83);
+
+      // Now open alt+s Swarm board while composer holds draft `> fix tilt drift`
+      const swarmModal28 = [
+        '  ⎿  Exited /model command',
+        '',
+        DIV,
+        '> fix tilt drift',
+        DIV,
+        'Swarm Board Overlay (24 posts)',
+        ...Array.from({ length: 19 }, (_, k) => `  #${k + 1} worker: status update ${k}`),
+        '',
+        '  ↑/↓ Scroll · esc Close',
+        '                                                                                         Gemini Neon · xhigh',
+      ];
+      expect(detectAltScreenOverlayRegions(swarmModal28, 27, W).bottomChromeStart).toBe(2);
+      s.ingestFrame({ paneKey: 'local::%13-hist', width: W, height: H, lines: swarmModal28, cursorX: 90, cursorY: 27, cursorVisible: false, alternateOn: true });
+      s.ingestFrame({ paneKey: 'local::%13-hist', width: W, height: H, lines: afterModel, cursorX: 16, cursorY: 23, alternateOn: true });
+      expectZeroResidue(s, afterModel, { viewportRows: H, chromeMode: 'pinned' });
+      expect(s.getBodyLineCount()).toBe(83);
+    }
+
+    // Case 4: Full-screen modal (no composer, scrolled internally creating topChrome) AND short 3-line conversation -> Esc
+    {
+      const W = 108;
+      const H = 28;
+      const shortBody = [
+        '> check quota',
+        'Ready.',
+        ' ┃ Introducing Gemini Helium',
+        ...Array.from({ length: 19 }, () => ''),
+      ];
+      const normalShort = [...shortBody, ...makeNormalBottom(W)];
+      const fullScreenModal0 = [
+        '└ Models & Quota',
+        '',
+        '  Account: user@example.com',
+        '',
+        ...quotaPanelLines.slice(4, 24),
+        '  (1–20 of 32 lines)',
+        '',
+        '  ↑/↓ Scroll · esc Close',
+        '                                                                                         Gemini Neon · xhigh',
+      ];
+      const fullScreenModalScrolled = [
+        '└ Models & Quota',
+        '',
+        '  Account: user@example.com',
+        '',
+        ...quotaPanelLines.slice(8, 28),
+        '  (5–24 of 32 lines)',
+        '',
+        '  ↑/↓ Scroll · esc Close',
+        '                                                                                         Gemini Neon · xhigh',
+      ];
+      const s = new AltScrollStitcher();
+      s.ingestFrame({ paneKey: 'local::%fs-modal', width: W, height: H, lines: normalShort, cursorX: 2, cursorY: 23, alternateOn: true });
+      s.ingestFrame({ paneKey: 'local::%fs-modal', width: W, height: H, lines: fullScreenModal0, cursorX: 90, cursorY: 27, cursorVisible: false, alternateOn: true });
+      s.ingestFrame({ paneKey: 'local::%fs-modal', width: W, height: H, lines: fullScreenModalScrolled, cursorX: 90, cursorY: 27, cursorVisible: false, alternateOn: true });
+      s.ingestFrame({ paneKey: 'local::%fs-modal', width: W, height: H, lines: normalShort, cursorX: 2, cursorY: 23, alternateOn: true });
+      expectZeroResidue(s, normalShort, { viewportRows: H, chromeMode: 'pinned' });
+    }
+
+    // Case 5: Defense-in-depth — unclassified bottom-half modals WITHOUT composer box (both shifted AND unshifted) -> Esc
+    {
+      const W = 108;
+      const H = 28;
+      const body22 = Array.from({ length: 22 }, (_, i) => `  transcript row ${String(i).padStart(2, '0')}: output`);
+      const normal = [...body22, ...makeNormalBottom(W)];
+
+      // 5a: Unclassified shifted bottom-half modal (no composer box, no footer hint)
+      const shiftedModal = [
+        ...body22.slice(16),
+        'GEMINI MODELS',
+        '  Weekly Limit Remaining',
+        ...Array.from({ length: 20 }, (_, k) => `  CLAUDE AND GPT MODELS item ${k}`),
+      ];
+      const sShifted = new AltScrollStitcher();
+      sShifted.ingestFrame({ paneKey: 'local::%unclass-shift', width: W, height: H, lines: normal, cursorX: 2, cursorY: 23, alternateOn: true });
+      sShifted.ingestFrame({ paneKey: 'local::%unclass-shift', width: W, height: H, lines: shiftedModal, cursorX: 0, cursorY: 27, cursorVisible: false, alternateOn: true });
+      sShifted.ingestFrame({ paneKey: 'local::%unclass-shift', width: W, height: H, lines: normal, cursorX: 2, cursorY: 23, alternateOn: true });
+      expectZeroResidue(sShifted, normal, { viewportRows: H, chromeMode: 'pinned' });
+
+      // 5b: Unclassified unshifted bottom-half modal (top 7 rows stay at 0..6 > 25% overlap, bottom 21 rows replaced)
+      const unshiftedModal = [
+        ...body22.slice(0, 7),
+        'GEMINI MODELS',
+        '  Weekly Limit Remaining',
+        ...Array.from({ length: 18 }, (_, k) => `  CLAUDE AND GPT MODELS row ${k}`),
+        '  esc to close',
+      ];
+      const sUnshifted = new AltScrollStitcher();
+      sUnshifted.ingestFrame({ paneKey: 'local::%unclass-unshift', width: W, height: H, lines: normal, cursorX: 2, cursorY: 23, alternateOn: true });
+      sUnshifted.ingestFrame({ paneKey: 'local::%unclass-unshift', width: W, height: H, lines: unshiftedModal, cursorX: 0, cursorY: 27, cursorVisible: false, alternateOn: true });
+      sUnshifted.ingestFrame({ paneKey: 'local::%unclass-unshift', width: W, height: H, lines: normal, cursorX: 2, cursorY: 23, alternateOn: true });
+      expectZeroResidue(sUnshifted, normal, { viewportRows: H, chromeMode: 'pinned' });
+    }
+  });
 });
 
 describe('pane-term-delta signed screenShift (-12..+12)', () => {
