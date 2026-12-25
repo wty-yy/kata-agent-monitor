@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import clsx from 'clsx';
 import ReactMarkdown, { type Components } from 'react-markdown';
@@ -16,26 +16,36 @@ import {
   Copy,
   Folder,
   ImagePlus,
+  Inbox,
+  Info,
   Loader2,
   MessageSquare,
+  Pause,
+  Play,
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
   Square,
   TerminalSquare,
+  Trash2,
   User,
   Wrench,
   X,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import type {
   ConversationToolStep,
   ConversationTranscriptResponse,
   ConversationTurnItem,
+  FeishuCardActionRequest,
+  FeishuCardActionResponse,
+  FeishuGoalItem,
   PaneInfo,
 } from '@agent-monitor/shared';
 import { api } from '../utils/api';
+import { clearFeishuDraft, readFeishuDraft, writeFeishuDraft } from '../utils/feishu-drafts';
 import { formatRelativeTime, shortenPath } from '../utils/format';
 import { isLikelyImageFile, prepareImageUploadPayload } from '../utils/terminal-clipboard';
 import { useI18n } from '../hooks/useI18n';
@@ -351,6 +361,20 @@ const TurnCard = memo(function TurnCard({
   );
 });
 
+interface PendingImageItem {
+  id: string;
+  file: File;
+  previewUrl: string;
+  name: string;
+}
+
+interface ActionFeedbackState {
+  id: number;
+  paneKey: string;
+  type: 'success' | 'info' | 'warning';
+  message: string;
+}
+
 interface FeishuConversationViewProps {
   pane: PaneInfo;
   localSessionNames: string[];
@@ -367,6 +391,9 @@ export function FeishuConversationView({
   isMobile = false,
 }: FeishuConversationViewProps) {
   const { t } = useI18n();
+  const activePaneKeyRef = useRef(pane.key);
+  activePaneKeyRef.current = pane.key;
+
   const [transcript, setTranscript] = useState<ConversationTranscriptResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -388,17 +415,27 @@ export function FeishuConversationView({
   const [tmuxWindowDraft, setTmuxWindowDraft] = useState('');
   const [openingTmux, setOpeningTmux] = useState(false);
 
-  // Direct message composer
-  const [draft, setDraft] = useState('');
-  const [sending, setSending] = useState(false);
-  const [cancelling, setCancelling] = useState(false);
-  const [pendingImages, setPendingImages] = useState<
-    Array<{ id: string; file: File; previewUrl: string; name: string }>
-  >([]);
-  const pendingImagesRef = useRef(pendingImages);
-  pendingImagesRef.current = pendingImages;
+  // Direct message composer (persisted per conversation in localStorage)
+  const [draft, setDraft] = useState<string>(() => readFeishuDraft(pane.key));
+  const [sendingByPane, setSendingByPane] = useState<Record<string, boolean>>({});
+  const [cancellingByPane, setCancellingByPane] = useState<Record<string, boolean>>({});
+  const sending = Boolean(sendingByPane[pane.key]);
+  const cancelling = Boolean(cancellingByPane[pane.key]);
+
+  // Per-conversation unsent image attachments (never leaked across conversation switches)
+  const pendingImagesByPaneRef = useRef<Map<string, PendingImageItem[]>>(new Map());
+  const [pendingImages, setPendingImages] = useState<PendingImageItem[]>([]);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // Interactive card actions & expandable previews & in-view feedback toast
+  const [busyCardActions, setBusyCardActions] = useState<Record<string, boolean>>({});
+  const [expandedApprovalPreviews, setExpandedApprovalPreviews] = useState<Record<string, boolean>>(
+    {},
+  );
+  const [actionFeedback, setActionFeedback] = useState<ActionFeedbackState | null>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
+  const feedbackSeqRef = useRef(0);
 
   // Auto-scroll state
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -406,59 +443,124 @@ export function FeishuConversationView({
   const [showScrollBottom, setShowScrollBottom] = useState(false);
 
   const meta = transcript?.feishuMeta ?? pane.feishuMeta ?? null;
+  const queuedMessages = meta?.queuedMessages ?? [];
+  const pendingApprovals = meta?.pendingApprovals ?? [];
+  const activeGoals = meta?.activeGoals ?? [];
   const isRunning =
     pane.status === 'running' ||
     Boolean(meta?.isFeishuActiveTurn) ||
     Boolean(meta?.isWebRunningTurn);
+  const canStopTurn = Boolean(meta?.canCancelTurn || meta?.isWebRunningTurn);
+  const shouldFastPoll = isRunning || queuedMessages.length > 0;
 
-  const transcriptInFlightRef = useRef(false);
+  const transcriptInFlightPaneRef = useRef<string | null>(null);
+
+  const clearFeedback = useCallback(() => {
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = null;
+    }
+    setActionFeedback(null);
+  }, []);
+
+  const showFeedback = useCallback(
+    (type: 'success' | 'info' | 'warning', message: string, targetPaneKey: string) => {
+      if (!message || activePaneKeyRef.current !== targetPaneKey) return;
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current);
+      }
+      feedbackSeqRef.current += 1;
+      const nextId = feedbackSeqRef.current;
+      setActionFeedback({ id: nextId, paneKey: targetPaneKey, type, message });
+      feedbackTimerRef.current = window.setTimeout(() => {
+        setActionFeedback((curr) => (curr && curr.id === nextId ? null : curr));
+        feedbackTimerRef.current = null;
+      }, 3600);
+    },
+    [],
+  );
 
   const loadTranscript = useCallback(
     async (silent = false) => {
-      if (transcriptInFlightRef.current && silent) return;
-      transcriptInFlightRef.current = true;
+      const requestedPaneKey = pane.key;
+      if (transcriptInFlightPaneRef.current === requestedPaneKey && silent) return;
+      transcriptInFlightPaneRef.current = requestedPaneKey;
       if (!silent) setRefreshing(true);
       try {
-        const res = await api.getFeishuTranscript(pane.key, 50);
+        const res = await api.getFeishuTranscript(requestedPaneKey, 50);
+        if (activePaneKeyRef.current !== requestedPaneKey) return;
         setTranscript((prev) => (isTranscriptContentEqual(prev, res) ? prev : res));
       } catch (err) {
-        if (!silent) {
+        if (!silent && activePaneKeyRef.current === requestedPaneKey) {
           onErrorToast(err instanceof Error ? err.message : t('feishu.loadFailed'));
         }
       } finally {
-        transcriptInFlightRef.current = false;
-        setLoading(false);
-        setRefreshing(false);
+        if (transcriptInFlightPaneRef.current === requestedPaneKey) {
+          transcriptInFlightPaneRef.current = null;
+        }
+        if (activePaneKeyRef.current === requestedPaneKey) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [pane.key, onErrorToast, t],
   );
 
-  // Reset UI state when switching Feishu session
-  useEffect(() => {
+  // Switch conversation: immediately restore per-conversation draft & pending images with zero cross-talk
+  useLayoutEffect(() => {
     setTranscript(null);
     setLoading(true);
     setEditorOpen(false);
     setTmuxOpen(false);
     setResetConfirm(false);
+    setExpandedApprovalPreviews({});
+    clearFeedback();
     stickBottomRef.current = true;
     setShowScrollBottom(false);
-    setPendingImages((prev) => {
-      for (const item of prev) URL.revokeObjectURL(item.previewUrl);
-      return [];
-    });
-  }, [pane.key]);
+    setDraft(readFeishuDraft(pane.key));
+    setPendingImages(pendingImagesByPaneRef.current.get(pane.key) ?? []);
+  }, [pane.key, clearFeedback]);
 
   useEffect(() => {
     return () => {
-      for (const item of pendingImagesRef.current) {
-        URL.revokeObjectURL(item.previewUrl);
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current);
       }
+      for (const items of pendingImagesByPaneRef.current.values()) {
+        for (const item of items) {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      }
+      pendingImagesByPaneRef.current.clear();
     };
   }, []);
 
+  const handleDraftChange = useCallback((nextText: string) => {
+    const targetPaneKey = activePaneKeyRef.current;
+    setDraft(nextText);
+    writeFeishuDraft(targetPaneKey, nextText);
+  }, []);
+
+  const updatePendingImagesForPane = useCallback(
+    (targetPaneKey: string, updater: (prev: PendingImageItem[]) => PendingImageItem[]) => {
+      const prev = pendingImagesByPaneRef.current.get(targetPaneKey) ?? [];
+      const next = updater(prev);
+      if (next.length === 0) {
+        pendingImagesByPaneRef.current.delete(targetPaneKey);
+      } else {
+        pendingImagesByPaneRef.current.set(targetPaneKey, next);
+      }
+      if (activePaneKeyRef.current === targetPaneKey) {
+        setPendingImages(next);
+      }
+    },
+    [],
+  );
+
   const appendPendingImageFiles = useCallback(
     (rawFiles: File[]) => {
+      const targetPaneKey = activePaneKeyRef.current;
       const valid = rawFiles.filter((f) => f && f.size > 0 && isLikelyImageFile(f));
       if (valid.length === 0) {
         if (rawFiles.length > 0) {
@@ -466,7 +568,7 @@ export function FeishuConversationView({
         }
         return;
       }
-      setPendingImages((prev) => {
+      updatePendingImagesForPane(targetPaneKey, (prev) => {
         const remainingSlots = Math.max(0, 6 - prev.length);
         if (remainingSlots <= 0) {
           onErrorToast(t('feishu.maxImages'));
@@ -481,28 +583,32 @@ export function FeishuConversationView({
         return [...prev, ...added];
       });
     },
-    [onErrorToast, t],
+    [onErrorToast, t, updatePendingImagesForPane],
   );
 
-  const removePendingImage = useCallback((id: string) => {
-    setPendingImages((prev) => {
-      const target = prev.find((item) => item.id === id);
-      if (target) {
-        URL.revokeObjectURL(target.previewUrl);
-      }
-      return prev.filter((item) => item.id !== id);
-    });
-  }, []);
+  const removePendingImage = useCallback(
+    (id: string) => {
+      const targetPaneKey = activePaneKeyRef.current;
+      updatePendingImagesForPane(targetPaneKey, (prev) => {
+        const target = prev.find((item) => item.id === id);
+        if (target) {
+          URL.revokeObjectURL(target.previewUrl);
+        }
+        return prev.filter((item) => item.id !== id);
+      });
+    },
+    [updatePendingImagesForPane],
+  );
 
   // Initial load & sync whenever MonitorEngine pushes fresher activity/status via WebSocket
   useEffect(() => {
     void loadTranscript(true);
   }, [pane.key, pane.lastActivityAt, pane.status, pane.conversationId, loadTranscript]);
 
-  // Adaptive polling while running (1.2s) vs idle (20s safety poll, backed by WS updates + 304 ETag),
+  // Adaptive polling while running or draining queue (1.2s) vs idle (20s safety poll),
   // paused automatically when tab is hidden
   useEffect(() => {
-    const intervalMs = isRunning ? 1200 : 20000;
+    const intervalMs = shouldFastPoll ? 1200 : 20000;
     const id = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void loadTranscript(true);
@@ -517,7 +623,7 @@ export function FeishuConversationView({
       window.clearInterval(id);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [isRunning, loadTranscript]);
+  }, [shouldFastPoll, loadTranscript]);
 
   // Auto-grow composer textarea from exact single line (32px) up to 160px without visible scrollbar
   const syncTextareaHeight = useCallback(() => {
@@ -538,7 +644,7 @@ export function FeishuConversationView({
     el.style.overflowY = scrollH > MAX_H ? 'auto' : 'hidden';
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     syncTextareaHeight();
   }, [draft, pane.key, syncTextareaHeight]);
 
@@ -558,7 +664,8 @@ export function FeishuConversationView({
     setWsDraft(meta.workspaceName || 'notes');
     setAcctDraft(meta.accountOverride || '');
     setModelDraft(meta.modelOverride || '');
-    setAutoApproveDraft(meta.autoApproveMode || '');
+    const normalizedAutoApprove = (meta.autoApproveMode || '').trim().toLowerCase();
+    setAutoApproveDraft(normalizedAutoApprove === 'none' ? 'off' : normalizedAutoApprove);
     setDocAliasDraft(meta.docAlias || '');
     setResetConfirm(false);
   }, [editorOpen, meta]);
@@ -595,6 +702,44 @@ export function FeishuConversationView({
     stickBottomRef.current = near;
     setShowScrollBottom(!near);
   };
+
+  const setActionBusy = useCallback((actionKey: string, busy: boolean) => {
+    setBusyCardActions((prev) => {
+      if (busy) return { ...prev, [actionKey]: true };
+      if (!(actionKey in prev)) return prev;
+      const next = { ...prev };
+      delete next[actionKey];
+      return next;
+    });
+  }, []);
+
+  const handleCardAction = useCallback(
+    async (actionKey: string, payload: FeishuCardActionRequest) => {
+      const targetPaneKey = activePaneKeyRef.current;
+      const scopedActionKey = `${targetPaneKey}::${actionKey}`;
+      setActionBusy(scopedActionKey, true);
+      try {
+        const res: FeishuCardActionResponse = await api.triggerFeishuCardAction(
+          targetPaneKey,
+          payload,
+        );
+        const msg = res.message || (res.ok ? '' : t('feishu.cardActionFailed'));
+        if (res.toastType === 'error' || (!res.ok && !res.toastType)) {
+          if (msg) onErrorToast(msg);
+        } else if (msg) {
+          showFeedback(res.toastType || 'info', msg, targetPaneKey);
+        }
+        if (activePaneKeyRef.current === targetPaneKey) {
+          await loadTranscript(true);
+        }
+      } catch (err) {
+        onErrorToast(err instanceof Error ? err.message : t('feishu.cardActionFailed'));
+      } finally {
+        setActionBusy(scopedActionKey, false);
+      }
+    },
+    [loadTranscript, onErrorToast, setActionBusy, showFeedback, t],
+  );
 
   const handleSaveSession = async (resetConversation = false) => {
     setSavingSession(true);
@@ -639,16 +784,18 @@ export function FeishuConversationView({
     }
   };
 
-  const handleSend = async () => {
+  const handleSend = async (mode?: 'queue' | 'steer') => {
+    const targetPaneKey = activePaneKeyRef.current;
     const text = draft.trim();
-    const imagesToUpload = pendingImages;
-    if ((!text && imagesToUpload.length === 0) || sending) return;
-    setSending(true);
+    const imagesToUpload = [...(pendingImagesByPaneRef.current.get(targetPaneKey) ?? [])];
+    if ((!text && imagesToUpload.length === 0) || sendingByPane[targetPaneKey]) return;
+
+    setSendingByPane((prev) => ({ ...prev, [targetPaneKey]: true }));
     try {
       const uploadedPaths: string[] = [];
       for (const item of imagesToUpload) {
         const payload = await prepareImageUploadPayload(item.file);
-        const res = await api.uploadFeishuImage(pane.key, {
+        const res = await api.uploadFeishuImage(targetPaneKey, {
           mimeType: payload.mimeType,
           dataBase64: payload.dataBase64,
         });
@@ -657,24 +804,63 @@ export function FeishuConversationView({
 
       let finalText = text;
       if (uploadedPaths.length > 0) {
-        const imgBlock = uploadedPaths.map((p) => t('feishu.uploadedImageTag', { path: p })).join('\n');
+        const imgBlock = uploadedPaths
+          .map((p) => t('feishu.uploadedImageTag', { path: p }))
+          .join('\n');
         finalText = text
           ? `${imgBlock}\n\n${text}`
           : `${imgBlock}\n\n${t('feishu.uploadedImagePrompt')}`;
       }
 
-      const res = await api.sendFeishuMessage(pane.key, finalText);
-      setDraft('');
-      setPendingImages((prev) => {
-        for (const item of prev) URL.revokeObjectURL(item.previewUrl);
-        return [];
+      const res = await api.sendFeishuMessage(targetPaneKey, finalText, mode);
+
+      // Clear draft & uploaded images strictly for the conversation that sent the message
+      clearFeishuDraft(targetPaneKey);
+      const uploadedIdSet = new Set(imagesToUpload.map((item) => item.id));
+      updatePendingImagesForPane(targetPaneKey, (prev) => {
+        for (const item of prev) {
+          if (uploadedIdSet.has(item.id)) {
+            URL.revokeObjectURL(item.previewUrl);
+          }
+        }
+        return prev.filter((item) => !uploadedIdSet.has(item.id));
       });
-      stickBottomRef.current = true;
-      if (res.delivery === 'tmux' && res.paneKey !== pane.key && onSelectPane) {
+
+      if (activePaneKeyRef.current === targetPaneKey) {
+        setDraft('');
+        stickBottomRef.current = true;
+        if (res.queued) {
+          const feedbackMsg =
+            typeof res.queueLength === 'number' && res.queueLength > 0
+              ? t('feishu.queuedFeedback', { count: res.queueLength })
+              : t('feishu.queuedFeedbackSimple');
+          showFeedback('info', feedbackMsg, targetPaneKey);
+        } else if (res.steered) {
+          showFeedback('success', t('feishu.steeredFeedback'), targetPaneKey);
+        }
+      }
+
+      if (res.delivery === 'tmux' && res.paneKey !== targetPaneKey && onSelectPane) {
         onSelectPane(res.paneKey);
         return;
       }
-      window.setTimeout(() => void loadTranscript(true), 250);
+
+      if (res.queued || res.steered) {
+        if (activePaneKeyRef.current === targetPaneKey) {
+          void loadTranscript(true);
+        }
+        window.setTimeout(() => {
+          if (activePaneKeyRef.current === targetPaneKey) {
+            void loadTranscript(true);
+          }
+        }, 350);
+      } else {
+        window.setTimeout(() => {
+          if (activePaneKeyRef.current === targetPaneKey) {
+            void loadTranscript(true);
+          }
+        }, 250);
+      }
     } catch (err) {
       const code = err instanceof Error ? err.message : '';
       const msg =
@@ -687,20 +873,65 @@ export function FeishuConversationView({
               : code || t('composer.sendMsgFailed');
       onErrorToast(msg);
     } finally {
-      setSending(false);
+      setSendingByPane((prev) => {
+        if (!(targetPaneKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[targetPaneKey];
+        return next;
+      });
     }
   };
 
   const handleCancelTurn = async () => {
-    setCancelling(true);
+    const targetPaneKey = activePaneKeyRef.current;
+    if (cancellingByPane[targetPaneKey]) return;
+    setCancellingByPane((prev) => ({ ...prev, [targetPaneKey]: true }));
     try {
-      await api.cancelFeishuTurn(pane.key);
-      await loadTranscript(true);
+      await api.cancelFeishuTurn(targetPaneKey);
+      showFeedback('info', t('feishu.turnStoppedFeedback'), targetPaneKey);
+      if (activePaneKeyRef.current === targetPaneKey) {
+        await loadTranscript(true);
+      }
     } catch (err) {
       onErrorToast(err instanceof Error ? err.message : t('feishu.cancelFailed'));
     } finally {
-      setCancelling(false);
+      setCancellingByPane((prev) => {
+        if (!(targetPaneKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[targetPaneKey];
+        return next;
+      });
     }
+  };
+
+  const toggleApprovalPreview = useCallback((approvalId: string) => {
+    setExpandedApprovalPreviews((prev) => ({
+      ...prev,
+      [approvalId]: !prev[approvalId],
+    }));
+  }, []);
+
+  const isAnyApprovalActionBusy = useMemo(
+    () => Object.keys(busyCardActions).some((k) => k.startsWith(`${pane.key}::approval:`)),
+    [busyCardActions, pane.key],
+  );
+  const isAnyApprovalBatchBusy = Boolean(
+    busyCardActions[`${pane.key}::approval:batch:approve`] ||
+      busyCardActions[`${pane.key}::approval:batch:cancel`],
+  );
+  const isAnyQueueActionBusy = useMemo(
+    () => Object.keys(busyCardActions).some((k) => k.startsWith(`${pane.key}::queue:`)),
+    [busyCardActions, pane.key],
+  );
+  const isQueueGroupBusy = Boolean(
+    busyCardActions[`${pane.key}::queue:steer`] || busyCardActions[`${pane.key}::queue:clear`],
+  );
+
+  const getGoalTitle = (g: FeishuGoalItem): string => {
+    const kind = (g.taskKind || '').toLowerCase();
+    if (kind.includes('reminder')) return t('feishu.goalReminderTitle');
+    if (kind.includes('alarm')) return t('feishu.goalAlarmTitle');
+    return t('feishu.goalWatchTitle');
   };
 
   const suggestedSessions = useMemo(() => {
@@ -871,8 +1102,13 @@ export function FeishuConversationView({
                       className="h-8 w-full rounded-md border border-[var(--border-panel)] bg-[var(--bg-surface-1)] px-2 text-[12px] text-[var(--text-primary)] focus:border-[var(--color-accent)] focus:outline-none"
                     >
                       <option value="">{t('feishu.autoApproveGlobal')}</option>
-                      <option value="none">{t('feishu.autoApproveNone')}</option>
+                      <option value="off">{t('feishu.autoApproveNone')}</option>
+                      <option value="move">{t('feishu.autoApproveMove')}</option>
                       <option value="all">{t('feishu.autoApproveAll')}</option>
+                      {autoApproveDraft &&
+                        !['off', 'move', 'all'].includes(autoApproveDraft) && (
+                          <option value={autoApproveDraft}>{autoApproveDraft}</option>
+                        )}
                     </select>
                   </label>
 
@@ -1063,126 +1299,657 @@ export function FeishuConversationView({
         </AnimatePresence>
       </div>
 
-      {/* Scrollable Antigravity Conversation Timeline */}
-      <div
-        ref={scrollRef}
-        onScroll={handleScroll}
-        className="min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6"
-      >
-        <div className="mx-auto max-w-4xl space-y-5">
-          {/* Pending Feishu High-Risk Approval Banner */}
-          {meta && meta.pendingApprovals.length > 0 && (
-            <div className="space-y-2 rounded-xl border border-[var(--border-attention)] bg-[var(--bg-attention-tint)]/75 p-3.5">
-              <div className="flex items-center gap-2 text-[12.5px] font-semibold text-[var(--color-attention)]">
-                <AlertTriangle className="h-4 w-4 shrink-0" />
-                <span>{t('feishu.pendingApprovals', { count: meta.pendingApprovals.length })}</span>
-              </div>
-              {meta.pendingApprovals.map((ap) => (
-                <div
-                  key={ap.approvalId}
-                  className="rounded-lg border border-[var(--border-attention)]/40 bg-[var(--bg-surface-1)]/85 px-3 py-2 text-[12px]"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-medium text-[var(--text-primary)]">{ap.summary}</span>
-                    <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono-code text-[10.5px] text-[var(--text-muted)]">
-                      {ap.approvalId}
-                    </span>
-                  </div>
-                  <div className="mt-1 text-[11px] text-[var(--text-muted)]">
-                    {t('feishu.approvalDocHint', { doc: ap.docLabel || '—', id: ap.approvalId })}
-                  </div>
-                </div>
-              ))}
-            </div>
+      {/* Scrollable Antigravity Conversation Timeline + Floating Controls */}
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {/* In-View Non-Error Action Feedback Toast */}
+        <AnimatePresence>
+          {actionFeedback && actionFeedback.paneKey === pane.key && (
+            <motion.div
+              key={actionFeedback.id}
+              role="status"
+              aria-live="polite"
+              data-feishu-feedback-toast={actionFeedback.type}
+              initial={{ opacity: 0, y: -8, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -6, scale: 0.97 }}
+              transition={{ duration: 0.16 }}
+              className={clsx(
+                'absolute top-3 right-3 z-20 flex max-w-[min(420px,calc(100%-24px))] items-center gap-2 rounded-lg border bg-[var(--bg-surface-1)]/95 px-3 py-2 text-[12px] backdrop-blur-sm sm:right-5',
+                actionFeedback.type === 'success'
+                  ? 'border-[var(--border-completed)] text-[var(--color-completed)]'
+                  : actionFeedback.type === 'warning'
+                    ? 'border-[var(--border-attention)] text-[var(--color-attention)]'
+                    : 'border-[var(--border-running)] text-[var(--color-running)]',
+              )}
+              style={{ boxShadow: 'var(--shadow-floating)' }}
+            >
+              {actionFeedback.type === 'success' ? (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+              ) : actionFeedback.type === 'warning' ? (
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              ) : (
+                <Info className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span className="min-w-0 flex-1 break-words font-medium text-[var(--text-primary)]">
+                {actionFeedback.message}
+              </span>
+              <button
+                type="button"
+                onClick={clearFeedback}
+                aria-label={t('feishu.dismissFeedbackAria')}
+                className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </motion.div>
           )}
+        </AnimatePresence>
 
-          {/* Active Feishu /goal & Alarm Supervision Cards */}
-          {meta && meta.activeGoals.length > 0 && (
-            <div className="space-y-1.5 rounded-xl border border-[var(--border-monitoring)]/60 bg-[var(--bg-monitoring-tint)]/45 p-3">
-              {meta.activeGoals.map((g) => (
-                <div key={g.goalId} className="flex flex-wrap items-start justify-between gap-2 text-[12px]">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5 font-semibold text-[var(--color-monitoring)]">
-                      <Clock className="h-3.5 w-3.5 shrink-0" />
-                      <span>
-                        {g.taskKind.includes('alarm') ? t('feishu.goalAlarmTitle') : t('feishu.goalWatchTitle')}
-                        {t('feishu.goalRunsCount', {
-                          count: `${g.iterationCount}${g.maxIterations > 0 ? `/${g.maxIterations}` : ''}`,
-                        })}
-                      </span>
-                    </div>
-                    <div className="mt-0.5 line-clamp-2 text-[11.5px] text-[var(--text-secondary)]">
-                      {g.lastSummary || g.goalPrompt}
-                    </div>
-                  </div>
-                  {g.nextRunAt && (
-                    <span className="shrink-0 rounded bg-[var(--bg-surface-1)]/80 px-2 py-0.5 font-mono-code text-[10.5px] text-[var(--text-muted)] tabular-nums">
-                      {t('feishu.nextRun', {
-                        time: new Date(g.nextRunAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-                      })}
+        <div
+          ref={scrollRef}
+          onScroll={handleScroll}
+          className="min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-6"
+        >
+          <div className="mx-auto max-w-4xl space-y-5">
+            {/* Pending Feishu High-Risk Approval Card (Interactive) */}
+            {pendingApprovals.length > 0 && (
+              <section
+                data-feishu-approval-card="true"
+                className="overflow-hidden rounded-xl border border-[var(--border-attention)]/75 bg-[var(--bg-surface-1)] shadow-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-attention)]/40 bg-[var(--bg-attention-tint)]/75 px-3.5 py-2">
+                  <div className="flex min-w-0 items-center gap-2 text-[12.5px] font-semibold text-[var(--color-attention)]">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    <span className="truncate">
+                      {t('feishu.pendingApprovals', { count: pendingApprovals.length })}
                     </span>
+                  </div>
+
+                  {pendingApprovals.length >= 2 && (
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={isAnyApprovalActionBusy}
+                        data-feishu-approval-batch-approve="true"
+                        onClick={() =>
+                          void handleCardAction('approval:batch:approve', {
+                            kind: 'approval_batch',
+                            action: 'approve_batch',
+                            approvalIds: pendingApprovals.map((a) => a.approvalId),
+                          })
+                        }
+                        className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--color-completed)] px-2.5 text-[11.5px] font-medium text-white transition-all hover:opacity-90 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {busyCardActions[`${pane.key}::approval:batch:approve`] ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Check className="h-3 w-3" />
+                        )}
+                        <span>
+                          {t('feishu.approvalBatchApproveBtn', { count: pendingApprovals.length })}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isAnyApprovalActionBusy}
+                        data-feishu-approval-batch-cancel="true"
+                        onClick={() =>
+                          void handleCardAction('approval:batch:cancel', {
+                            kind: 'approval_batch',
+                            action: 'cancel_batch',
+                            approvalIds: pendingApprovals.map((a) => a.approvalId),
+                          })
+                        }
+                        className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-panel)] bg-[var(--bg-surface-1)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-all hover:border-[var(--border-error)] hover:bg-[var(--bg-error-tint)] hover:text-[var(--color-error)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {busyCardActions[`${pane.key}::approval:batch:cancel`] ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <X className="h-3 w-3" />
+                        )}
+                        <span>{t('feishu.approvalBatchCancelBtn')}</span>
+                      </button>
+                    </div>
                   )}
                 </div>
-              ))}
-            </div>
-          )}
 
-          {/* Main Turns */}
-          {loading && !transcript ? (
-            <div className="flex flex-col items-center justify-center py-16 text-[var(--text-muted)]">
-              <Loader2 className="h-5 w-5 animate-spin text-[var(--color-accent)]" />
-              <div className="mt-2.5 text-[12.5px]">{t('feishu.loadingTranscript')}</div>
-            </div>
-          ) : !transcript || transcript.turns.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-panel)] bg-[var(--bg-surface-1)]/50 px-6 py-14 text-center">
-              <MessageSquare className="h-7 w-7 text-[var(--text-muted)] opacity-65" />
-              <div className="mt-2.5 text-[13.5px] font-medium text-[var(--text-primary)]">
-                {t('feishu.emptyTitle')}
+                <div className="divide-y divide-[var(--border-subtle)]/80">
+                  {pendingApprovals.map((ap) => {
+                    const approveKey = `approval:approve:${ap.approvalId}`;
+                    const cancelKey = `approval:cancel:${ap.approvalId}`;
+                    const approving = Boolean(busyCardActions[`${pane.key}::${approveKey}`]);
+                    const cancellingItem = Boolean(busyCardActions[`${pane.key}::${cancelKey}`]);
+                    const itemBusy = approving || cancellingItem || isAnyApprovalBatchBusy;
+                    const hasPreview = Boolean(
+                      ap.previewBefore?.trim() || ap.previewAfter?.trim(),
+                    );
+                    const previewOpen = Boolean(expandedApprovalPreviews[ap.approvalId]);
+
+                    return (
+                      <div
+                        key={ap.approvalId}
+                        data-feishu-approval-item={ap.approvalId}
+                        className="px-3.5 py-2.5 text-[12px]"
+                      >
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-medium text-[var(--text-primary)]">
+                                {ap.summary}
+                              </span>
+                              {ap.actionType && (
+                                <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono-code text-[10px] text-[var(--text-muted)]">
+                                  {ap.actionType}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-[var(--text-muted)]">
+                              <span>
+                                {t('feishu.approvalDocLabel', { doc: ap.docLabel || '—' })}
+                              </span>
+                              <span className="font-mono-code text-[10.5px] opacity-85">
+                                {ap.approvalId}
+                              </span>
+                              {hasPreview && (
+                                <button
+                                  type="button"
+                                  data-feishu-approval-preview-toggle={ap.approvalId}
+                                  onClick={() => toggleApprovalPreview(ap.approvalId)}
+                                  className="inline-flex items-center gap-0.5 font-medium text-[var(--color-accent)] hover:underline"
+                                >
+                                  {previewOpen ? (
+                                    <ChevronDown className="h-3 w-3" />
+                                  ) : (
+                                    <ChevronRight className="h-3 w-3" />
+                                  )}
+                                  <span>
+                                    {previewOpen
+                                      ? t('feishu.approvalHidePreview')
+                                      : t('feishu.approvalShowPreview')}
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={itemBusy}
+                              data-feishu-approval-approve={ap.approvalId}
+                              onClick={() =>
+                                void handleCardAction(approveKey, {
+                                  kind: 'approval',
+                                  action: 'approve',
+                                  approvalId: ap.approvalId,
+                                })
+                              }
+                              className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--color-completed)] px-2.5 text-[11.5px] font-medium text-white transition-all hover:opacity-90 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              {approving ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Check className="h-3 w-3" />
+                              )}
+                              <span>{t('feishu.approvalApproveBtn')}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={itemBusy}
+                              data-feishu-approval-cancel={ap.approvalId}
+                              onClick={() =>
+                                void handleCardAction(cancelKey, {
+                                  kind: 'approval',
+                                  action: 'cancel',
+                                  approvalId: ap.approvalId,
+                                })
+                              }
+                              className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-panel)] bg-[var(--bg-surface-1)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-all hover:border-[var(--border-error)] hover:bg-[var(--bg-error-tint)] hover:text-[var(--color-error)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              {cancellingItem ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <X className="h-3 w-3" />
+                              )}
+                              <span>{t('feishu.approvalCancelBtn')}</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        <AnimatePresence initial={false}>
+                          {hasPreview && previewOpen && (
+                            <motion.div
+                              initial={{ height: 0, opacity: 0 }}
+                              animate={{ height: 'auto', opacity: 1 }}
+                              exit={{ height: 0, opacity: 0 }}
+                              transition={{ duration: 0.15 }}
+                              className="overflow-hidden"
+                            >
+                              <div
+                                className={clsx(
+                                  'mt-2 grid gap-2 pt-1',
+                                  ap.previewBefore?.trim() && ap.previewAfter?.trim()
+                                    ? 'grid-cols-1 sm:grid-cols-2'
+                                    : 'grid-cols-1',
+                                )}
+                              >
+                                {ap.previewBefore?.trim() && (
+                                  <div className="overflow-hidden rounded-lg border border-[var(--border-error)]/40 bg-[var(--bg-inset)]">
+                                    <div className="border-b border-[var(--border-error)]/25 bg-[var(--bg-error-tint)]/55 px-2.5 py-1 text-[10.5px] font-semibold text-[var(--color-error)]">
+                                      {t('feishu.approvalPreviewBefore')}
+                                    </div>
+                                    <pre className="m-0 max-h-36 overflow-auto whitespace-pre-wrap break-words px-2.5 py-2 font-mono-code text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                                      {ap.previewBefore}
+                                    </pre>
+                                  </div>
+                                )}
+                                {ap.previewAfter?.trim() && (
+                                  <div className="overflow-hidden rounded-lg border border-[var(--border-completed)]/40 bg-[var(--bg-inset)]">
+                                    <div className="border-b border-[var(--border-completed)]/25 bg-[var(--bg-completed-tint)]/55 px-2.5 py-1 text-[10.5px] font-semibold text-[var(--color-completed)]">
+                                      {t('feishu.approvalPreviewAfter')}
+                                    </div>
+                                    <pre className="m-0 max-h-36 overflow-auto whitespace-pre-wrap break-words px-2.5 py-2 font-mono-code text-[11px] leading-relaxed text-[var(--text-primary)]">
+                                      {ap.previewAfter}
+                                    </pre>
+                                  </div>
+                                )}
+                              </div>
+                            </motion.div>
+                          )}
+                        </AnimatePresence>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
+            {/* Active & Paused Feishu /goal, Alarm & Reminder Cards (Interactive) */}
+            {activeGoals.length > 0 && (
+              <section
+                data-feishu-goals-card="true"
+                className="overflow-hidden rounded-xl border border-[var(--border-monitoring)]/55 bg-[var(--bg-surface-1)] shadow-xs"
+              >
+                <div className="divide-y divide-[var(--border-subtle)]/80">
+                  {activeGoals.map((g) => {
+                    const isPaused = g.status === 'paused';
+                    const isScheduledKind =
+                      g.taskKind.toLowerCase().includes('alarm') ||
+                      g.taskKind.toLowerCase().includes('reminder');
+                    const nowKey = `goal:goal_now:${g.goalId}`;
+                    const pauseKey = `goal:goal_pause:${g.goalId}`;
+                    const resumeKey = `goal:goal_resume:${g.goalId}`;
+                    const stopKey = `goal:goal_stop:${g.goalId}`;
+                    const busyNow = Boolean(busyCardActions[`${pane.key}::${nowKey}`]);
+                    const busyPause = Boolean(busyCardActions[`${pane.key}::${pauseKey}`]);
+                    const busyResume = Boolean(busyCardActions[`${pane.key}::${resumeKey}`]);
+                    const busyStop = Boolean(busyCardActions[`${pane.key}::${stopKey}`]);
+                    const goalBusy = busyNow || busyPause || busyResume || busyStop;
+
+                    return (
+                      <div
+                        key={g.goalId}
+                        data-feishu-goal-item={g.goalId}
+                        data-feishu-goal-status={g.status}
+                        className={clsx(
+                          'flex flex-col gap-2.5 px-3.5 py-2.5 text-[12px] sm:flex-row sm:items-start sm:justify-between',
+                          isPaused
+                            ? 'bg-[var(--bg-surface-2)]/35'
+                            : 'bg-[var(--bg-monitoring-tint)]/20',
+                        )}
+                      >
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Clock
+                              className={clsx(
+                                'h-3.5 w-3.5 shrink-0',
+                                isPaused
+                                  ? 'text-[var(--color-attention)]'
+                                  : 'text-[var(--color-monitoring)]',
+                              )}
+                            />
+                            <span
+                              className={clsx(
+                                'font-semibold',
+                                isPaused
+                                  ? 'text-[var(--text-secondary)]'
+                                  : 'text-[var(--color-monitoring)]',
+                              )}
+                            >
+                              {getGoalTitle(g)}
+                            </span>
+                            <span
+                              className={clsx(
+                                'inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none',
+                                isPaused
+                                  ? 'border-[var(--border-attention)]/60 bg-[var(--bg-attention-tint)] text-[var(--color-attention)]'
+                                  : 'border-[var(--border-monitoring)]/50 bg-[var(--bg-monitoring-tint)] text-[var(--color-monitoring)]',
+                              )}
+                            >
+                              {isPaused
+                                ? t('feishu.goalStatusPaused')
+                                : isScheduledKind
+                                  ? t('feishu.goalStatusScheduled')
+                                  : t('feishu.goalStatusWatching')}
+                            </span>
+                            <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                              {t('feishu.goalRunsCount', {
+                                count: `${g.iterationCount}${g.maxIterations > 0 ? `/${g.maxIterations}` : ''}`,
+                              })}
+                            </span>
+                            {!isPaused && g.nextRunAt && (
+                              <span className="rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono-code text-[10.5px] text-[var(--text-muted)] tabular-nums">
+                                {t('feishu.nextRun', {
+                                  time: new Date(g.nextRunAt).toLocaleTimeString([], {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  }),
+                                })}
+                              </span>
+                            )}
+                          </div>
+
+                          <div
+                            className={clsx(
+                              'line-clamp-2 text-[11.5px] leading-snug',
+                              isPaused
+                                ? 'text-[var(--text-muted)]'
+                                : 'text-[var(--text-secondary)]',
+                            )}
+                          >
+                            {g.lastSummary || g.goalPrompt}
+                          </div>
+
+                          {g.lastNote && g.lastNote.trim() && (
+                            <div className="line-clamp-2 text-[11px] text-[var(--text-muted)]">
+                              <span className="font-medium opacity-80">
+                                {t('feishu.goalNotePrefix')}
+                              </span>
+                              <span>{g.lastNote.trim()}</span>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                          {isPaused ? (
+                            <button
+                              type="button"
+                              disabled={goalBusy}
+                              data-feishu-goal-action="goal_resume"
+                              onClick={() =>
+                                void handleCardAction(resumeKey, {
+                                  kind: 'goal',
+                                  action: 'goal_resume',
+                                  goalId: g.goalId,
+                                })
+                              }
+                              className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-completed)]/65 bg-[var(--bg-completed-tint)] px-2.5 text-[11.5px] font-medium text-[var(--color-completed)] transition-all hover:bg-[var(--color-completed)] hover:text-white active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50"
+                            >
+                              {busyResume ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Play className="h-3 w-3 fill-current" />
+                              )}
+                              <span>{t('feishu.goalResumeBtn')}</span>
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={goalBusy}
+                                data-feishu-goal-action="goal_now"
+                                onClick={() =>
+                                  void handleCardAction(nowKey, {
+                                    kind: 'goal',
+                                    action: 'goal_now',
+                                    goalId: g.goalId,
+                                  })
+                                }
+                                className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-accent)]/55 bg-[var(--bg-accent-tint)] px-2.5 text-[11.5px] font-medium text-[var(--color-accent)] transition-all hover:bg-[var(--color-accent)] hover:text-[var(--color-accent-fg)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                {busyNow ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <RefreshCw className="h-3 w-3" />
+                                )}
+                                <span>{t('feishu.goalNowBtn')}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={goalBusy}
+                                data-feishu-goal-action="goal_pause"
+                                onClick={() =>
+                                  void handleCardAction(pauseKey, {
+                                    kind: 'goal',
+                                    action: 'goal_pause',
+                                    goalId: g.goalId,
+                                  })
+                                }
+                                className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-panel)] bg-[var(--bg-surface-1)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-all hover:border-[var(--border-attention)] hover:bg-[var(--bg-attention-tint)] hover:text-[var(--color-attention)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                {busyPause ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Pause className="h-3 w-3" />
+                                )}
+                                <span>{t('feishu.goalPauseBtn')}</span>
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            disabled={goalBusy}
+                            data-feishu-goal-action="goal_stop"
+                            onClick={() =>
+                              void handleCardAction(stopKey, {
+                                kind: 'goal',
+                                action: 'goal_stop',
+                                goalId: g.goalId,
+                              })
+                            }
+                            className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-panel)] bg-[var(--bg-surface-1)] px-2.5 text-[11.5px] font-medium text-[var(--text-secondary)] transition-all hover:border-[var(--border-error)] hover:bg-[var(--bg-error-tint)] hover:text-[var(--color-error)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {busyStop ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Square className="h-2.5 w-2.5 fill-current" />
+                            )}
+                            <span>{t('feishu.goalStopBtn')}</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
+            {/* Main Turns */}
+            {loading && !transcript ? (
+              <div className="flex flex-col items-center justify-center py-16 text-[var(--text-muted)]">
+                <Loader2 className="h-5 w-5 animate-spin text-[var(--color-accent)]" />
+                <div className="mt-2.5 text-[12.5px]">{t('feishu.loadingTranscript')}</div>
               </div>
-              <p className="mt-1 max-w-md text-[12px] text-[var(--text-secondary)]">
-                {t('feishu.emptyHint')}
-              </p>
-            </div>
-          ) : (
-            transcript.turns.map((turn, idx) => (
-              <TurnCard
-                key={`${turn.turnIndex}-${turn.stepIndex}`}
-                turn={turn}
-                isLatest={idx === transcript.turns.length - 1}
-              />
-            ))
-          )}
+            ) : !transcript || transcript.turns.length === 0 ? (
+              <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-panel)] bg-[var(--bg-surface-1)]/50 px-6 py-14 text-center">
+                <MessageSquare className="h-7 w-7 text-[var(--text-muted)] opacity-65" />
+                <div className="mt-2.5 text-[13.5px] font-medium text-[var(--text-primary)]">
+                  {t('feishu.emptyTitle')}
+                </div>
+                <p className="mt-1 max-w-md text-[12px] text-[var(--text-secondary)]">
+                  {t('feishu.emptyHint')}
+                </p>
+              </div>
+            ) : (
+              transcript.turns.map((turn, idx) => (
+                <TurnCard
+                  key={`${turn.turnIndex}-${turn.stepIndex}`}
+                  turn={turn}
+                  isLatest={idx === transcript.turns.length - 1}
+                />
+              ))
+            )}
+          </div>
         </div>
+
+        {/* Floating compact Scroll-to-Bottom icon button */}
+        <AnimatePresence>
+          {showScrollBottom && (
+            <motion.button
+              type="button"
+              initial={{ opacity: 0, y: 10, scale: 0.92 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 8, scale: 0.92 }}
+              whileTap={{ scale: 0.92 }}
+              transition={{ duration: 0.16, ease: 'easeOut' }}
+              onClick={() => scrollToBottom(true)}
+              title={t('term.scrollBottom')}
+              aria-label={t('term.scrollBottom')}
+              className="absolute right-4 bottom-3 z-10 inline-flex h-[34px] w-[34px] items-center justify-center rounded-full border border-[var(--border-hover)] bg-[var(--bg-elevated)]/90 text-[var(--text-primary)] backdrop-blur-sm transition-colors hover:border-[var(--color-accent)] hover:bg-[var(--bg-elevated)] hover:text-[var(--color-accent)]"
+              style={{ boxShadow: 'var(--shadow-floating)' }}
+            >
+              <ArrowDown className="h-4 w-4" strokeWidth={2.1} aria-hidden="true" />
+            </motion.button>
+          )}
+        </AnimatePresence>
       </div>
 
-      {/* Floating compact Scroll-to-Bottom icon button */}
-      <AnimatePresence>
-        {showScrollBottom && (
-          <motion.button
-            type="button"
-            initial={{ opacity: 0, y: 10, scale: 0.92 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 8, scale: 0.92 }}
-            whileTap={{ scale: 0.92 }}
-            transition={{ duration: 0.16, ease: 'easeOut' }}
-            onClick={() => scrollToBottom(true)}
-            title={t('term.scrollBottom')}
-            aria-label={t('term.scrollBottom')}
-            className="absolute right-4 bottom-24 z-10 inline-flex h-[34px] w-[34px] items-center justify-center rounded-full border border-[var(--border-hover)] bg-[var(--bg-elevated)]/90 text-[var(--text-primary)] backdrop-blur-sm transition-colors hover:border-[var(--color-accent)] hover:bg-[var(--bg-elevated)] hover:text-[var(--color-accent)]"
-            style={{ boxShadow: 'var(--shadow-floating)' }}
-          >
-            <ArrowDown className="h-4 w-4" strokeWidth={2.1} aria-hidden="true" />
-          </motion.button>
-        )}
-      </AnimatePresence>
-
-      {/* Bottom Direct Composer */}
+      {/* Bottom Direct Composer + Queued Messages Card */}
       <div className="shrink-0 border-t border-[var(--border-panel)] bg-[var(--bg-surface-1)] px-3 py-2.5 sm:px-5">
         <div className="mx-auto max-w-4xl">
-          {meta?.isFeishuActiveTurn && (
-            <div className="mb-2 flex items-center gap-2 rounded-lg border border-[var(--border-running)]/50 bg-[var(--bg-running-tint)]/50 px-3 py-1.5 text-[11.5px] text-[var(--color-running)]">
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-              <span>{t('feishu.activeTurnBanner')}</span>
+          {/* Queued Messages Card (📥 待执行队列) */}
+          <AnimatePresence initial={false}>
+            {queuedMessages.length > 0 && (
+              <motion.section
+                key="feishu-queue-card"
+                data-feishu-queue-card="true"
+                initial={{ opacity: 0, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: 4 }}
+                transition={{ duration: 0.16 }}
+                className="mb-2 overflow-hidden rounded-xl border border-[var(--border-accent)]/45 bg-[var(--bg-surface-2)]/70"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)]/80 bg-[var(--bg-accent-tint)]/45 px-3 py-1.5">
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11.5px]">
+                    <Inbox className="h-3.5 w-3.5 shrink-0 text-[var(--color-accent)]" />
+                    <span className="font-semibold text-[var(--text-primary)] tabular-nums">
+                      {t('feishu.queueTitle', { count: queuedMessages.length })}
+                    </span>
+                    {meta?.queueMergeEnabled && queuedMessages.length >= 2 && (
+                      <span className="rounded bg-[var(--bg-surface-1)]/85 px-1.5 py-0.5 text-[10.5px] text-[var(--text-muted)]">
+                        {t('feishu.queueMergeHint')}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {meta?.canSteerQueue && (
+                      <button
+                        type="button"
+                        disabled={isAnyQueueActionBusy}
+                        data-feishu-queue-steer="true"
+                        title={t('feishu.queueSteerTitle')}
+                        onClick={() =>
+                          void handleCardAction('queue:steer', {
+                            kind: 'queue',
+                            action: 'queue_steer',
+                          })
+                        }
+                        className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-attention)]/70 bg-[var(--bg-attention-tint)] px-2 text-[11px] font-medium text-[var(--color-attention)] transition-all hover:bg-[var(--color-attention)] hover:text-white active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {busyCardActions[`${pane.key}::queue:steer`] ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Zap className="h-3 w-3" />
+                        )}
+                        <span>{t('feishu.queueSteerBtn')}</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={isAnyQueueActionBusy}
+                      data-feishu-queue-clear="true"
+                      title={t('feishu.queueClearTitle')}
+                      onClick={() =>
+                        void handleCardAction('queue:clear', {
+                          kind: 'queue',
+                          action: 'queue_clear',
+                        })
+                      }
+                      className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-panel)] bg-[var(--bg-surface-1)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-all hover:border-[var(--border-error)] hover:bg-[var(--bg-error-tint)] hover:text-[var(--color-error)] active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {busyCardActions[`${pane.key}::queue:clear`] ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3 w-3" />
+                      )}
+                      <span>{t('feishu.queueClearBtn')}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="max-h-32 divide-y divide-[var(--border-subtle)]/55 overflow-y-auto px-3 py-0.5">
+                  {queuedMessages.map((item, idx) => {
+                    const removeKey = `queue:remove:${item.id}`;
+                    const removing = Boolean(busyCardActions[`${pane.key}::${removeKey}`]);
+                    return (
+                      <div
+                        key={item.id}
+                        data-feishu-queue-item={item.id}
+                        className="flex items-start gap-2 py-1.5 text-[12px]"
+                      >
+                        <span className="shrink-0 font-mono-code text-[11px] font-semibold text-[var(--color-accent)] tabular-nums">
+                          [{idx + 1}]
+                        </span>
+                        <span className="min-w-0 flex-1 line-clamp-2 whitespace-pre-wrap break-words text-[var(--text-primary)]">
+                          {item.text}
+                        </span>
+                        {item.source === 'feishu' && (
+                          <span className="shrink-0 rounded bg-[var(--bg-surface-1)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                            {t('feishu.queueSourceFeishu')}
+                          </span>
+                        )}
+                        {item.removable && (
+                          <button
+                            type="button"
+                            disabled={isQueueGroupBusy || removing}
+                            data-feishu-queue-remove={item.id}
+                            onClick={() =>
+                              void handleCardAction(removeKey, {
+                                kind: 'queue',
+                                action: 'queue_remove',
+                                itemId: item.id,
+                              })
+                            }
+                            title={t('feishu.queueRemoveItemTitle')}
+                            aria-label={t('feishu.queueRemoveItemAria', { index: idx + 1 })}
+                            className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-error-tint)] hover:text-[var(--color-error)] disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            {removing ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <X className="h-3 w-3" />
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </motion.section>
+            )}
+          </AnimatePresence>
+
+          {/* Non-blocking Running Hint */}
+          {isRunning && (
+            <div
+              data-feishu-running-hint="true"
+              className="mb-1.5 flex items-center gap-1.5 px-1 text-[11.5px] text-[var(--color-running)]"
+            >
+              <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+              <span className="truncate">{t('feishu.runningQueueHint')}</span>
             </div>
           )}
 
@@ -1212,7 +1979,7 @@ export function FeishuConversationView({
             </div>
           )}
 
-          <div className="flex items-end gap-2 rounded-[22px] border border-[var(--border-panel)] bg-[var(--bg-inset)] p-[6px] transition-colors focus-within:border-[var(--color-accent)]">
+          <div className="flex items-end gap-1.5 rounded-[22px] border border-[var(--border-panel)] bg-[var(--bg-inset)] p-[6px] transition-colors focus-within:border-[var(--color-accent)]">
             {isMobile && (
               <>
                 <input
@@ -1234,7 +2001,7 @@ export function FeishuConversationView({
                 />
                 <button
                   type="button"
-                  disabled={Boolean(meta?.isFeishuActiveTurn) || sending || Boolean(meta?.isWebRunningTurn)}
+                  disabled={sending}
                   onClick={() => {
                     if (imageInputRef.current) {
                       imageInputRef.current.value = '';
@@ -1255,8 +2022,8 @@ export function FeishuConversationView({
               ref={textareaRef}
               rows={1}
               value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              disabled={Boolean(meta?.isFeishuActiveTurn) || sending}
+              onChange={(e) => handleDraftChange(e.target.value)}
+              readOnly={sending}
               onPaste={(e) => {
                 const items = Array.from(e.clipboardData?.items ?? []);
                 const pastedImages: File[] = [];
@@ -1279,44 +2046,52 @@ export function FeishuConversationView({
                 }
               }}
               placeholder={
-                meta?.isFeishuActiveTurn
-                  ? t('feishu.placeholderActive')
-                  : pendingImages.length > 0
-                    ? t('feishu.placeholderWithImages')
-                    : t('feishu.placeholderDefault')
+                pendingImages.length > 0
+                  ? isMobile
+                    ? t('feishu.placeholderWithImagesMobile')
+                    : t('feishu.placeholderWithImages')
+                  : isRunning
+                    ? isMobile
+                      ? t('feishu.placeholderActiveMobile')
+                      : t('feishu.placeholderActive')
+                    : isMobile
+                      ? t('feishu.placeholderDefaultMobile')
+                      : t('feishu.placeholderDefault')
               }
               className={clsx(
-                'no-scrollbar block max-h-[160px] min-h-[32px] flex-1 resize-none overflow-y-hidden bg-transparent py-[6px] text-[13px] leading-[20px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none disabled:opacity-50',
+                'no-scrollbar block max-h-[160px] min-h-[32px] flex-1 resize-none overflow-y-hidden bg-transparent py-[6px] text-[13px] leading-[20px] text-[var(--text-primary)] placeholder:truncate placeholder:text-[var(--text-muted)] focus:outline-none',
+                !draft && 'whitespace-nowrap overflow-x-hidden',
+                sending && 'opacity-70',
                 isMobile ? 'px-1.5' : 'pr-1.5 pl-3',
               )}
             />
 
-            {meta?.isWebRunningTurn ? (
+            <div className="flex shrink-0 items-center gap-1.5">
+              {canStopTurn && (
+                <button
+                  type="button"
+                  disabled={cancelling}
+                  data-feishu-stop-btn="true"
+                  onClick={() => void handleCancelTurn()}
+                  className="inline-flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-full border border-[var(--border-error)] bg-[var(--bg-error-tint)] text-[var(--color-error)] transition-all hover:bg-[var(--color-error)] hover:text-white active:scale-[0.94] disabled:cursor-not-allowed disabled:opacity-50"
+                  title={t('feishu.stopTurnTitle')}
+                  aria-label={t('common.stop')}
+                >
+                  {cancelling ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Square className="h-3 w-3 fill-current" />
+                  )}
+                </button>
+              )}
+
               <button
                 type="button"
-                disabled={cancelling}
-                onClick={() => void handleCancelTurn()}
-                className="inline-flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-full bg-[var(--color-error)] text-white transition-all hover:opacity-90 active:scale-[0.94] disabled:opacity-50"
-                title={t('feishu.stopTurnTitle')}
-                aria-label={t('common.stop')}
-              >
-                {cancelling ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Square className="h-3 w-3 fill-current" />
-                )}
-              </button>
-            ) : (
-              <button
-                type="button"
-                disabled={
-                  (!draft.trim() && pendingImages.length === 0) ||
-                  sending ||
-                  Boolean(meta?.isFeishuActiveTurn)
-                }
+                disabled={(!draft.trim() && pendingImages.length === 0) || sending}
+                data-feishu-send-btn="true"
                 onClick={() => void handleSend()}
-                title={t('common.send')}
-                aria-label={t('common.send')}
+                title={isRunning ? t('feishu.queueSendTitle') : t('common.send')}
+                aria-label={isRunning ? t('feishu.queueSendTitle') : t('common.send')}
                 className="inline-flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-full bg-[var(--color-accent)] text-[var(--color-accent-fg)] transition-all hover:bg-[var(--color-accent-hover)] active:scale-[0.94] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {sending ? (
@@ -1325,7 +2100,7 @@ export function FeishuConversationView({
                   <ArrowUp className="h-4 w-4" strokeWidth={2.25} />
                 )}
               </button>
-            )}
+            </div>
           </div>
         </div>
       </div>

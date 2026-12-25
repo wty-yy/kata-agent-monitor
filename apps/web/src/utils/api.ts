@@ -6,6 +6,8 @@ import type {
   AuthStatusResponse,
   ConversationTranscriptResponse,
   CreateHostRequest,
+  FeishuCardActionRequest,
+  FeishuCardActionResponse,
   HostInfo,
   HostPathsResponse,
   KillPaneRequest,
@@ -22,6 +24,7 @@ import type {
   PaneInfo,
   PaneReplyResponse,
   RenameSessionRequest,
+  SendFeishuMessageRequest,
   SendFeishuMessageResponse,
   SendKeyRequest,
   SendMessageRequest,
@@ -340,12 +343,30 @@ export const api = {
     });
   },
 
-  sendFeishuMessage(paneKey: string, text: string): Promise<SendFeishuMessageResponse> {
+  sendFeishuMessage(
+    paneKey: string,
+    text: string,
+    mode?: SendFeishuMessageRequest['mode'],
+  ): Promise<SendFeishuMessageResponse> {
+    const body: SendFeishuMessageRequest = mode ? { text, mode } : { text };
     return request<SendFeishuMessageResponse>(
       `/api/feishu/sessions/${encodeURIComponent(paneKey)}/send`,
       {
         method: 'POST',
-        body: JSON.stringify({ text }),
+        body: JSON.stringify(body),
+      },
+    );
+  },
+
+  triggerFeishuCardAction(
+    paneKey: string,
+    payload: FeishuCardActionRequest,
+  ): Promise<FeishuCardActionResponse> {
+    return request<FeishuCardActionResponse>(
+      `/api/feishu/sessions/${encodeURIComponent(paneKey)}/card-action`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
       },
     );
   },
