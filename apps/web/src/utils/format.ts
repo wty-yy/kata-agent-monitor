@@ -1,4 +1,19 @@
-import type { AgentKind, GoalWorkMode, PaneActivityStatus, PaneInfo } from '@agent-monitor/shared';
+import {
+  isAgyAgentKind,
+  isAntigravityAppPaneId,
+  isKittyPaneId,
+  isStandalonePaneId,
+  isTmuxPaneIdOrScoped,
+  isValidAgyVariantName,
+  isVirtualSessionId,
+  isVirtualSessionName,
+  parsePaneKey,
+  parseScopedTmuxPaneId,
+  type AgentKind,
+  type GoalWorkMode,
+  type PaneActivityStatus,
+  type PaneInfo,
+} from '@agent-monitor/shared';
 import { getCurrentLocale, localizeServerText, localizeWindowName, translate, type Locale } from '../i18n';
 
 export function formatRelativeTime(
@@ -35,12 +50,15 @@ export function getPaneDisplayTitle(pane: PaneInfo, locale: Locale = getCurrentL
   return `${pane.sessionName}:${pane.windowIndex}.${pane.paneIndex}`;
 }
 
-export function getAgentLabel(kind: AgentKind): string {
+export function getAgentLabel(kind: AgentKind, agyVariant?: string | null): string {
+  if (isAgyAgentKind(kind)) {
+    const cleaned = agyVariant?.trim();
+    if (cleaned && isValidAgyVariantName(cleaned)) {
+      return cleaned;
+    }
+    return kind;
+  }
   switch (kind) {
-    case 'agy':
-      return 'agy';
-    case 'agy2':
-      return 'agy2';
     case 'claude':
       return 'claude';
     case 'codex':
@@ -53,7 +71,90 @@ export function getAgentLabel(kind: AgentKind): string {
       return 'agent';
     case 'shell':
       return 'shell';
+    default:
+      return String(kind);
   }
+}
+
+export function getPaneAgentLabel(
+  pane: Pick<PaneInfo, 'agentKind' | 'agyVariant'>,
+): string {
+  return getAgentLabel(pane.agentKind, pane.agyVariant);
+}
+
+export function getAssistantDisplayName(
+  kind: AgentKind,
+  agyVariant?: string | null,
+): string {
+  if (isAgyAgentKind(kind)) {
+    const label = getAgentLabel(kind, agyVariant);
+    return label === 'agy' ? 'Antigravity' : `Antigravity (${label})`;
+  }
+  switch (kind) {
+    case 'claude':
+      return 'Claude Code';
+    case 'codex':
+      return 'Codex';
+    case 'opencode':
+      return 'OpenCode';
+    case 'aider':
+      return 'Aider';
+    default:
+      return 'Agent';
+  }
+}
+
+export type AgentBadgeTone = 'agy' | 'agent' | 'shell';
+
+export function getAgentBadgeTone(kind: AgentKind, isAgent = true): AgentBadgeTone {
+  if (isAgyAgentKind(kind)) return 'agy';
+  if (isAgent && kind !== 'shell') return 'agent';
+  return 'shell';
+}
+
+export function getAgentBadgeClassName(kind: AgentKind, isAgent = true): string {
+  const tone = getAgentBadgeTone(kind, isAgent);
+  return tone === 'shell'
+    ? 'text-[var(--text-muted)]'
+    : 'border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)]';
+}
+
+/**
+ * Mirrors backend eligibility rules in `apps/server/src/engine/monitor.ts` (`switchPaneAgy`)
+ * and `apps/server/src/drivers/agy-switch.ts`.
+ * True ONLY for live real tmux panes running an Antigravity CLI (`agy*`) variant.
+ */
+export function isSwitchableAgyPane(
+  pane: Pick<
+    PaneInfo,
+    'key' | 'hostId' | 'paneId' | 'sessionId' | 'sessionName' | 'sourceKind' | 'agentKind' | 'dead'
+  > | null | undefined,
+): boolean {
+  if (!pane) return false;
+  if (pane.dead) return false;
+  if (pane.sourceKind !== undefined && pane.sourceKind !== 'tmux') return false;
+  if (isVirtualSessionId(pane.sessionId) || isVirtualSessionName(pane.sessionName)) {
+    return false;
+  }
+  if (!isAgyAgentKind(pane.agentKind)) return false;
+
+  const parsed = parsePaneKey(pane.key);
+  const hostId = parsed?.hostId ?? pane.hostId;
+  const paneId = parsed?.paneId ?? pane.paneId;
+  if (!paneId) return false;
+
+  if (
+    isAntigravityAppPaneId(paneId) ||
+    isStandalonePaneId(paneId) ||
+    isKittyPaneId(paneId) ||
+    /^(?:feishu|agyapp|kitty|standalone):/i.test(paneId) ||
+    !isTmuxPaneIdOrScoped(paneId) ||
+    (hostId !== 'local' && parseScopedTmuxPaneId(paneId) !== null)
+  ) {
+    return false;
+  }
+
+  return true;
 }
 
 export function getStatusLabel(
@@ -117,6 +218,7 @@ export function matchesPaneSearch(pane: PaneInfo, query: string): boolean {
     pane.currentPath,
     pane.currentCommand,
     pane.agentKind,
+    pane.agyVariant,
     pane.statusReason,
     pane.latestPrompt,
     pane.currentProgress,

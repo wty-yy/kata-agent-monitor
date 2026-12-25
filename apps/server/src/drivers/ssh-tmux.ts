@@ -11,6 +11,7 @@ import {
   shouldUseAtomicPaste,
 } from '@agent-monitor/shared';
 import type {
+  AgyVariantInfo,
   GoalProgress,
   GoalStepItem,
   GoalStepStatus,
@@ -20,7 +21,13 @@ import type {
   PaneInfo,
   StandaloneTranscriptResponse,
 } from '@agent-monitor/shared';
+import { normalizeAgyVariantName } from '../enrichment/agent-detector.js';
 import { estimateCronMaxIntervalMs, parseAgyTimestamp } from '../enrichment/agy-enricher.js';
+import {
+  createRemoteAgySwitchTransport,
+  discoverRemoteAgyVariants,
+  type AgySwitchTransport,
+} from './agy-switch.js';
 import {
   buildRemoteStandaloneTranscriptResponse,
   parseRemoteStandaloneScanOutput,
@@ -115,6 +122,7 @@ export interface SshTmuxDriverOptions {
 export interface RemoteAgyEnrichmentResult {
   byConvId: Map<string, NativeEnrichmentSignal>;
   pidToConvId: Map<number, string>;
+  pidToVariant: Map<number, string>;
 }
 
 /**
@@ -915,6 +923,25 @@ export class SshTmuxDriver implements HostDriver {
     return parseRemoteListPathsOutput(stdout, query);
   }
 
+  public async listAgyVariants(): Promise<AgyVariantInfo[]> {
+    return discoverRemoteAgyVariants((cmd, timeoutMs) => this.execRemote(cmd, timeoutMs));
+  }
+
+  public createAgySwitchTransport(paneId: string): AgySwitchTransport {
+    validateTmuxPaneId(paneId);
+    return createRemoteAgySwitchTransport(paneId, (cmd, timeoutMs) =>
+      this.execRemote(cmd, timeoutMs)
+    );
+  }
+
+  public invalidateRemoteAgyCache(): void {
+    this.remoteEnrichCache = {
+      fetchedAt: 0,
+      key: '',
+      data: { byConvId: new Map(), pidToConvId: new Map(), pidToVariant: new Map() },
+    };
+  }
+
   public async renameSession(oldName: string, newName: string): Promise<void> {
     validateTmuxSessionName(oldName);
     validateTmuxSessionName(newName);
@@ -978,13 +1005,14 @@ export class SshTmuxDriver implements HostDriver {
   } = {
     fetchedAt: 0,
     key: '',
-    data: { byConvId: new Map(), pidToConvId: new Map() },
+    data: { byConvId: new Map(), pidToConvId: new Map(), pidToVariant: new Map() },
   };
 
   /**
    * Optional batched remote Antigravity enrichment over the existing SSH ControlMaster.
-   * Resolves missing conversation UUIDs via remote /proc/<pid> (cmdline + presence/*.lock)
-   * and reads remote ~/.gemini/antigravity-cli (and ~/.agy*-home) SQLite + transcript tail + swarm state
+   * Resolves missing conversation UUIDs and exact agy profile variants via remote /proc/<pid>
+   * (cmdline + presence/*.lock + environ HOME/SWITCH_AGY_PROFILE) and reads remote
+   * ~/.gemini/antigravity-cli (and ~/.agy*-home) SQLite + transcript tail + swarm state
    * in a single fast read-only python3 call (cached 4s). Silently falls back to tmux capture if unavailable.
    */
   public async enrichRemoteAgy(
@@ -994,7 +1022,7 @@ export class SshTmuxDriver implements HostDriver {
     const validIds = [...new Set(conversationIds.filter((id) => /^[0-9a-f-]{8,}$/i.test(id)))].slice(0, 32);
     const validPids = [...new Set(pids.filter((pid) => Number.isInteger(pid) && pid > 0))].slice(0, 32);
     if (validIds.length === 0 && validPids.length === 0) {
-      return { byConvId: new Map(), pidToConvId: new Map() };
+      return { byConvId: new Map(), pidToConvId: new Map(), pidToVariant: new Map() };
     }
 
     const now = Date.now();
@@ -1016,27 +1044,55 @@ export class SshTmuxDriver implements HostDriver {
       '    ids.append(a)',
       'CONV_RE = re.compile(r"--(?:conversation|resume)(?:=|\\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)',
       'PRES_RE = re.compile(r"/presence/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\.lock$", re.I)',
+      'AGY_HOME_RE = re.compile(r"/\\.agy([2-9]|[1-9]\\d+)-home/?$")',
+      'AGY_VAR_RE = re.compile(r"^agy([2-9]|[1-9]\\d+)?$")',
+      'AGY_CMD_RE = re.compile(r"(?:^|[\\s/])(?:agy(?:[2-9]|[1-9]\\d+)?|agy-profile|antigravity-cli)(?:\\b|[\\s.=_-])", re.I)',
+      'def variant_from_env(p):',
+      '  try: raw = open(f"/proc/{p}/environ", "rb").read()',
+      '  except Exception: return (None, False)',
+      '  prof = None; hm = None',
+      '  for kv in raw.split(b"\\x00"):',
+      '    if kv.startswith(b"SWITCH_AGY_PROFILE="): prof = kv[19:].decode("utf-8", "ignore").strip().lower()',
+      '    elif kv.startswith(b"HOME="): hm = kv[5:].decode("utf-8", "ignore").strip()',
+      '  if prof:',
+      '    if prof in ("agy1", "default"): return ("agy", True)',
+      '    if AGY_VAR_RE.match(prof): return (prof, True)',
+      '  if hm is not None:',
+      '    m = AGY_HOME_RE.search(hm)',
+      '    if m: return (f"agy{m.group(1)}", True)',
+      '    return ("agy", True)',
+      '  return (None, False)',
       'def resolve_pid(root_pid):',
       '  vis, q = set(), [(root_pid, 0)]',
-      '  cmd_fallback = None',
+      '  pres_cid = None; cmd_fallback = None; var = None; saw_def = False',
       '  while q and len(vis) < 32:',
       '    p, d = q.pop(0)',
       '    if p in vis: continue',
       '    vis.add(p)',
+      '    has_pres = False',
       '    try:',
       '      for fd in os.listdir(f"/proc/{p}/fd"):',
       '        try:',
       '          t = os.readlink(f"/proc/{p}/fd/{fd}")',
       '          m = PRES_RE.search(t)',
-      '          if m: return m.group(1).lower()',
+      '          if m:',
+      '            has_pres = True',
+      '            if pres_cid is None: pres_cid = m.group(1).lower()',
+      '            break',
       '        except Exception: pass',
       '    except Exception: pass',
-      '    if cmd_fallback is None:',
-      '      try:',
-      '        cmd = open(f"/proc/{p}/cmdline", "rb").read().replace(b"\\x00", b" ").decode("utf-8", "ignore").strip()',
+      '    cmd = ""',
+      '    try:',
+      '      cmd = open(f"/proc/{p}/cmdline", "rb").read().replace(b"\\x00", b" ").decode("utf-8", "ignore").strip()',
+      '      if cmd_fallback is None:',
       '        m = CONV_RE.search(cmd)',
       '        if m: cmd_fallback = m.group(1).lower()',
-      '      except Exception: pass',
+      '    except Exception: pass',
+      '    if (has_pres or AGY_CMD_RE.search(cmd)) and var is None:',
+      '      v, has_ev = variant_from_env(p)',
+      '      if v and v != "agy": var = v',
+      '      elif v == "agy" and has_ev: saw_def = True',
+      '    if pres_cid and (var is not None or saw_def): break',
       '    if d < 4:',
       '      try:',
       '        for tid in os.listdir(f"/proc/{p}/task"):',
@@ -1046,13 +1102,16 @@ export class SshTmuxDriver implements HostDriver {
       '              if cp > 0 and cp not in vis: q.append((cp, d + 1))',
       '          except Exception: pass',
       '      except Exception: pass',
-      '  return cmd_fallback',
+      '  return (pres_cid or cmd_fallback, var or ("agy" if saw_def else None))',
       'pid_map = {}',
+      'pid_var_map = {}',
       'for pv in pids:',
-      '  rcid = resolve_pid(pv)',
+      '  rcid, rvar = resolve_pid(pv)',
       '  if rcid:',
       '    pid_map[str(pv)] = rcid',
       '    if rcid not in ids: ids.append(rcid)',
+      '  if rvar:',
+      '    pid_var_map[str(pv)] = rvar',
       'home = os.path.expanduser("~")',
       'base_dirs = [os.path.join(home, ".gemini", "antigravity-cli")] + glob.glob(os.path.join(home, ".agy*-home", ".gemini", "antigravity-cli"))',
       'db_paths = [os.path.join(bd, "conversation_summaries.db") for bd in base_dirs]',
@@ -1477,7 +1536,7 @@ export class SshTmuxDriver implements HostDriver {
       '  for con in cons:',
       '    try: con.close()',
       '    except Exception: pass',
-      'print(json.dumps({"items": out, "pidMap": pid_map}, ensure_ascii=False))',
+      'print(json.dumps({"items": out, "pidMap": pid_map, "pidVariantMap": pid_var_map}, ensure_ascii=False))',
     ].join('\n');
 
     const pyArgs = [...validIds, ...validPids.map((p) => `pid:${p}`)];
@@ -1509,6 +1568,7 @@ export class SshTmuxDriver implements HostDriver {
           swarm?: { title?: string; activeWorkers?: number; totalWorkers?: number; postCount?: number } | null;
         }>;
         pidMap?: Record<string, string>;
+        pidVariantMap?: Record<string, string>;
       };
       const parsed = envelope.items ?? {};
       const pidToConvId = new Map<number, string>();
@@ -1516,6 +1576,14 @@ export class SshTmuxDriver implements HostDriver {
         const num = Number.parseInt(k, 10);
         if (Number.isFinite(num) && num > 0 && typeof v === 'string' && v.trim()) {
           pidToConvId.set(num, v.trim().toLowerCase());
+        }
+      }
+      const pidToVariant = new Map<number, string>();
+      for (const [k, v] of Object.entries(envelope.pidVariantMap ?? {})) {
+        const num = Number.parseInt(k, 10);
+        const norm = typeof v === 'string' ? normalizeAgyVariantName(v) : null;
+        if (Number.isFinite(num) && num > 0 && norm) {
+          pidToVariant.set(num, norm);
         }
       }
 
@@ -1745,11 +1813,15 @@ export class SshTmuxDriver implements HostDriver {
         });
       }
 
-      const result: RemoteAgyEnrichmentResult = { byConvId: map, pidToConvId };
+      const result: RemoteAgyEnrichmentResult = { byConvId: map, pidToConvId, pidToVariant };
       this.remoteEnrichCache = { fetchedAt: now, key: cacheKey, data: result };
       return result;
     } catch {
-      const empty: RemoteAgyEnrichmentResult = { byConvId: new Map(), pidToConvId: new Map() };
+      const empty: RemoteAgyEnrichmentResult = {
+        byConvId: new Map(),
+        pidToConvId: new Map(),
+        pidToVariant: new Map(),
+      };
       this.remoteEnrichCache = { fetchedAt: now, key: cacheKey, data: empty };
       return empty;
     }

@@ -12,9 +12,15 @@ import {
   parseScopedTmuxPaneId,
   parseScopedTmuxWindowId,
   shouldUseAtomicPaste,
+  type AgyVariantInfo,
   type HostPathsResponse,
 } from '@agent-monitor/shared';
 import { stripAnsi } from '../enrichment/terminal-cleaner.js';
+import {
+  createLocalAgySwitchTransport,
+  discoverLocalAgyVariants,
+  type AgySwitchTransport,
+} from './agy-switch.js';
 import { discoverLiveExtraTmuxSockets } from './local-tmux-sockets.js';
 import {
   expandLocalTilde,
@@ -163,6 +169,8 @@ export interface LocalTmuxDriverOptions {
   discoverExtraSockets?: boolean;
   /** Optional custom socket discovery hook for unit tests. */
   extraSocketDiscovery?: () => string[];
+  /** Optional custom agy variant discovery hook for unit tests. */
+  agyVariantDiscovery?: () => AgyVariantInfo[];
 }
 
 export class LocalTmuxDriver implements HostDriver {
@@ -171,6 +179,7 @@ export class LocalTmuxDriver implements HostDriver {
   private readonly socketName?: string;
   private readonly discoverExtraSockets: boolean;
   private readonly extraSocketDiscovery: () => string[];
+  private readonly agyVariantDiscovery: () => AgyVariantInfo[];
   private lastXclipPgid: number | null = null;
 
   private status: HostDriverStatus = {
@@ -184,6 +193,7 @@ export class LocalTmuxDriver implements HostDriver {
     this.socketName = options?.socketName;
     this.discoverExtraSockets = options?.discoverExtraSockets ?? !options?.socketName;
     this.extraSocketDiscovery = options?.extraSocketDiscovery ?? (() => discoverLiveExtraTmuxSockets());
+    this.agyVariantDiscovery = options?.agyVariantDiscovery ?? (() => discoverLocalAgyVariants());
   }
 
   public getStatus(): HostDriverStatus {
@@ -941,6 +951,18 @@ export class LocalTmuxDriver implements HostDriver {
 
   public async listPaths(query: string, limit?: number): Promise<HostPathsResponse> {
     return listLocalPaths(query, { limit });
+  }
+
+  public async listAgyVariants(): Promise<AgyVariantInfo[]> {
+    return this.agyVariantDiscovery();
+  }
+
+  public createAgySwitchTransport(paneId: string): AgySwitchTransport {
+    const { socketName, rawPaneId } = this.resolvePaneTarget(paneId);
+    return createLocalAgySwitchTransport({
+      rawPaneId,
+      socketName,
+    });
   }
 
   public async openOrCreateWindow(

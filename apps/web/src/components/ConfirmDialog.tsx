@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'framer-motion';
 import { AlertTriangle, X } from 'lucide-react';
 import { useI18n } from '../hooks/useI18n';
@@ -11,8 +12,10 @@ interface ConfirmDialogProps {
   confirmLabel?: string;
   cancelLabel?: string;
   requireConfirmCheckLabel?: string;
-  tone?: 'danger' | 'accent';
+  tone?: 'danger' | 'accent' | 'warning';
   busy?: boolean;
+  testId?: string;
+  portal?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -27,6 +30,8 @@ export function ConfirmDialog({
   requireConfirmCheckLabel,
   tone = 'danger',
   busy = false,
+  testId,
+  portal = false,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
@@ -54,11 +59,26 @@ export function ConfirmDialog({
 
   const confirmDisabled = busy || (Boolean(requireConfirmCheckLabel) && !checked);
 
-  return (
+  const iconToneClass =
+    tone === 'danger'
+      ? 'mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border-error)] bg-[var(--bg-error-tint)] text-[var(--color-error)]'
+      : tone === 'warning'
+        ? 'mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border-attention)] bg-[var(--bg-attention-tint)] text-[var(--color-attention)]'
+        : 'mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--color-accent)]';
+
+  const confirmBtnClass =
+    tone === 'danger'
+      ? 'h-8 rounded bg-[var(--color-error)] px-3.5 text-[12px] font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45'
+      : tone === 'warning'
+        ? 'h-8 rounded bg-[var(--color-attention)] px-3.5 text-[12px] font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45'
+        : 'h-8 rounded bg-[var(--color-accent)] px-3.5 text-[12px] font-medium text-[var(--color-accent-fg)] hover:bg-[var(--color-accent-hover)] disabled:cursor-not-allowed disabled:opacity-45';
+
+  const content = (
     <AnimatePresence>
       {open && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          data-testid={testId}
+          className={`fixed inset-0 flex items-center justify-center p-4 ${portal ? 'z-[80]' : 'z-50'}`}
           role="dialog"
           aria-modal="true"
           aria-labelledby="am-confirm-title"
@@ -80,13 +100,7 @@ export function ConfirmDialog({
             style={{ boxShadow: 'var(--shadow-floating)' }}
           >
             <div className="flex items-start gap-3 px-5 pt-5 pb-4">
-              <div
-                className={
-                  tone === 'danger'
-                    ? 'mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border-error)] bg-[var(--bg-error-tint)] text-[var(--color-error)]'
-                    : 'mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--color-accent)]'
-                }
-              >
+              <div className={iconToneClass}>
                 <AlertTriangle className="h-4 w-4" strokeWidth={1.8} />
               </div>
               <div className="min-w-0 flex-1">
@@ -139,11 +153,7 @@ export function ConfirmDialog({
                 type="button"
                 onClick={onConfirm}
                 disabled={confirmDisabled}
-                className={
-                  tone === 'danger'
-                    ? 'h-8 rounded bg-[var(--color-error)] px-3.5 text-[12px] font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45'
-                    : 'h-8 rounded bg-[var(--color-accent)] px-3.5 text-[12px] font-medium text-[var(--color-accent-fg)] hover:bg-[var(--color-accent-hover)] disabled:cursor-not-allowed disabled:opacity-45'
-                }
+                className={confirmBtnClass}
               >
                 {busy ? t('common.processing') : resolvedConfirmLabel}
               </button>
@@ -153,4 +163,9 @@ export function ConfirmDialog({
       )}
     </AnimatePresence>
   );
+
+  if (portal && typeof document !== 'undefined') {
+    return createPortal(content, document.body);
+  }
+  return content;
 }

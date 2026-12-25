@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import {
+  AGY_VARIANT_NAME_RE,
   ALLOWED_TMUX_KEYS,
   parseScopedTmuxWindowId,
   type MonitorSnapshot,
@@ -11,6 +12,7 @@ import {
 } from '@agent-monitor/shared';
 import type { AuthService } from '../auth.js';
 import { checkAndSetEtag, weakEtagFromText } from '../compression.js';
+import { AgySwitchError } from '../drivers/agy-switch.js';
 import type { MonitorEngine } from '../engine/monitor.js';
 
 const loginSchema = z.object({
@@ -79,6 +81,15 @@ const updatePaneMetaSchema = z.object({
 
 const killPaneSchema = z.object({
   confirm: z.literal(true),
+});
+
+const switchAgySchema = z.object({
+  target: z
+    .string()
+    .trim()
+    .regex(AGY_VARIANT_NAME_RE, 'Invalid target agy variant (expected agy, agy2, agy3, ...)'),
+  force: z.boolean().optional().default(false),
+  allowNewSession: z.boolean().optional().default(false),
 });
 
 const zoomPaneSchema = z
@@ -412,6 +423,26 @@ export function registerApiRoutes(
     }
   });
 
+  app.get<{
+    Params: { hostId: string };
+    Querystring: { refresh?: string };
+  }>('/api/hosts/:hostId/agy-variants', async (request, reply) => {
+    const { hostId } = request.params;
+    const rawRefresh = request.query?.refresh;
+    const refresh = rawRefresh === '1' || rawRefresh === 'true';
+
+    try {
+      const result = await monitor.listHostAgyVariants(hostId, refresh);
+      if (!result) {
+        return reply.code(404).send({ error: 'Host not found' });
+      }
+      reply.header('Cache-Control', 'no-store');
+      return result;
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   // ---- Panes ----
   app.post('/api/panes/mark-all-read', async (request, reply) => {
     const parsed = markAllReadSchema.safeParse(request.body ?? {});
@@ -622,6 +653,29 @@ export function registerApiRoutes(
       return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
     }
   });
+
+  app.post<{ Params: { paneKey: string } }>(
+    '/api/panes/:paneKey/switch-agy',
+    async (request, reply) => {
+      const parsed = switchAgySchema.safeParse(request.body);
+      if (!parsed.success) {
+        sendZodError(reply, parsed.error);
+        return;
+      }
+      try {
+        return await monitor.switchPaneAgy(request.params.paneKey, parsed.data);
+      } catch (err) {
+        if (err instanceof AgySwitchError) {
+          return reply.code(err.statusCode).send({
+            error: err.message,
+            ...(err.code ? { code: err.code } : {}),
+            ...(err.extra ?? {}),
+          });
+        }
+        return reply.code(500).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  );
 
   // ---- Tmux Operations ----
   app.post('/api/tmux/new-window', async (request, reply) => {

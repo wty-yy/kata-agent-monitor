@@ -33,6 +33,7 @@ import {
   isAntigravityAppPaneId,
   isPersistentConversationSource,
   type PaneInfo,
+  type SwitchAgyResponse,
 } from '@agent-monitor/shared';
 import type { TerminalThemeMode } from '../utils/ansi';
 import { api } from '../utils/api';
@@ -48,10 +49,17 @@ import {
   userActivityTracker,
   useUserRecentlyActive,
 } from '../utils/user-activity';
-import { formatRelativeTime, getGoalModeLabel, getPaneDisplayTitle, shortenPath } from '../utils/format';
+import {
+  formatRelativeTime,
+  getGoalModeLabel,
+  getPaneDisplayTitle,
+  isSwitchableAgyPane,
+  shortenPath,
+} from '../utils/format';
 import { localizeHostName, localizeServerText } from '../i18n';
 import { useI18n } from '../hooks/useI18n';
 import { AgentBadge, GoalChecklistView, StatusLamp } from './StatusPrimitives';
+import { AgyAccountSwitcher } from './AgyAccountSwitcher';
 import {
   SinglePaneTerminalView,
   type SinglePaneContentSize,
@@ -185,6 +193,8 @@ interface PaneWorkspaceProps {
   onKillPane: (paneKey: string) => Promise<void>;
   onRefreshCapture: (paneKey: string) => void;
   onErrorToast: (msg: string) => void;
+  onNotify?: (kind: 'info' | 'error', title: string, preview?: string) => void;
+  onAgySwitched?: (result: SwitchAgyResponse) => void;
   onBackToOverview?: () => void;
   siblingPanes?: PaneInfo[];
   localSessionNames?: string[];
@@ -208,6 +218,8 @@ export function PaneWorkspace({
   onUpdateAlias,
   onKillPane,
   onErrorToast,
+  onNotify,
+  onAgySwitched,
   onBackToOverview,
   siblingPanes,
   localSessionNames = [],
@@ -229,6 +241,17 @@ export function PaneWorkspace({
     pane.sessionName === 'antigravity-app';
   const isTmux = !isFeishu && !isKitty && !isStandalone && !isAntigravityApp;
   const isExternalTmuxSocket = isTmux && Boolean(pane.tmuxSocket);
+  const canSwitchAgy = isSwitchableAgyPane(pane);
+  const handleNotify = useCallback(
+    (kind: 'info' | 'error', title: string, preview?: string) => {
+      if (onNotify) {
+        onNotify(kind, title, preview);
+      } else if (kind === 'error') {
+        onErrorToast(preview ? `${title}: ${preview}` : title);
+      }
+    },
+    [onErrorToast, onNotify],
+  );
   const canWidenExternalWindow = isExternalTmuxSocket && (pane.windowPaneCount ?? 1) <= 1;
   const isConversationView = isFeishu || isStandalone || isAntigravityApp;
   const isPersistentSource =
@@ -1663,6 +1686,14 @@ export function PaneWorkspace({
                   >
                     {mobileMetaLabel}
                   </span>
+                  {canSwitchAgy && (
+                    <AgyAccountSwitcher
+                      pane={pane}
+                      compact
+                      onSwitched={onAgySwitched}
+                      onNotify={handleNotify}
+                    />
+                  )}
                 </div>
               )}
             </div>
@@ -2001,7 +2032,19 @@ export function PaneWorkspace({
                     )}
                   </span>
 
-                  <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+                  {canSwitchAgy ? (
+                    <AgyAccountSwitcher
+                      pane={pane}
+                      onSwitched={onAgySwitched}
+                      onNotify={handleNotify}
+                    />
+                  ) : (
+                    <AgentBadge
+                      kind={pane.agentKind}
+                      isAgent={pane.isAgent}
+                      agyVariant={pane.agyVariant}
+                    />
+                  )}
 
                   {isTmux && (pane.windowPaneCount ?? 1) > 1 && (
                     <span className="hidden shrink-0 rounded bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] leading-none text-[var(--text-muted)] tabular-nums @[880px]:inline-flex">
@@ -2658,7 +2701,11 @@ export function PaneWorkspace({
                                 </span>
                               </div>
                             </div>
-                            <AgentBadge kind={sp.agentKind} isAgent={sp.isAgent} />
+                            <AgentBadge
+                              kind={sp.agentKind}
+                              isAgent={sp.isAgent}
+                              agyVariant={sp.agyVariant}
+                            />
                           </button>
                         );
                       })}

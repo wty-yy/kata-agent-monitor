@@ -1,4 +1,5 @@
 import type {
+  AgyVariantInfo,
   AntigravityAppPaneMeta,
   AntigravityAppTranscriptResponse,
   AppSettings,
@@ -7,6 +8,7 @@ import type {
   FeishuPendingApproval,
   FeishuQueuedMessageItem,
   FeishuSessionMeta,
+  HostAgyVariantsResponse,
   HostInfo,
   HostPathsResponse,
   KittyPaneMeta,
@@ -203,6 +205,24 @@ export interface KillPaneRequest {
   confirm: true;
 }
 
+export type SwitchAgyErrorCode = 'PANE_BUSY' | 'NO_CONVERSATION_ID' | 'SWITCH_IN_PROGRESS';
+
+export interface SwitchAgyRequest {
+  target: string;
+  force?: boolean;
+  allowNewSession?: boolean;
+}
+
+export interface SwitchAgyResponse {
+  ok: true;
+  paneKey: string;
+  fromVariant: string;
+  toVariant: string;
+  conversationId: string | null;
+  respawned: boolean;
+  pane?: PaneInfo | null;
+}
+
 export type UpdateSettingsRequest = Partial<AppSettings>;
 
 export interface TestWebhookResponse {
@@ -293,6 +313,7 @@ export type ClientPaneTermMessage =
   | { type: 'ping' };
 
 export type {
+  AgyVariantInfo,
   AntigravityAppPaneMeta,
   AntigravityAppTranscriptResponse,
   ConversationTranscriptResponse,
@@ -300,6 +321,7 @@ export type {
   FeishuPendingApproval,
   FeishuQueuedMessageItem,
   FeishuSessionMeta,
+  HostAgyVariantsResponse,
   HostPathsResponse,
   KittyPaneMeta,
   NewTmuxTargetMode,

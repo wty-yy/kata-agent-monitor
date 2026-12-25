@@ -1,18 +1,155 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgentKind } from '@agent-monitor/shared';
+import {
+  AGY_VARIANT_NAME_RE,
+  isAgyAgentKind,
+  type AgentKind,
+} from '@agent-monitor/shared';
 import type { RawTmuxPane } from '../drivers/types.js';
 
 export interface AgentDetectionResult {
   isAgent: boolean;
   agentKind: AgentKind;
   conversationId: string | null;
+  /** Populated when an exact agy variant cannot be represented directly by `agentKind` (e.g. `agy4`). */
+  agyVariant?: string | null;
+}
+
+export interface DetectAgentOptions {
+  /** Override `/proc` root for unit tests. Defaults to `/proc`. */
+  procRoot?: string;
 }
 
 const UUID_CONVERSATION_REGEX =
   /--(?:conversation|resume)(?:=|\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
 const PRESENCE_LOCK_REGEX =
   /\/presence\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/i;
+const AGY_PROFILE_HOME_REGEX = /\/\.agy([2-9]|[1-9]\d+)-home\/?$/;
+const AGY_PROFILE_ARG_REGEX =
+  /(?:^|[\s/\\])agy-profile\s+(agy(?:[2-9]|[1-9]\d+))(?:\b|[\s.=_-])/i;
+const AGY_NUMBERED_TEXT_REGEX =
+  /(?:^|[\s/\\])(agy(?:[2-9]|[1-9]\d+))(?:\b|[\s.=_-])/i;
+const SCRIPT_WRAPPER_BINARIES = new Set([
+  'sh',
+  'bash',
+  'zsh',
+  'dash',
+  'ksh',
+  'node',
+  'nodejs',
+  'bun',
+  'deno',
+  'python',
+  'python3',
+]);
+
+export function normalizeAgyVariantName(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (trimmed === 'agy1' || trimmed === 'default') return 'agy';
+  return AGY_VARIANT_NAME_RE.test(trimmed) ? trimmed : null;
+}
+
+export function agyVariantToAgentKind(variant: string | null | undefined): AgentKind {
+  const norm = normalizeAgyVariantName(variant);
+  if (norm === 'agy2') return 'agy2';
+  if (norm === 'agy3') return 'agy3';
+  return 'agy';
+}
+
+export function resolvePaneAgyVariant(
+  agentKind: AgentKind,
+  explicitVariant?: string | null
+): string | null {
+  const normalized = normalizeAgyVariantName(explicitVariant);
+  if (normalized) return normalized;
+  if (isAgyAgentKind(agentKind)) return agentKind;
+  return null;
+}
+
+export function detectAgyVariantFromEnv(
+  env: Readonly<Record<string, string | undefined>>
+): string | null {
+  const fromProfile = normalizeAgyVariantName(env.SWITCH_AGY_PROFILE);
+  if (fromProfile) return fromProfile;
+  const home = env.HOME?.trim() ?? '';
+  if (home) {
+    const match = home.match(AGY_PROFILE_HOME_REGEX);
+    if (match) {
+      return `agy${match[1]}`;
+    }
+  }
+  return null;
+}
+
+export function extractAgyVariantFromArgv(rawArgs: readonly string[]): string | null {
+  if (rawArgs.length === 0) return null;
+  let idx = 0;
+  const firstBase = path.posix.basename((rawArgs[0] ?? '').replace(/\\/g, '/')).toLowerCase();
+  if (firstBase === 'env') {
+    idx = 1;
+    while (idx < rawArgs.length) {
+      const tok = rawArgs[idx] ?? '';
+      if (tok === '--') {
+        idx += 1;
+        break;
+      }
+      if (tok.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+  }
+  if (idx >= rawArgs.length) return null;
+
+  let targetIdx = idx;
+  const exeBase = path.posix.basename((rawArgs[idx] ?? '').replace(/\\/g, '/')).replace(/^-+/, '').toLowerCase();
+  if (SCRIPT_WRAPPER_BINARIES.has(exeBase)) {
+    let i = idx + 1;
+    while (i < rawArgs.length) {
+      const tok = rawArgs[i] ?? '';
+      if (tok === '-c' || tok === '-e' || tok === '--eval' || /^-[^-]*c/.test(tok)) {
+        return null;
+      }
+      if (tok === '--') {
+        i += 1;
+        break;
+      }
+      if (tok.startsWith('-')) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    if (i >= rawArgs.length) return null;
+    targetIdx = i;
+  }
+
+  const base = path.posix.basename((rawArgs[targetIdx] ?? '').replace(/\\/g, '/')).replace(/^-+/, '').toLowerCase();
+  if (base === 'agy-profile') {
+    return normalizeAgyVariantName(rawArgs[targetIdx + 1]);
+  }
+  const m = base.match(/^(agy(?:[2-9]|[1-9]\d+)?)(?:\.(?:m?js|cjs|sh|py))?$/);
+  if (m) {
+    return normalizeAgyVariantName(m[1]);
+  }
+  return null;
+}
+
+export function extractAgyVariantFromText(text: string): string | null {
+  if (!text) return null;
+  const profileMatch = text.match(AGY_PROFILE_ARG_REGEX);
+  if (profileMatch) {
+    return normalizeAgyVariantName(profileMatch[1]);
+  }
+  const numberedMatch = text.match(AGY_NUMBERED_TEXT_REGEX);
+  if (numberedMatch) {
+    return normalizeAgyVariantName(numberedMatch[1]);
+  }
+  return null;
+}
 
 export function extractConversationId(text: string): string | null {
   if (!text) return null;
@@ -20,27 +157,123 @@ export function extractConversationId(text: string): string | null {
   return match ? match[1].toLowerCase() : null;
 }
 
-function readProcCmdline(pid: number): string {
+function readProcCmdlineArgs(pid: number, procRoot = '/proc'): string[] {
   try {
-    const buf = fs.readFileSync(`/proc/${pid}/cmdline`);
-    if (buf.length === 0) return '';
+    const buf = fs.readFileSync(path.join(procRoot, String(pid), 'cmdline'));
+    if (buf.length === 0) return [];
     return buf
       .toString('utf8')
-      .replace(/\0+/g, ' ')
-      .trim();
+      .split('\0')
+      .filter((tok) => tok.length > 0);
   } catch {
-    return '';
+    return [];
   }
 }
 
-function readProcChildren(pid: number): number[] {
+export function isAgyProcessArgv(rawArgs: readonly string[]): boolean {
+  if (rawArgs.length === 0) return false;
+  let idx = 0;
+  const firstBase = path.posix.basename((rawArgs[0] ?? '').replace(/\\/g, '/')).toLowerCase();
+  if (firstBase === 'env') {
+    idx = 1;
+    while (idx < rawArgs.length) {
+      const tok = rawArgs[idx] ?? '';
+      if (tok === '--') {
+        idx += 1;
+        break;
+      }
+      if (tok.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+  }
+  if (idx >= rawArgs.length) return false;
+
+  const exeTok = rawArgs[idx] ?? '';
+  const exeBase = path.posix.basename(exeTok.replace(/\\/g, '/')).replace(/^-+/, '').toLowerCase();
+  const exeNorm = exeTok.replace(/\\/g, '/').toLowerCase();
+  const matchesAgyExe = (base: string, full: string): boolean =>
+    AGY_VARIANT_NAME_RE.test(base) ||
+    /^agy([2-9]|[1-9]\d+)?\.(?:m?js|cjs|sh|py)$/.test(base) ||
+    base === 'antigravity-cli' ||
+    base === 'agy-profile' ||
+    (full.includes('/antigravity-cli/') && !full.includes('antigravity-app'));
+
+  if (matchesAgyExe(exeBase, exeNorm)) {
+    return true;
+  }
+
+  if (SCRIPT_WRAPPER_BINARIES.has(exeBase)) {
+    let i = idx + 1;
+    while (i < rawArgs.length) {
+      const tok = rawArgs[i] ?? '';
+      if (tok === '-c' || tok === '-e' || tok === '--eval' || /^-[^-]*c/.test(tok)) {
+        return false;
+      }
+      if (tok === '--') {
+        i += 1;
+        break;
+      }
+      if (tok.startsWith('-')) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    if (i < rawArgs.length) {
+      const scriptTok = rawArgs[i] ?? '';
+      const scriptBase = path.posix.basename(scriptTok.replace(/\\/g, '/')).toLowerCase();
+      const scriptNorm = scriptTok.replace(/\\/g, '/').toLowerCase();
+      return matchesAgyExe(scriptBase, scriptNorm);
+    }
+  }
+
+  return false;
+}
+
+export function readProcAgyEnviron(
+  pid: number,
+  procRoot = '/proc'
+): { variant: string | null; hasHomeOrProfile: boolean; pathEnv: string | null } {
+  try {
+    const raw = fs.readFileSync(path.join(procRoot, String(pid), 'environ'), 'utf8');
+    if (!raw) return { variant: null, hasHomeOrProfile: false, pathEnv: null };
+    let switchProfile: string | undefined;
+    let home: string | undefined;
+    let pathEnv: string | null = null;
+    for (const part of raw.split('\0')) {
+      if (!part) continue;
+      const eq = part.indexOf('=');
+      if (eq <= 0) continue;
+      const key = part.slice(0, eq);
+      if (key === 'SWITCH_AGY_PROFILE') {
+        switchProfile = part.slice(eq + 1);
+      } else if (key === 'HOME') {
+        home = part.slice(eq + 1);
+      } else if (key === 'PATH') {
+        pathEnv = part.slice(eq + 1);
+      }
+    }
+    return {
+      variant: detectAgyVariantFromEnv({ SWITCH_AGY_PROFILE: switchProfile, HOME: home }),
+      hasHomeOrProfile: Boolean(home !== undefined || switchProfile !== undefined),
+      pathEnv,
+    };
+  } catch {
+    return { variant: null, hasHomeOrProfile: false, pathEnv: null };
+  }
+}
+
+function readProcChildren(pid: number, procRoot = '/proc'): number[] {
   const children: number[] = [];
   try {
-    const taskDir = `/proc/${pid}/task`;
+    const taskDir = path.join(procRoot, String(pid), 'task');
     const tasks = fs.readdirSync(taskDir);
     for (const tid of tasks) {
       try {
-        const raw = fs.readFileSync(`${taskDir}/${tid}/children`, 'utf8').trim();
+        const raw = fs.readFileSync(path.join(taskDir, tid, 'children'), 'utf8').trim();
         if (!raw) continue;
         for (const token of raw.split(/\s+/)) {
           const childPid = Number.parseInt(token, 10);
@@ -61,11 +294,29 @@ function readProcChildren(pid: number): number[] {
 function collectProcessTreeInfo(
   rootPid: number,
   maxDepth = 4,
-  maxProcs = 32
-): { cmdlines: string[]; presenceConvId: string | null } {
-  if (!Number.isFinite(rootPid) || rootPid <= 0) return { cmdlines: [], presenceConvId: null };
+  maxProcs = 32,
+  procRoot = '/proc'
+): {
+  cmdlines: string[];
+  agyArgvs: string[][];
+  presenceConvId: string | null;
+  envAgyVariant: string | null;
+  sawDefaultHomeAgy: boolean;
+} {
+  if (!Number.isFinite(rootPid) || rootPid <= 0) {
+    return {
+      cmdlines: [],
+      agyArgvs: [],
+      presenceConvId: null,
+      envAgyVariant: null,
+      sawDefaultHomeAgy: false,
+    };
+  }
   const cmdlines: string[] = [];
+  const agyArgvs: string[][] = [];
   let presenceConvId: string | null = null;
+  let envAgyVariant: string | null = null;
+  let sawDefaultHomeAgy = false;
   const visited = new Set<number>();
   const queue: Array<{ pid: number; depth: number }> = [{ pid: rootPid, depth: 0 }];
 
@@ -74,31 +325,47 @@ function collectProcessTreeInfo(
     if (visited.has(current.pid)) continue;
     visited.add(current.pid);
 
-    const cmd = readProcCmdline(current.pid);
+    const args = readProcCmdlineArgs(current.pid, procRoot);
+    const cmd = args.join(' ').trim();
     if (cmd) cmdlines.push(cmd);
 
-    if (!presenceConvId) {
-      try {
-        const fds = fs.readdirSync(`/proc/${current.pid}/fd`);
-        for (const fd of fds) {
-          try {
-            const target = fs.readlinkSync(`/proc/${current.pid}/fd/${fd}`);
-            const m = target.match(PRESENCE_LOCK_REGEX);
-            if (m) {
+    let hasPresenceLock = false;
+    try {
+      const fdDir = path.join(procRoot, String(current.pid), 'fd');
+      const fds = fs.readdirSync(fdDir);
+      for (const fd of fds) {
+        try {
+          const target = fs.readlinkSync(path.join(fdDir, fd));
+          const m = target.match(PRESENCE_LOCK_REGEX);
+          if (m) {
+            hasPresenceLock = true;
+            if (!presenceConvId) {
               presenceConvId = m[1].toLowerCase();
-              break;
             }
-          } catch {
-            // Ignore closed/inaccessible fd
+            break;
           }
+        } catch {
+          // Ignore closed/inaccessible fd
         }
-      } catch {
-        // Ignore inaccessible /proc/<pid>/fd
+      }
+    } catch {
+      // Ignore inaccessible /proc/<pid>/fd
+    }
+
+    if (hasPresenceLock || isAgyProcessArgv(args)) {
+      if (args.length > 0) agyArgvs.push(args);
+      if (!envAgyVariant) {
+        const envInfo = readProcAgyEnviron(current.pid, procRoot);
+        if (envInfo.variant && envInfo.variant !== 'agy') {
+          envAgyVariant = envInfo.variant;
+        } else if (envInfo.variant === 'agy' || envInfo.hasHomeOrProfile) {
+          sawDefaultHomeAgy = true;
+        }
       }
     }
 
     if (current.depth < maxDepth) {
-      for (const childPid of readProcChildren(current.pid)) {
+      for (const childPid of readProcChildren(current.pid, procRoot)) {
         if (!visited.has(childPid)) {
           queue.push({ pid: childPid, depth: current.depth + 1 });
         }
@@ -106,13 +373,14 @@ function collectProcessTreeInfo(
     }
   }
 
-  return { cmdlines, presenceConvId };
+  return { cmdlines, agyArgvs, presenceConvId, envAgyVariant, sawDefaultHomeAgy };
 }
 
 function classifyFromText(combined: string): AgentKind {
-  // Check agy2 before agy!
-  if (/(?:^|[\s/\\])agy2(?:\b|[\s.=_-])/i.test(combined)) {
-    return 'agy2';
+  // Check numbered agy variants (agy2, agy3, agy4...) before bare agy!
+  const numberedVariant = extractAgyVariantFromText(combined);
+  if (numberedVariant) {
+    return agyVariantToAgentKind(numberedVariant);
   }
   if (/(?:^|[\s/\\])agy(?:\b|[\s.=_-])|antigravity-cli|antigravity\b/i.test(combined)) {
     return 'agy';
@@ -154,7 +422,11 @@ function normalizeCommandBasename(rawCommand: string): string {
   return path.basename(firstToken).replace(/^-+/, '').toLowerCase();
 }
 
-export function detectAgent(pane: RawTmuxPane, isLocal: boolean): AgentDetectionResult {
+export function detectAgent(
+  pane: RawTmuxPane,
+  isLocal: boolean,
+  options?: DetectAgentOptions
+): AgentDetectionResult {
   const normalizedCmd = normalizeCommandBasename(pane.currentCommand);
   // Remote-transport / multiplexer clients (e.g. `ssh hongjun` attached to remote tmux whose
   // title contains `agy`) must NEVER be misclassified as a local AI agent from their remote title,
@@ -170,10 +442,18 @@ export function detectAgent(pane: RawTmuxPane, isLocal: boolean): AgentDetection
   const sources: string[] = [pane.currentCommand, pane.paneTitle];
   let fallbackConvId = extractConversationId(pane.paneTitle);
   let conversationId: string | null = null;
+  let envAgyVariant: string | null = null;
+  let sawDefaultHomeAgy = false;
+  let agyArgvs: string[][] = [];
+  let cmdlines: string[] = [];
 
   if (isLocal && pane.pid > 0) {
-    const { cmdlines, presenceConvId } = collectProcessTreeInfo(pane.pid);
-    for (const cmd of cmdlines) {
+    const procInfo = collectProcessTreeInfo(pane.pid, 4, 32, options?.procRoot ?? '/proc');
+    cmdlines = procInfo.cmdlines;
+    agyArgvs = procInfo.agyArgvs;
+    envAgyVariant = procInfo.envAgyVariant;
+    sawDefaultHomeAgy = procInfo.sawDefaultHomeAgy;
+    for (const cmd of procInfo.cmdlines) {
       sources.push(cmd);
       if (!fallbackConvId) {
         fallbackConvId = extractConversationId(cmd);
@@ -181,8 +461,8 @@ export function detectAgent(pane: RawTmuxPane, isLocal: boolean): AgentDetection
     }
     // Prefer live /presence/<uuid>.lock fd over launch-time --conversation= argv/title,
     // which goes stale whenever the user runs /new or /resume inside an existing agy pane.
-    if (presenceConvId) {
-      conversationId = presenceConvId;
+    if (procInfo.presenceConvId) {
+      conversationId = procInfo.presenceConvId;
     }
   }
   if (!conversationId) {
@@ -190,11 +470,12 @@ export function detectAgent(pane: RawTmuxPane, isLocal: boolean): AgentDetection
   }
 
   // Trust explicit non-agy CLI binary names in currentCommand before paneTitle
-  // (e.g., opencode whose title mentions "Codex" should stay opencode; agy still checks paneTitle/cmdlines for agy2)
+  // (e.g., opencode whose title mentions "Codex" should stay opencode; agy still checks /proc/environ, paneTitle, cmdlines for agy2/agy3/agyN)
   const cmdKind = classifyFromText(pane.currentCommand);
   const combined = sources.filter(Boolean).join('\n');
   let agentKind: AgentKind =
     cmdKind === 'agy2' ||
+    cmdKind === 'agy3' ||
     cmdKind === 'claude' ||
     cmdKind === 'codex' ||
     cmdKind === 'opencode' ||
@@ -211,9 +492,38 @@ export function detectAgent(pane: RawTmuxPane, isLocal: boolean): AgentDetection
     agentKind = 'generic_agent';
   }
 
-  return {
+  let resolvedAgyVariant: string | null = null;
+  if (isAgyAgentKind(agentKind) || envAgyVariant !== null) {
+    if (envAgyVariant) {
+      resolvedAgyVariant = envAgyVariant;
+    } else if (sawDefaultHomeAgy) {
+      let argvNumbered: string | null = null;
+      for (const argv of agyArgvs) {
+        const v = extractAgyVariantFromArgv(argv);
+        if (v && v !== 'agy') {
+          argvNumbered = v;
+          break;
+        }
+      }
+      resolvedAgyVariant =
+        extractAgyVariantFromText(pane.currentCommand) ?? argvNumbered ?? 'agy';
+    } else {
+      resolvedAgyVariant =
+        extractAgyVariantFromText(pane.currentCommand) ??
+        extractAgyVariantFromText(cmdlines.join('\n')) ??
+        extractAgyVariantFromText(pane.paneTitle) ??
+        'agy';
+    }
+    agentKind = agyVariantToAgentKind(resolvedAgyVariant);
+  }
+
+  const result: AgentDetectionResult = {
     isAgent: agentKind !== 'shell',
     agentKind,
     conversationId,
   };
+  if (resolvedAgyVariant && resolvedAgyVariant !== agentKind) {
+    result.agyVariant = resolvedAgyVariant;
+  }
+  return result;
 }

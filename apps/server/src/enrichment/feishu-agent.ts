@@ -28,6 +28,7 @@ import {
   readTailUtf8,
   resolveAgyTranscriptFile,
 } from './agy-enricher.js';
+import { agyVariantToAgentKind, normalizeAgyVariantName } from './agent-detector.js';
 import { extractRealUserPrompt } from './terminal-cleaner.js';
 
 export { parseAgyTranscriptTurns };
@@ -842,6 +843,7 @@ export interface FeishuSessionSnapshot {
   topicTitle: string | null;
   firstPrompt: string | null;
   agentKind: AgentKind;
+  agyVariant: string;
   workspaceName: string;
   workspacePath: string;
   updatedAtMs: number;
@@ -1786,7 +1788,8 @@ export class FeishuAgentMonitor {
           path.join(os.homedir(), 'workspace', workspaceName);
 
         const acct = row.account_override?.trim() || null;
-        const agentKind: AgentKind = acct === 'agy2' ? 'agy2' : 'agy';
+        const agyVariant = normalizeAgyVariantName(acct) ?? 'agy';
+        const agentKind: AgentKind = agyVariantToAgentKind(agyVariant);
         const feishuGoalProgress = this.buildFeishuGoalProgress(activeGoals, now);
 
         const meta: FeishuSessionMeta = {
@@ -1817,6 +1820,7 @@ export class FeishuAgentMonitor {
           topicTitle,
           firstPrompt,
           agentKind,
+          agyVariant,
           workspaceName,
           workspacePath,
           updatedAtMs,

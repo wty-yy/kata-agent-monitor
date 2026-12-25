@@ -1,4 +1,9 @@
-import type { HostConnectionState, HostPathsResponse } from '@agent-monitor/shared';
+import type {
+  AgyVariantInfo,
+  HostConnectionState,
+  HostPathsResponse,
+} from '@agent-monitor/shared';
+import type { AgySwitchTransport } from './agy-switch.js';
 
 export interface RawTmuxPane {
   sessionId: string;
@@ -134,6 +139,8 @@ export interface HostDriver {
   createPaneInWindow?(target: NewPaneTarget, opts?: NewPaneOptions): Promise<CreatedTmuxPane>;
   movePane?(sourcePaneId: string, target: MovePaneTarget): Promise<MovedTmuxPane>;
   listPaths?(query: string, limit?: number): Promise<HostPathsResponse>;
+  listAgyVariants?(): Promise<AgyVariantInfo[]>;
+  createAgySwitchTransport?(paneId: string): AgySwitchTransport;
   openOrCreateWindow?(
     sessionName: string,
     opts?: NewWindowOptions

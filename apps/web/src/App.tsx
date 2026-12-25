@@ -1654,6 +1654,8 @@ export function App() {
                 onKillPane={storeKillPane}
                 onRefreshCapture={handleRefreshCapture}
                 onErrorToast={handleErrorToast}
+                onNotify={handleModalFeedback}
+                onAgySwitched={store.applyPaneAgySwitch}
                 isMobile
                 onBackMobile={handleBackMobile}
               />
@@ -1849,6 +1851,8 @@ export function App() {
                   onKillPane={storeKillPane}
                   onRefreshCapture={handleRefreshCapture}
                   onErrorToast={handleErrorToast}
+                  onNotify={handleModalFeedback}
+                  onAgySwitched={store.applyPaneAgySwitch}
                   onBackToOverview={handleSelectOverview}
                   isMobile={false}
                 />

@@ -10,6 +10,7 @@ import type {
   CreateHostRequest,
   FeishuCardActionRequest,
   FeishuCardActionResponse,
+  HostAgyVariantsResponse,
   HostInfo,
   HostPathsResponse,
   HostTree,
@@ -29,6 +30,8 @@ import type {
   SendFeishuMessageResponse,
   SshConfigHost,
   StandaloneTranscriptResponse,
+  SwitchAgyRequest,
+  SwitchAgyResponse,
   TestWebhookResponse,
   UpdateFeishuSessionRequest,
   UpdateHostRequest,
@@ -41,11 +44,13 @@ import {
   STANDALONE_SESSION_ID,
   STANDALONE_SESSION_NAME,
   evaluateConversationArchive,
+  isAgyAgentKind,
   isAntigravityAppPaneId,
   isKittyPaneId,
   isPersistentConversationSource,
   isStandalonePaneId,
   isTmuxPaneIdOrScoped,
+  isValidAgyVariantName,
   isVirtualSessionId,
   isVirtualSessionName,
   makePaneKey,
@@ -61,9 +66,16 @@ import {
   type KittyRawWindow,
 } from '../drivers/local-kitty.js';
 import { LocalTmuxDriver } from '../drivers/local-tmux.js';
+import {
+  AgySwitchError,
+  AgyVariantCache,
+  discoverLocalAgyVariants,
+  executeAgySwitch,
+  type AgySwitchTimings,
+} from '../drivers/agy-switch.js';
 import { parseSshConfig } from '../drivers/ssh-config.js';
 import { SshTmuxDriver } from '../drivers/ssh-tmux.js';
-import { shellQuote } from '../drivers/tmux-parser.js';
+import { delay, shellQuote } from '../drivers/tmux-parser.js';
 import type {
   CaptureResult,
   HostDriver,
@@ -73,7 +85,11 @@ import type {
   TmuxWindowSizeMode,
   WindowResizeResult,
 } from '../drivers/types.js';
-import { detectAgent } from '../enrichment/agent-detector.js';
+import {
+  agyVariantToAgentKind,
+  detectAgent,
+  resolvePaneAgyVariant,
+} from '../enrichment/agent-detector.js';
 import { AgyEnricher } from '../enrichment/agy-enricher.js';
 import {
   AntigravityAppMonitor,
@@ -216,6 +232,7 @@ export interface MonitorEngineOptions {
   agyEnricher?: AgyEnricher;
   claudeCodexEnricher?: ClaudeCodexEnricher;
   feishuMonitor?: FeishuAgentMonitor | null;
+  agySwitchTimings?: AgySwitchTimings;
   logger?: {
     info: (msg: string) => void;
     warn: (msg: string) => void;
@@ -281,6 +298,11 @@ export class MonitorEngine extends EventEmitter {
     { width: number; height: number; seq: number }
   >();
   private readonly hostBackoff = new Map<string, { failures: number; nextRetryAt: number }>();
+  private readonly agyVariantCache = new AgyVariantCache();
+  private readonly switchingAgyPanes = new Set<string>();
+  private readonly suppressedAlertPanes = new Map<string, number>();
+  private readonly pendingSwitchRefreshTimers = new Set<NodeJS.Timeout>();
+  private readonly agySwitchTimings?: AgySwitchTimings;
 
   private settings: AppSettings;
   private snapshot: MonitorSnapshot;
@@ -324,6 +346,7 @@ export class MonitorEngine extends EventEmitter {
               }, 120);
             },
           });
+    this.agySwitchTimings = options.agySwitchTimings;
     this.logger = options.logger;
 
     this.settings = this.db.getSettings();
@@ -418,6 +441,10 @@ export class MonitorEngine extends EventEmitter {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
+    for (const timer of this.pendingSwitchRefreshTimers) {
+      clearTimeout(timer);
+    }
+    this.pendingSwitchRefreshTimers.clear();
     this.agyEnricher.close();
     this.feishuMonitor?.close();
     this.standaloneMonitor?.close?.();
@@ -575,17 +602,11 @@ export class MonitorEngine extends EventEmitter {
               driver.enrichRemoteAgy(
                 detectedList
                   .filter(
-                    (d) =>
-                      (d.detection.agentKind === 'agy' || d.detection.agentKind === 'agy2') &&
-                      Boolean(d.detection.conversationId)
+                    (d) => isAgyAgentKind(d.detection.agentKind) && Boolean(d.detection.conversationId)
                   )
                   .map((d) => d.detection.conversationId as string),
                 detectedList
-                  .filter(
-                    (d) =>
-                      (d.detection.agentKind === 'agy' || d.detection.agentKind === 'agy2') &&
-                      d.raw.pid > 0
-                  )
+                  .filter((d) => isAgyAgentKind(d.detection.agentKind) && d.raw.pid > 0)
                   .map((d) => d.raw.pid)
               ),
               driver.enrichRemoteCodex(
@@ -640,13 +661,26 @@ export class MonitorEngine extends EventEmitter {
             ? remoteAgyResult.pidToConvId.get(effectiveRaw.pid) ?? null
             : null) ?? detection.conversationId;
 
+        const remoteAgyVariant =
+          !driver.isLocal && remoteAgyResult
+            ? remoteAgyResult.pidToVariant.get(effectiveRaw.pid) ?? null
+            : null;
+        const effectiveAgyVariant =
+          remoteAgyVariant ??
+          (isAgyAgentKind(detection.agentKind)
+            ? resolvePaneAgyVariant(detection.agentKind, detection.agyVariant)
+            : null);
+        const effectiveAgentKind = effectiveAgyVariant
+          ? agyVariantToAgentKind(effectiveAgyVariant)
+          : detection.agentKind;
+
         if (effectiveConversationId) {
           claimedConversationIds.add(effectiveConversationId.toLowerCase());
         }
 
         const native = driver.isLocal
-          ? this.getNativeEnrichment(detection.agentKind, effectiveConversationId, effectiveRaw)
-          : detection.agentKind === 'codex' && remoteCodexMap
+          ? this.getNativeEnrichment(effectiveAgentKind, effectiveConversationId, effectiveRaw)
+          : effectiveAgentKind === 'codex' && remoteCodexMap
             ? remoteCodexMap.get(effectiveRaw.paneId) ?? null
             : effectiveConversationId && remoteAgyResult
               ? remoteAgyResult.byConvId.get(effectiveConversationId) ?? null
@@ -659,8 +693,9 @@ export class MonitorEngine extends EventEmitter {
           hostId,
           hostName: cache.hostInfo.name,
           raw: effectiveRaw,
-          isAgent: detection.isAgent,
-          agentKind: detection.agentKind,
+          isAgent: detection.isAgent || effectiveAgyVariant !== null,
+          agentKind: effectiveAgentKind,
+          agyVariant: effectiveAgyVariant,
           conversationId: effectiveConversationId,
           plainCapture: captureMap.get(paneKey) ?? null,
           native,
@@ -684,7 +719,11 @@ export class MonitorEngine extends EventEmitter {
           this.db.upsertPaneState(paneKey, buildPersistedPanePatch(evaluated.runtime));
         }
 
-        if (evaluated.emittedEvent && !finalPane.archived) {
+        if (
+          evaluated.emittedEvent &&
+          !finalPane.archived &&
+          !this.isPaneAlertSuppressed(paneKey, evaluated.emittedEvent, now)
+        ) {
           pendingEvents.push({
             event: evaluated.emittedEvent,
             pane: finalPane,
@@ -812,6 +851,7 @@ export class MonitorEngine extends EventEmitter {
               raw,
               isAgent: detection.isAgent,
               agentKind: detection.agentKind,
+              agyVariant: detection.agyVariant,
               conversationId: detection.conversationId,
               plainCapture: kittyCaptureMap.get(paneKey) ?? null,
               native,
@@ -976,6 +1016,7 @@ export class MonitorEngine extends EventEmitter {
             raw,
             isAgent: true,
             agentKind: fsess.agentKind,
+            agyVariant: fsess.agyVariant,
             conversationId: fsess.conversationId,
             plainCapture: null,
             native,
@@ -1155,7 +1196,7 @@ export class MonitorEngine extends EventEmitter {
 
               const localStandaloneAgy =
                 driver.isLocal &&
-                (sess.agentKind === 'agy' || sess.agentKind === 'agy2') &&
+                isAgyAgentKind(sess.agentKind) &&
                 sess.conversationId
                   ? this.agyEnricher.enrich(sess.conversationId, now)
                   : null;
@@ -1197,6 +1238,7 @@ export class MonitorEngine extends EventEmitter {
                 raw,
                 isAgent: true,
                 agentKind: sess.agentKind,
+                agyVariant: sess.agyVariant,
                 conversationId: sess.conversationId,
                 plainCapture: null,
                 native,
@@ -1491,7 +1533,7 @@ export class MonitorEngine extends EventEmitter {
         if (!seenKeys.has(oldPane.key)) {
           this.paneRuntime.delete(oldPane.key);
           this.paneByKey.delete(oldPane.key);
-          if (!isInitialPoll) {
+          if (!isInitialPoll && !this.isPaneAlertSuppressed(oldPane.key, 'removed', now)) {
             pendingEvents.push({ event: 'removed', pane: oldPane, timestamp: now });
           }
         }
@@ -1549,12 +1591,27 @@ export class MonitorEngine extends EventEmitter {
     }
   }
 
+  private isPaneAlertSuppressed(
+    paneKey: string,
+    event: PaneEventType,
+    now: number
+  ): boolean {
+    if (event !== 'removed' && event !== 'completed') return false;
+    const until = this.suppressedAlertPanes.get(paneKey);
+    if (until === undefined) return false;
+    if (now >= until) {
+      this.suppressedAlertPanes.delete(paneKey);
+      return false;
+    }
+    return true;
+  }
+
   private getNativeEnrichment(
     agentKind: PaneInfo['agentKind'],
     conversationId: string | null,
     raw: RawTmuxPane
   ): NativeEnrichmentSignal | null {
-    if ((agentKind === 'agy' || agentKind === 'agy2') && conversationId) {
+    if (isAgyAgentKind(agentKind) && conversationId) {
       const agy = this.agyEnricher.enrich(conversationId);
       if (!agy) return null;
       return {
@@ -2935,6 +2992,158 @@ export class MonitorEngine extends EventEmitter {
     return driver.listPaths(query, limit);
   }
 
+  public async listHostAgyVariants(
+    hostId: string,
+    refresh = false
+  ): Promise<HostAgyVariantsResponse | null> {
+    const driver = this.getDriver(hostId);
+    if (!driver) return null;
+
+    if (!refresh) {
+      const cached = this.agyVariantCache.get(hostId);
+      if (cached) return cached;
+    }
+
+    const variants = driver.listAgyVariants
+      ? await driver.listAgyVariants()
+      : driver.isLocal
+        ? discoverLocalAgyVariants()
+        : [];
+
+    return this.agyVariantCache.set(hostId, variants);
+  }
+
+  public async switchPaneAgy(
+    paneKey: string,
+    req: SwitchAgyRequest
+  ): Promise<SwitchAgyResponse> {
+    const target = req.target?.trim() ?? '';
+    if (!isValidAgyVariantName(target)) {
+      throw new AgySwitchError(
+        `Invalid target agy variant '${req.target}' (expected agy, agy2, agy3, ...)`,
+        400
+      );
+    }
+
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed) {
+      throw new AgySwitchError(`Invalid paneKey: ${paneKey}`, 400);
+    }
+
+    if (
+      isFeishuPaneId(parsed.paneId) ||
+      isAntigravityAppPaneId(parsed.paneId) ||
+      isStandalonePaneId(parsed.paneId) ||
+      isKittyPaneId(parsed.paneId) ||
+      /^(?:feishu|agyapp|kitty|standalone):/i.test(parsed.paneId) ||
+      !isTmuxPaneIdOrScoped(parsed.paneId) ||
+      (parsed.hostId !== 'local' && parseScopedTmuxPaneId(parsed.paneId) !== null)
+    ) {
+      throw new AgySwitchError('仅 tmux 窗格支持在线切换 agy 账号', 400);
+    }
+
+    const driver = this.getDriver(parsed.hostId);
+    if (!driver) {
+      throw new AgySwitchError(`Host not found: ${parsed.hostId}`, 404);
+    }
+
+    const pane = this.paneByKey.get(paneKey);
+    if (!pane) {
+      throw new AgySwitchError(`Pane not found: ${paneKey}`, 404);
+    }
+    if (pane.sourceKind !== undefined && pane.sourceKind !== 'tmux') {
+      throw new AgySwitchError('仅 tmux 窗格支持在线切换 agy 账号', 400);
+    }
+    if (!isAgyAgentKind(pane.agentKind)) {
+      throw new AgySwitchError('当前窗格未运行 Antigravity CLI (agy)', 400);
+    }
+    if (!driver.createAgySwitchTransport) {
+      throw new AgySwitchError(`Host '${parsed.hostId}' does not support live agy switching`, 400);
+    }
+
+    if (this.switchingAgyPanes.has(paneKey)) {
+      throw new AgySwitchError(
+        '该窗格正在切换账号中，请稍候完成',
+        409,
+        'SWITCH_IN_PROGRESS'
+      );
+    }
+
+    this.switchingAgyPanes.add(paneKey);
+    this.suppressedAlertPanes.set(paneKey, Date.now() + 20_000);
+    let didSwitch = false;
+
+    try {
+      let variantsRes = await this.listHostAgyVariants(parsed.hostId, false);
+      let targetVariant = variantsRes?.variants.find((v) => v.name === target) ?? null;
+      if (!targetVariant) {
+        variantsRes = await this.listHostAgyVariants(parsed.hostId, true);
+        targetVariant = variantsRes?.variants.find((v) => v.name === target) ?? null;
+      }
+      if (!targetVariant) {
+        throw new AgySwitchError(
+          `Target agy variant '${target}' is not installed on host '${parsed.hostId}'`,
+          400
+        );
+      }
+
+      const transport = driver.createAgySwitchTransport(parsed.paneId);
+      const result = await executeAgySwitch(transport, {
+        paneKey,
+        targetVariant,
+        isLocal: driver.isLocal,
+        fallbackConversationId: pane.conversationId,
+        fallbackVariant: pane.agyVariant ?? pane.agentKind,
+        paneStatus: pane.status,
+        hasActiveGoal: Boolean(pane.goalProgress?.active),
+        force: Boolean(req.force),
+        allowNewSession: Boolean(req.allowNewSession),
+        timings: this.agySwitchTimings,
+      });
+
+      if (result.noop) {
+        return {
+          ...result.response,
+          pane,
+        };
+      }
+
+      didSwitch = true;
+      this.suppressedAlertPanes.set(paneKey, Date.now() + 3500);
+      if (driver instanceof SshTmuxDriver) {
+        driver.invalidateRemoteAgyCache();
+      }
+
+      const refreshDelayMs = this.agySwitchTimings?.postLaunchRefreshDelayMs ?? 450;
+      if (refreshDelayMs > 0) {
+        await delay(refreshDelayMs);
+      }
+      await this.refreshHostNow(parsed.hostId);
+
+      if (refreshDelayMs > 0 && this.running) {
+        const followUp = setTimeout(() => {
+          this.pendingSwitchRefreshTimers.delete(followUp);
+          if (driver instanceof SshTmuxDriver) {
+            driver.invalidateRemoteAgyCache();
+          }
+          void this.pollHost(parsed.hostId);
+        }, 1200);
+        followUp.unref?.();
+        this.pendingSwitchRefreshTimers.add(followUp);
+      }
+
+      return {
+        ...result.response,
+        pane: this.paneByKey.get(paneKey) ?? pane,
+      };
+    } finally {
+      this.switchingAgyPanes.delete(paneKey);
+      if (!didSwitch) {
+        this.suppressedAlertPanes.delete(paneKey);
+      }
+    }
+  }
+
   public async killPane(paneKey: string): Promise<void> {
     const parsed = parsePaneKey(paneKey);
     if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
@@ -3107,6 +3316,7 @@ export class MonitorEngine extends EventEmitter {
       this.sshDrivers.delete(hostId);
       await driver.dispose();
     }
+    this.agyVariantCache.invalidate(hostId);
 
     const cache = this.hostCaches.get(hostId);
     if (cache) {

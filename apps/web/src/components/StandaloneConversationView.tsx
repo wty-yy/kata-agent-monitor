@@ -28,7 +28,6 @@ import {
 } from 'lucide-react';
 import {
   isAntigravityAppPaneId,
-  type AgentKind,
   type AntigravityAppPaneMeta,
   type AntigravityAppTranscriptResponse,
   type ConversationToolStep,
@@ -37,7 +36,7 @@ import {
   type StandaloneTranscriptResponse,
 } from '@agent-monitor/shared';
 import { api } from '../utils/api';
-import { formatRelativeTime, shortenPath } from '../utils/format';
+import { formatRelativeTime, getAssistantDisplayName, shortenPath } from '../utils/format';
 import { localizeServerText } from '../i18n';
 import { useI18n } from '../hooks/useI18n';
 import { AgentBadge, GoalChecklistView, StatusLamp } from './StatusPrimitives';
@@ -102,25 +101,6 @@ function isReadOnlyTranscriptEqual(
     JSON.stringify(prev.standaloneMeta) === JSON.stringify(next.standaloneMeta) &&
     JSON.stringify(prevAgyMeta) === JSON.stringify(nextAgyMeta)
   );
-}
-
-function getAssistantDisplayName(kind: AgentKind): string {
-  switch (kind) {
-    case 'agy':
-      return 'Antigravity';
-    case 'agy2':
-      return 'Antigravity (agy2)';
-    case 'claude':
-      return 'Claude Code';
-    case 'codex':
-      return 'Codex';
-    case 'opencode':
-      return 'OpenCode';
-    case 'aider':
-      return 'Aider';
-    default:
-      return 'Agent';
-  }
 }
 
 function copyTextFallback(text: string): void {
@@ -445,7 +425,7 @@ export function StandaloneConversationView({
   const isAppRunning = Boolean(agyMeta?.isAppRunning);
   const subagentCount = agyMeta?.subagentCount ?? 0;
   const isRunning = pane.status === 'running';
-  const assistantName = getAssistantDisplayName(agentType);
+  const assistantName = getAssistantDisplayName(agentType, pane.agyVariant);
 
   const loadTranscript = useCallback(
     async (silent = false) => {
@@ -697,7 +677,7 @@ export function StandaloneConversationView({
                   </span>
                 )}
 
-                <AgentBadge kind={agentType} isAgent={pane.isAgent} />
+                <AgentBadge kind={agentType} isAgent={pane.isAgent} agyVariant={pane.agyVariant} />
 
                 {modelName && (
                   <span className="hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 py-0.5 font-mono-code text-[10.5px] text-[var(--text-muted)] sm:inline-block">

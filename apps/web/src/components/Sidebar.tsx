@@ -930,7 +930,11 @@ export function PriorityQueueSection({
                         {/* Compact metadata + hover actions */}
                         <div className="mt-1.5 flex items-center justify-between gap-2 pl-4">
                           <div className="flex min-w-0 items-center gap-1.5 tabular-nums">
-                            <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+                            <AgentBadge
+                              kind={pane.agentKind}
+                              isAgent={pane.isAgent}
+                              agyVariant={pane.agyVariant}
+                            />
                             <PaneSourceTag pane={pane} />
                             <span className="truncate font-mono-code text-[11px] text-[var(--text-muted)]">
                               {pane.target}
@@ -1110,7 +1114,11 @@ export function PriorityQueueSection({
                         {/* Compact metadata + hover actions */}
                         <div className="mt-1.5 flex items-center justify-between gap-2 pl-4">
                           <div className="flex min-w-0 items-center gap-1.5 tabular-nums">
-                            <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+                            <AgentBadge
+                              kind={pane.agentKind}
+                              isAgent={pane.isAgent}
+                              agyVariant={pane.agyVariant}
+                            />
                             <PaneSourceTag pane={pane} />
                             <span className="truncate font-mono-code text-[11px] text-[var(--text-muted)]">
                               {pane.target}
@@ -1263,7 +1271,11 @@ export function PriorityQueueSection({
                         {/* Compact metadata + hover actions */}
                         <div className="mt-1.5 flex items-center justify-between gap-2 pl-[22px]">
                           <div className="flex min-w-0 items-center gap-1.5 tabular-nums">
-                            <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+                            <AgentBadge
+                              kind={pane.agentKind}
+                              isAgent={pane.isAgent}
+                              agyVariant={pane.agyVariant}
+                            />
                             <PaneSourceTag pane={pane} />
                             <span className="truncate font-mono-code text-[11px] text-[var(--text-muted)]">
                               {pane.target}
@@ -3294,7 +3306,13 @@ function TreePaneRow({
             showQuickActions && 'sm:group-hover/row:hidden sm:group-focus-within/row:hidden',
           )}
         >
-          {!isArchived && <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />}
+          {!isArchived && (
+            <AgentBadge
+              kind={pane.agentKind}
+              isAgent={pane.isAgent}
+              agyVariant={pane.agyVariant}
+            />
+          )}
           {pane.sourceKind !== 'antigravity_app' && (
             <span className="font-mono-code text-[10px] text-[var(--text-muted)]">
               {pane.sourceKind === 'standalone'

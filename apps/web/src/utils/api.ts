@@ -8,6 +8,7 @@ import type {
   CreateHostRequest,
   FeishuCardActionRequest,
   FeishuCardActionResponse,
+  HostAgyVariantsResponse,
   HostInfo,
   HostPathsResponse,
   KillPaneRequest,
@@ -33,6 +34,9 @@ import type {
   SetReadRequest,
   SshConfigResponse,
   StandaloneTranscriptResponse,
+  SwitchAgyErrorCode,
+  SwitchAgyRequest,
+  SwitchAgyResponse,
   TestWebhookResponse,
   UpdateFeishuSessionRequest,
   UpdateHostRequest,
@@ -51,6 +55,56 @@ export class ApiError extends Error {
     this.status = status;
     this.body = body;
   }
+}
+
+const KNOWN_SWITCH_AGY_ERROR_CODES: ReadonlySet<string> = new Set<SwitchAgyErrorCode>([
+  'PANE_BUSY',
+  'NO_CONVERSATION_ID',
+  'SWITCH_IN_PROGRESS',
+]);
+
+export function parseSwitchAgyErrorCode(payload: unknown): SwitchAgyErrorCode | undefined {
+  if (!payload || typeof payload !== 'object') return undefined;
+  const rawCode = (payload as { code?: unknown }).code;
+  if (typeof rawCode === 'string' && KNOWN_SWITCH_AGY_ERROR_CODES.has(rawCode)) {
+    return rawCode as SwitchAgyErrorCode;
+  }
+  return undefined;
+}
+
+export class SwitchAgyApiError extends ApiError {
+  code?: SwitchAgyErrorCode;
+
+  constructor(message: string, status: number, code?: SwitchAgyErrorCode, body?: unknown) {
+    super(message, status, body);
+    this.name = 'SwitchAgyApiError';
+    this.code = code;
+  }
+}
+
+export function createSwitchAgyApiError(
+  status: number,
+  payload: unknown,
+  fallbackMessage?: string,
+): SwitchAgyApiError {
+  const code = parseSwitchAgyErrorCode(payload);
+  const msg =
+    (payload &&
+    typeof payload === 'object' &&
+    'error' in payload &&
+    typeof (payload as { error?: unknown }).error === 'string'
+      ? (payload as { error: string }).error
+      : null) ||
+    (payload &&
+    typeof payload === 'object' &&
+    'message' in payload &&
+    typeof (payload as { message?: unknown }).message === 'string'
+      ? (payload as { message: string }).message
+      : null) ||
+    (typeof payload === 'string' && payload.trim() ? payload.trim() : null) ||
+    fallbackMessage ||
+    tGlobal('common.requestFailed', { status });
+  return new SwitchAgyApiError(msg, status, code, payload);
 }
 
 let unauthorizedHandler: (() => void) | null = null;
@@ -165,6 +219,18 @@ export const api = {
     const qs = q.toString();
     return request<HostPathsResponse>(
       `/api/hosts/${encodeURIComponent(hostId)}/paths${qs ? `?${qs}` : ''}`,
+      { signal: options?.signal },
+    );
+  },
+
+  fetchHostAgyVariants(
+    hostId: string,
+    refresh = false,
+    options?: { signal?: AbortSignal },
+  ): Promise<HostAgyVariantsResponse> {
+    const qs = refresh ? '?refresh=1' : '';
+    return request<HostAgyVariantsResponse>(
+      `/api/hosts/${encodeURIComponent(hostId)}/agy-variants${qs}`,
       { signal: options?.signal },
     );
   },
@@ -287,6 +353,26 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     });
+  },
+
+  async switchPaneAgyAccount(
+    paneKey: string,
+    payload: SwitchAgyRequest,
+  ): Promise<SwitchAgyResponse> {
+    try {
+      return await request<SwitchAgyResponse>(
+        `/api/panes/${encodeURIComponent(paneKey)}/switch-agy`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+      );
+    } catch (err) {
+      if (err instanceof ApiError) {
+        throw createSwitchAgyApiError(err.status, err.body, err.message);
+      }
+      throw err;
+    }
   },
 
   markAllRead(body: MarkAllReadRequest = {}): Promise<{ ok?: boolean }> {
@@ -506,6 +592,21 @@ export function fetchAntigravityAppTranscript(
   etag?: string,
 ) {
   return api.fetchAntigravityAppTranscript(paneKey, maxTurns, etag);
+}
+
+export function fetchHostAgyVariants(
+  hostId: string,
+  refresh = false,
+  options?: { signal?: AbortSignal },
+): Promise<HostAgyVariantsResponse> {
+  return api.fetchHostAgyVariants(hostId, refresh, options);
+}
+
+export function switchPaneAgyAccount(
+  paneKey: string,
+  payload: SwitchAgyRequest,
+): Promise<SwitchAgyResponse> {
+  return api.switchPaneAgyAccount(paneKey, payload);
 }
 
 export function buildWsUrl(path: string): string {

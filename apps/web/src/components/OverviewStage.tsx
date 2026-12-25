@@ -47,6 +47,7 @@ import {
 import {
   formatRelativeTime,
   getAgentLabel,
+  getPaneAgentLabel,
   getPaneDisplayTitle,
   shortenPath,
 } from '../utils/format';
@@ -286,6 +287,7 @@ function getInformativeWindowName(pane: PaneInfo, displayTitle: string): string 
     lower === pane.currentCommand?.trim().toLowerCase() ||
     lower === pane.sessionName?.trim().toLowerCase() ||
     lower === getAgentLabel(pane.agentKind).toLowerCase() ||
+    lower === getPaneAgentLabel(pane).toLowerCase() ||
     lower === 'bash' ||
     lower === 'zsh' ||
     lower === 'sh' ||
@@ -559,7 +561,7 @@ function RecentCompletedCard({
       {/* Compact Card Footer */}
       <div className="flex min-w-0 items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-inset)]/40 px-3.5 py-1.5 text-[11px] text-[var(--text-muted)] tabular-nums">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+          <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} agyVariant={pane.agyVariant} />
           <OverviewSourceTag pane={pane} />
           <span className="truncate font-mono-code font-medium text-[var(--text-secondary)]">
             {pane.target}
@@ -765,7 +767,7 @@ function OverviewPaneCard({
       {/* Card Footer */}
       <div className="flex min-w-0 items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-inset)]/40 px-4 py-2 text-[11px] text-[var(--text-muted)] tabular-nums">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+          <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} agyVariant={pane.agyVariant} />
           <OverviewSourceTag pane={pane} />
           <span className="truncate font-mono-code font-medium text-[var(--text-secondary)]">
             {pane.target}
@@ -1562,7 +1564,7 @@ export function OverviewStage({
                               <span className="truncate text-[13px] font-semibold text-[var(--text-primary)]">
                                 {title}
                               </span>
-                              <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+                              <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} agyVariant={pane.agyVariant} />
                               <OverviewSourceTag pane={pane} />
                               <span className="font-mono-code text-[11px] text-[var(--text-muted)] tabular-nums">
                                 {pane.target}
@@ -1813,7 +1815,7 @@ export function OverviewStage({
 
                           <div className="flex min-w-0 items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-inset)]/40 px-4 py-2 text-[11px] text-[var(--text-muted)] tabular-nums">
                             <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                              <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
+                              <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} agyVariant={pane.agyVariant} />
                               <OverviewSourceTag pane={pane} />
                               <span className="truncate font-mono-code font-medium text-[var(--text-secondary)]">
                                 {pane.target}

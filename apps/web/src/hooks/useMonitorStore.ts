@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   applySnapshotDelta,
+  isAgyAgentKind,
   materializeSnapshot,
   normalizeSnapshot,
+  type AgentKind,
   type AppSettings,
   type ArchiveStaleRequest,
   type ArchiveStaleResponse,
@@ -13,6 +15,7 @@ import {
   type PaneCaptureResponse,
   type PaneInfo,
   type ServerEventMessage,
+  type SwitchAgyResponse,
 } from '@agent-monitor/shared';
 import { api, buildWsUrl } from '../utils/api';
 import { getPaneDisplayTitle } from '../utils/format';
@@ -200,6 +203,9 @@ export function useMonitorStore({
   const pendingReadOverridesRef = useRef<
     Map<string, { unread: boolean; lastReadAt: number | null; expiresAt: number }>
   >(new Map());
+  const pendingAgyVariantOverridesRef = useRef<
+    Map<string, { agyVariant: string; agentKind: AgentKind; expiresAt: number }>
+  >(new Map());
   const awayUnreadPanesRef = useRef<Set<string>>(new Set());
 
   settingsRef.current = settings;
@@ -274,17 +280,22 @@ export function useMonitorStore({
       }
 
       const overrides = pendingReadOverridesRef.current;
-      if (overrides.size === 0) return incoming;
+      const agyOverrides = pendingAgyVariantOverridesRef.current;
+      if (overrides.size === 0 && agyOverrides.size === 0) return incoming;
 
       const now = Date.now();
       // Prune expired overrides or ones already reflected by the server snapshot
       const serverUnreadByKey = new Map<string, boolean>();
+      const serverAgyVariantByKey = new Map<string, string | null | undefined>();
       for (const ht of incoming.trees) {
         for (const s of ht.sessions) {
           for (const w of s.windows) {
             for (const p of w.panes) {
               if (overrides.has(p.key)) {
                 serverUnreadByKey.set(p.key, p.unread);
+              }
+              if (agyOverrides.has(p.key)) {
+                serverAgyVariantByKey.set(p.key, p.agyVariant ?? p.agentKind);
               }
             }
           }
@@ -298,13 +309,27 @@ export function useMonitorStore({
         }
       }
 
-      if (overrides.size === 0) return incoming;
+      for (const [key, entry] of agyOverrides.entries()) {
+        const serverVariant = serverAgyVariantByKey.get(key);
+        if (now >= entry.expiresAt || serverVariant === undefined || serverVariant === entry.agyVariant) {
+          agyOverrides.delete(key);
+        }
+      }
+
+      if (overrides.size === 0 && agyOverrides.size === 0) return incoming;
 
       let result: MonitorSnapshot = incoming;
       for (const [key, entry] of overrides.entries()) {
         const patched = patchPaneInSnapshot(result, key, {
           unread: entry.unread,
           lastReadAt: entry.lastReadAt,
+        });
+        if (patched) result = patched;
+      }
+      for (const [key, entry] of agyOverrides.entries()) {
+        const patched = patchPaneInSnapshot(result, key, {
+          agyVariant: entry.agyVariant,
+          agentKind: entry.agentKind,
         });
         if (patched) result = patched;
       }
@@ -1054,6 +1079,38 @@ export function useMonitorStore({
     [requestSnapshot],
   );
 
+  const applyPaneAgySwitch = useCallback(
+    (result: SwitchAgyResponse) => {
+      const nextKind: AgentKind =
+        result.toVariant === 'agy' ||
+        result.toVariant === 'agy2' ||
+        result.toVariant === 'agy3'
+          ? result.toVariant
+          : 'agy';
+      pendingAgyVariantOverridesRef.current.set(result.paneKey, {
+        agyVariant: result.toVariant,
+        agentKind: nextKind,
+        expiresAt: Date.now() + 6000,
+      });
+      const patch: Partial<PaneInfo> = result.pane
+        ? {
+            ...result.pane,
+            agentKind: isAgyAgentKind(result.pane.agentKind) ? nextKind : result.pane.agentKind,
+            agyVariant: result.toVariant,
+          }
+        : {
+            agentKind: nextKind,
+            agyVariant: result.toVariant,
+            ...(result.conversationId ? { conversationId: result.conversationId } : {}),
+          };
+      setSnapshot((prev) => patchPaneInSnapshot(prev, result.paneKey, patch));
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+        void requestSnapshot();
+      }
+    },
+    [requestSnapshot],
+  );
+
   return {
     snapshot,
     captures,
@@ -1072,5 +1129,6 @@ export function useMonitorStore({
     updatePaneAlias,
     markAllRead,
     killPane,
+    applyPaneAgySwitch,
   };
 }

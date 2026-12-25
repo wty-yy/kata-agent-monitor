@@ -13,8 +13,17 @@ import type {
   StandaloneTranscriptResponse,
   StandaloneTranscriptSource,
 } from '@agent-monitor/shared';
-import { makeStandalonePaneId, parseStandalonePaneId } from '@agent-monitor/shared';
-import { extractConversationId } from './agent-detector.js';
+import {
+  isAgyAgentKind,
+  makeStandalonePaneId,
+  parseStandalonePaneId,
+} from '@agent-monitor/shared';
+import {
+  agyVariantToAgentKind,
+  detectAgyVariantFromEnv,
+  extractConversationId,
+  normalizeAgyVariantName,
+} from './agent-detector.js';
 import {
   AgyEnricher,
   discoverProfileDbPaths,
@@ -43,6 +52,7 @@ export interface StandaloneAgentSession {
   pid: number;
   ppid: number;
   agentKind: AgentKind;
+  agyVariant?: string | null;
   currentCommand: string;
   cwd: string;
   conversationId: string | null;
@@ -245,13 +255,12 @@ function normalizeExeBasename(arg: string): string {
 }
 
 function classifyDirectExe(exeBase: string, fullArg: string): { kind: AgentKind; command: string } | null {
-  if (exeBase === 'agy2' || exeBase === 'agy2.js' || exeBase === 'agy2.mjs') {
-    return { kind: 'agy2', command: 'agy2' };
+  const agyNumMatch = exeBase.match(/^(agy(?:[2-9]|[1-9]\d+)?)(?:\.(?:m?js|cjs))?$/);
+  if (agyNumMatch) {
+    const variant = normalizeAgyVariantName(agyNumMatch[1]) ?? 'agy';
+    return { kind: agyVariantToAgentKind(variant), command: variant };
   }
-  if (/^agy[3-9]\d*$/.test(exeBase)) {
-    return { kind: 'agy', command: exeBase };
-  }
-  if (exeBase === 'agy' || exeBase === 'antigravity-cli') {
+  if (exeBase === 'antigravity-cli') {
     return { kind: 'agy', command: 'agy' };
   }
   if (
@@ -386,11 +395,11 @@ export function detectStandaloneAgentFromArgs(rawArgs: string[]): DetectedStanda
       const scriptArg = args[i];
       const scriptBase = normalizeExeBasename(scriptArg);
       if (scriptBase === 'agy-profile') {
-        const profileArg = (args[i + 1] ?? '').toLowerCase();
-        matched =
-          profileArg === 'agy2'
-            ? { kind: 'agy2', command: 'agy2' }
-            : { kind: 'agy', command: profileArg || 'agy' };
+        const profileArg = normalizeAgyVariantName(args[i + 1]) ?? 'agy';
+        matched = {
+          kind: agyVariantToAgentKind(profileArg),
+          command: profileArg,
+        };
         agentArgs = args.slice(i + 2);
       } else {
         const fromScript = classifyDirectExe(scriptBase, scriptArg);
@@ -414,7 +423,7 @@ export function detectStandaloneAgentFromArgs(rawArgs: string[]): DetectedStanda
       return null;
     }
     if (
-      (matched.kind === 'agy' || matched.kind === 'agy2' || matched.kind === 'claude') &&
+      (isAgyAgentKind(matched.kind) || matched.kind === 'claude') &&
       PRINT_MODE_FLAGS.has(flagName)
     ) {
       return null;
@@ -1418,6 +1427,7 @@ interface ScannedCandidate {
   pid: number;
   ppid: number;
   agentKind: AgentKind;
+  agyVariant: string | null;
   currentCommand: string;
   cmdline: string;
   args: string[];
@@ -1686,15 +1696,18 @@ export class StandaloneAgentMonitor {
       }
     }
 
-    // Upgrade `agy` -> `agy2` when running under `~/.agy2-home` or `SWITCH_AGY_PROFILE=agy2`
+    // Resolve exact agy variant (`agy`, `agy2`, `agy3`, `agy4+`) from ~/.agyN-home or SWITCH_AGY_PROFILE
     let agentKind = detected.agentKind;
     let currentCommand = detected.currentCommand;
-    if (agentKind === 'agy') {
-      const home = env.HOME ?? '';
-      const profile = (env.SWITCH_AGY_PROFILE ?? '').toLowerCase();
-      if (profile === 'agy2' || /\/\.agy2-home\/?$/.test(home)) {
-        agentKind = 'agy2';
-        currentCommand = 'agy2';
+    let agyVariant: string | null = isAgyAgentKind(agentKind)
+      ? normalizeAgyVariantName(detected.currentCommand) ?? agentKind
+      : null;
+    if (isAgyAgentKind(agentKind)) {
+      const envVariant = detectAgyVariantFromEnv(env);
+      if (envVariant) {
+        agyVariant = envVariant;
+        agentKind = agyVariantToAgentKind(envVariant);
+        currentCommand = envVariant;
       }
     }
 
@@ -1709,7 +1722,7 @@ export class StandaloneAgentMonitor {
       const m = cmdline.match(SESSION_FLAG_UUID_REGEX);
       if (m) directConversationId = m[1].toLowerCase();
     }
-    if (!directConversationId && (agentKind === 'agy' || agentKind === 'agy2')) {
+    if (!directConversationId && isAgyAgentKind(agentKind)) {
       directConversationId = this.readPresenceLockConversationId(pid);
     }
 
@@ -1724,6 +1737,7 @@ export class StandaloneAgentMonitor {
       pid,
       ppid: stat.ppid,
       agentKind,
+      agyVariant,
       currentCommand,
       cmdline,
       args,
@@ -2326,7 +2340,7 @@ export class StandaloneAgentMonitor {
     let lastModifiedMs: number | null = cand.startedAt;
     let lastPromptAtMs: number | null = null;
 
-    if (cand.agentKind === 'agy' || cand.agentKind === 'agy2') {
+    if (isAgyAgentKind(cand.agentKind)) {
       if (!conversationId) {
         conversationId = this.matchAgyConversationByCwdOrPresence(
           cand.cwd,
@@ -2452,6 +2466,7 @@ export class StandaloneAgentMonitor {
       pid: cand.pid,
       ppid: cand.ppid,
       agentKind: cand.agentKind,
+      ...(cand.agyVariant ? { agyVariant: cand.agyVariant } : {}),
       currentCommand: cand.currentCommand,
       cwd: cand.cwd,
       conversationId,
@@ -2542,7 +2557,7 @@ export class StandaloneAgentMonitor {
     }
     // Pre-reserve direct conversationIds so heuristic matching never steals them from another standalone process
     for (const c of candidates) {
-      if ((c.agentKind === 'agy' || c.agentKind === 'agy2') && c.directConversationId) {
+      if (isAgyAgentKind(c.agentKind) && c.directConversationId) {
         excludedAgyConvIds.add(c.directConversationId.toLowerCase());
       }
     }
@@ -2622,7 +2637,7 @@ export class StandaloneAgentMonitor {
     let totalTurns = 0;
     let truncated = false;
 
-    if (session.agentKind === 'agy' || session.agentKind === 'agy2') {
+    if (isAgyAgentKind(session.agentKind)) {
       if (!conversationId) {
         conversationId =
           this.readPresenceLockConversationId(pid) ??

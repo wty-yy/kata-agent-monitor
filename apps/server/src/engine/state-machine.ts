@@ -15,9 +15,10 @@ import type {
   TmuxSessionTree,
   TmuxWindowTree,
 } from '@agent-monitor/shared';
-import { makePaneKey } from '@agent-monitor/shared';
+import { isAgyAgentKind, makePaneKey } from '@agent-monitor/shared';
 import type { PersistedPaneState } from '../db.js';
 import type { RawTmuxPane } from '../drivers/types.js';
+import { resolvePaneAgyVariant } from '../enrichment/agent-detector.js';
 import {
   cleanTerminalLines,
   detectNeedsAttention,
@@ -117,6 +118,7 @@ export interface EvaluatePaneInput {
   raw: RawTmuxPane;
   isAgent: boolean;
   agentKind: AgentKind;
+  agyVariant?: string | null;
   conversationId: string | null;
   plainCapture: string | null;
   native: NativeEnrichmentSignal | null;
@@ -399,6 +401,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     raw,
     isAgent,
     agentKind,
+    agyVariant,
     conversationId,
     plainCapture,
     native,
@@ -768,7 +771,17 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     };
 
     return {
-      pane: buildPaneInfo(paneKey, hostId, hostName, raw, isAgent, agentKind, conversationId, runtime),
+      pane: buildPaneInfo(
+        paneKey,
+        hostId,
+        hostName,
+        raw,
+        isAgent,
+        agentKind,
+        conversationId,
+        runtime,
+        agyVariant
+      ),
       runtime,
       // Never emit fake completion/attention notifications on initial startup; only emit for
       // brand-new post-startup panes that finished a fresh turn before our first poll.
@@ -794,13 +807,13 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     plainCapture !== null && currentHash !== null && prev.lastHash !== null && currentHash !== prev.lastHash;
 
   // Authoritative native status: guard against transient SQLite busy / empty-status blips
-  // so an idle agy/agy2 pane never falls back to tmux silence completion on a 1-tick read miss.
+  // so an idle agy/agy2/agy3 pane never falls back to tmux silence completion on a 1-tick read miss.
   const nativeHasStatus =
     native !== null && typeof native.status === 'string' && native.status.length > 0;
   const nativeTemporarilyUnavailable =
     !nativeHasStatus &&
     prevNativeStatus !== null &&
-    (agentKind === 'agy' || agentKind === 'agy2') &&
+    isAgyAgentKind(agentKind) &&
     conversationId !== null;
   const hasAuthoritativeNativeStatus = nativeHasStatus || nativeTemporarilyUnavailable;
   const browsingTranscript = plainCapture !== null && isTerminalTranscriptBrowsing(plainCapture);
@@ -1418,7 +1431,17 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     !repliesEqual(runtime.latestReply, prev.latestReply);
 
   return {
-    pane: buildPaneInfo(paneKey, hostId, hostName, raw, isAgent, agentKind, conversationId, runtime),
+    pane: buildPaneInfo(
+      paneKey,
+      hostId,
+      hostName,
+      raw,
+      isAgent,
+      agentKind,
+      conversationId,
+      runtime,
+      agyVariant
+    ),
     runtime,
     emittedEvent,
     shouldPersist,
@@ -1433,8 +1456,10 @@ export function buildPaneInfo(
   isAgent: boolean,
   agentKind: AgentKind,
   conversationId: string | null,
-  runtime: PaneRuntimeState
+  runtime: PaneRuntimeState,
+  agyVariant?: string | null
 ): PaneInfo {
+  const resolvedAgyVariant = resolvePaneAgyVariant(agentKind, agyVariant);
   return {
     key: paneKey,
     hostId,
@@ -1459,6 +1484,7 @@ export function buildPaneInfo(
     pid: raw.pid,
     isAgent,
     agentKind,
+    ...(resolvedAgyVariant ? { agyVariant: resolvedAgyVariant } : {}),
     conversationId,
     conversationTitle: runtime.conversationTitle,
     customAlias: runtime.customAlias,

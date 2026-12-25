@@ -5,12 +5,38 @@ export type HostConnectionState = 'connected' | 'connecting' | 'disconnected' | 
 export type AgentKind =
   | 'agy'
   | 'agy2'
+  | 'agy3'
   | 'claude'
   | 'codex'
   | 'opencode'
   | 'aider'
   | 'generic_agent'
   | 'shell';
+
+export const AGY_VARIANT_NAME_RE = /^agy([2-9]|[1-9]\d+)?$/;
+
+export function isAgyAgentKind(kind: AgentKind | string | null | undefined): boolean {
+  if (typeof kind !== 'string') return false;
+  return /^agy\d*$/.test(kind);
+}
+
+export function isValidAgyVariantName(name: string | null | undefined): boolean {
+  if (typeof name !== 'string') return false;
+  return AGY_VARIANT_NAME_RE.test(name);
+}
+
+export interface AgyVariantInfo {
+  name: string;
+  binaryPath: string;
+  label: string | null;
+  sharesConversations: boolean;
+}
+
+export interface HostAgyVariantsResponse {
+  hostId: string;
+  variants: AgyVariantInfo[];
+  scannedAt: number;
+}
 
 export type PaneActivityStatus =
   | 'needs_attention'
@@ -305,6 +331,8 @@ export interface PaneInfo {
   pid: number;
   isAgent: boolean;
   agentKind: AgentKind;
+  /** Exact Antigravity CLI account/profile variant when running `agy`/`agy2`/`agy3`/... (e.g. `'agy'`, `'agy2'`, `'agy3'`). */
+  agyVariant?: string | null;
   conversationId: string | null;
   conversationTitle: string | null;
   customAlias: string | null;

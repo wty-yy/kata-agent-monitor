@@ -18,7 +18,13 @@ import type {
   HostConnectionState,
   PaneActivityStatus,
 } from '@agent-monitor/shared';
-import { getAgentLabel, getGoalModeLabel, getStatusLabel } from '../utils/format';
+import {
+  getAgentBadgeClassName,
+  getAgentBadgeTone,
+  getAgentLabel,
+  getGoalModeLabel,
+  getStatusLabel,
+} from '../utils/format';
 import { useI18n } from '../hooks/useI18n';
 import { localizeServerText } from '../i18n';
 
@@ -180,18 +186,20 @@ export function StatusLamp({
 export function AgentBadge({
   kind,
   isAgent,
+  agyVariant,
 }: {
   kind: AgentKind;
   isAgent: boolean;
+  agyVariant?: string | null;
 }) {
-  const label = getAgentLabel(kind);
+  const label = getAgentLabel(kind, agyVariant);
+  const tone = getAgentBadgeTone(kind, isAgent);
   return (
     <span
+      data-agent-tone={tone}
       className={clsx(
         'inline-flex shrink-0 items-center rounded px-1.5 py-0.5 font-mono-code text-[11px] leading-none tracking-tight',
-        isAgent
-          ? 'border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
-          : 'text-[var(--text-muted)]',
+        getAgentBadgeClassName(kind, isAgent),
       )}
     >
       {label}

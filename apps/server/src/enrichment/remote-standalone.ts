@@ -12,8 +12,17 @@ import type {
   StandaloneTranscriptResponse,
   StandaloneTranscriptSource,
 } from '@agent-monitor/shared';
-import { makeStandalonePaneId, parseStandalonePaneId } from '@agent-monitor/shared';
-import { extractConversationId } from './agent-detector.js';
+import {
+  isAgyAgentKind,
+  makeStandalonePaneId,
+  parseStandalonePaneId,
+} from '@agent-monitor/shared';
+import {
+  agyVariantToAgentKind,
+  detectAgyVariantFromEnv,
+  extractConversationId,
+  normalizeAgyVariantName,
+} from './agent-detector.js';
 import { estimateCronMaxIntervalMs, parseAgyTimestamp } from './agy-enricher.js';
 import { parseAgyTranscriptTurns } from './feishu-agent.js';
 import {
@@ -277,6 +286,7 @@ export function parseRemoteStandaloneScanOutput(
   interface EnrichedCandidate {
     raw: RemoteStandaloneRawCandidate;
     agentKind: AgentKind;
+    agyVariant: string | null;
     currentCommand: string;
     tty: string | null;
     terminal: HostTerminalInfo;
@@ -319,6 +329,20 @@ export function parseRemoteStandaloneScanOutput(
     const detected = detectStandaloneAgentFromArgs(args);
     if (!detected) continue;
 
+    let agentKind = detected.agentKind;
+    let currentCommand = detected.currentCommand;
+    let agyVariant: string | null = isAgyAgentKind(agentKind)
+      ? normalizeAgyVariantName(detected.currentCommand) ?? agentKind
+      : null;
+    if (isAgyAgentKind(agentKind)) {
+      const envVariant = detectAgyVariantFromEnv(env);
+      if (envVariant) {
+        agyVariant = envVariant;
+        agentKind = agyVariantToAgentKind(envVariant);
+        currentCommand = envVariant;
+      }
+    }
+
     const tty =
       (typeof cand.tty === 'string' && cand.tty.trim() ? cand.tty.trim() : null) ??
       (Number.isFinite(cand.ttyNr) ? decodePtsFromTtyNr(cand.ttyNr) : null);
@@ -332,8 +356,9 @@ export function parseRemoteStandaloneScanOutput(
 
     filtered.push({
       raw: cand,
-      agentKind: detected.agentKind,
-      currentCommand: detected.currentCommand,
+      agentKind,
+      agyVariant,
+      currentCommand,
       tty,
       terminal,
       ancestorPids,
@@ -371,7 +396,7 @@ export function parseRemoteStandaloneScanOutput(
   const cachedByPid = new Map<number, CachedRemoteStandaloneSession>();
 
   for (const item of kept) {
-    const { raw, agentKind, currentCommand, tty, terminal, directConvId, cmdline } = item;
+    const { raw, agentKind, agyVariant, currentCommand, tty, terminal, directConvId, cmdline } = item;
 
     let conversationId: string | null = directConvId;
     let sessionTitle: string | null = null;
@@ -393,7 +418,7 @@ export function parseRemoteStandaloneScanOutput(
     let transcriptSource: StandaloneTranscriptSource = 'none';
     let transcriptPath: string | null = raw.transcriptPath ?? null;
 
-    if ((agentKind === 'agy' || agentKind === 'agy2') && raw.agy) {
+    if (isAgyAgentKind(agentKind) && raw.agy) {
       const rec = raw.agy;
       conversationId = (rec.conversationId?.trim().toLowerCase() || directConvId) ?? null;
       if (conversationId && claimedConversationIds.has(conversationId)) {
@@ -710,6 +735,7 @@ export function parseRemoteStandaloneScanOutput(
       pid: raw.pid,
       ppid: raw.ppid,
       agentKind,
+      ...(agyVariant ? { agyVariant } : {}),
       currentCommand,
       cwd: raw.cwd || '',
       conversationId,
@@ -898,11 +924,11 @@ export const REMOTE_STANDALONE_SCAN_SCRIPT = [
   '    st_ticks = int(rest[19])',
   '    procs[pid] = (ppid, comm, tty_nr, st_ticks, args)',
   '  except Exception: continue',
-  'CAND_RE = re.compile(r"(?:^|[\\s/\\\\])(agy2?|claude(?:-code)?|codex|opencode|aider|goose|cline|roo-code|kimi-cli|qwen-code|gemini-cli|amp-cli)(?:\\b|[\\s.=_-])|antigravity|@anthropic-ai/claude-code|@openai/codex", re.I)',
+  'CAND_RE = re.compile(r"(?:^|[\\s/\\\\])(agy(?:[2-9]|[1-9]\\d+)?|claude(?:-code)?|codex|opencode|aider|goose|cline|roo-code|kimi-cli|qwen-code|gemini-cli|amp-cli)(?:\\b|[\\s.=_-])|antigravity|@anthropic-ai/claude-code|@openai/codex", re.I)',
   'PRES_RE = re.compile(r"/presence/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\\.lock$", re.I)',
   'CONV_RE = re.compile(r"--(?:conversation|resume|session-id)(?:=|\\s+)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)',
   'PTS_RE = re.compile(r"^/dev/(pts/\\d+|tty\\d+)$")',
-  'ENV_KEYS = {"TERM_PROGRAM","VSCODE_IPC_HOOK_CLI","VSCODE_GIT_ASKPASS_NODE","SSH_TTY","SSH_CONNECTION","STY","KITTY_WINDOW_ID","GNOME_TERMINAL_SCREEN","GNOME_TERMINAL_SERVICE","WEZTERM_PANE","ALACRITTY_SOCKET","KONSOLE_VERSION","TMUX","HOME"}',
+  'ENV_KEYS = {"TERM_PROGRAM","VSCODE_IPC_HOOK_CLI","VSCODE_GIT_ASKPASS_NODE","SSH_TTY","SSH_CONNECTION","STY","KITTY_WINDOW_ID","GNOME_TERMINAL_SCREEN","GNOME_TERMINAL_SERVICE","WEZTERM_PANE","ALACRITTY_SOCKET","KONSOLE_VERSION","TMUX","HOME","SWITCH_AGY_PROFILE"}',
   'SWARM_TOOLS = {"swarm","swarm_wait","post_message","read_board"}',
   'SWARM_NON_DISPATCH_ACTIONS = {"status","models","kill","title"}',
   'WORK_DISPATCH_TOOLS = {"invoke_subagent","run_workflow","schedule","start_feishu_goal","send_message"}',
@@ -1383,8 +1409,9 @@ export const REMOTE_STANDALONE_TRANSCRIPT_SCRIPT = [
   'cwd = (req.get("cwd") or "").strip()',
   'max_b = int(req.get("maxBytes") or 786432)',
   'out = {"found": False, "source": src, "path": None, "mtimeMs": None, "truncatedHead": False, "isRunning": None, "title": None, "conversationId": cid or None, "text": ""}',
+  'is_agy_kind = bool(re.match(r"^agy\\d*$", kind))',
   'if (not tp or not os.path.exists(tp)):',
-  '  if kind in ("agy","agy2") and cid:',
+  '  if is_agy_kind and cid:',
   '    bdirs = [os.path.join(home, ".gemini", "antigravity-cli")] + glob.glob(os.path.join(home, ".agy*-home", ".gemini", "antigravity-cli"))',
   '    for bd in bdirs:',
   '      for fn in ("transcript_full.jsonl","transcript.jsonl"):',
@@ -1417,9 +1444,9 @@ export const REMOTE_STANDALONE_TRANSCRIPT_SCRIPT = [
   '      if sz > max_b: f.seek(sz - max_b); out["truncatedHead"] = True',
   '      raw = f.read().decode("utf-8", "ignore")',
   '    if out["truncatedHead"] and "\\n" in raw: raw = raw.split("\\n", 1)[1]',
-  '    out["found"] = True; out["source"] = src if src != "none" else ("agy" if kind in ("agy","agy2") else kind); out["path"] = tp; out["mtimeMs"] = mt; out["text"] = raw',
+  '    out["found"] = True; out["source"] = src if src != "none" else ("agy" if is_agy_kind else kind); out["path"] = tp; out["mtimeMs"] = mt; out["text"] = raw',
   '  except Exception: pass',
-  'if kind in ("agy","agy2") and cid:',
+  'if is_agy_kind and cid:',
   '  bdirs = [os.path.join(home, ".gemini", "antigravity-cli")] + glob.glob(os.path.join(home, ".agy*-home", ".gemini", "antigravity-cli"))',
   '  for bd in bdirs:',
   '    dp = os.path.join(bd, "conversation_summaries.db")',
