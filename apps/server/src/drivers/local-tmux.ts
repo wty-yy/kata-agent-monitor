@@ -99,6 +99,51 @@ function runTmuxWithStdin(args: string[], stdinText: string, timeoutMs = 8000): 
 
 const XCLIP_SAFE_MAX_BYTES = 3 * 1024 * 1024;
 
+const LOCAL_TMUX_FRAME_META_FORMAT =
+  '#{pane_width}\t#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{cursor_flag}\t#{alternate_on}\t#{history_size}\t#{mouse_any_flag}\t#{mouse_button_flag}\t#{mouse_standard_flag}\t#{mouse_sgr_flag}';
+
+export interface ParsedLocalTmuxCombinedFrame {
+  width: number;
+  height: number;
+  cursorX: number;
+  cursorY: number;
+  cursorVisible: boolean;
+  alternateOn: boolean;
+  historySize: number;
+  mouseEnabled: boolean;
+  mouseSgr: boolean;
+  screenAnsi: string;
+}
+
+/**
+ * Parses the stdout of a single chained `tmux display-message -p ... ; capture-pane -e -p ...`
+ * invocation where line 1 ends with `\t${sep}` and all subsequent bytes are `screenAnsi`.
+ */
+export function parseLocalTmuxCombinedFrameOutput(
+  raw: string,
+  sep: string
+): ParsedLocalTmuxCombinedFrame {
+  const nlIdx = raw.indexOf('\n');
+  const metaLine = (nlIdx >= 0 ? raw.slice(0, nlIdx) : raw).replace(/\r$/, '');
+  const parts = metaLine.split('\t');
+  if (parts.length < 12 || parts[11] !== sep) {
+    throw new Error('Failed to parse combined local tmux pane frame');
+  }
+  const screenAnsi = nlIdx >= 0 ? raw.slice(nlIdx + 1) : '';
+  return {
+    width: Math.max(20, Number.parseInt(parts[0] ?? '80', 10) || 80),
+    height: Math.max(5, Number.parseInt(parts[1] ?? '24', 10) || 24),
+    cursorX: Math.max(0, Number.parseInt(parts[2] ?? '0', 10) || 0),
+    cursorY: Math.max(0, Number.parseInt(parts[3] ?? '0', 10) || 0),
+    cursorVisible: parts[4] !== '0',
+    alternateOn: parts[5] === '1',
+    historySize: Math.max(0, Number.parseInt(parts[6] ?? '0', 10) || 0),
+    mouseEnabled: parts[7] === '1' || parts[8] === '1' || parts[9] === '1',
+    mouseSgr: parts[10] === '1',
+    screenAnsi,
+  };
+}
+
 export interface LocalTmuxDriverOptions {
   /** Pin this driver exclusively to a single named tmux socket (`tmux -L <socketName>`). */
   socketName?: string;
@@ -256,35 +301,33 @@ export class LocalTmuxDriver implements HostDriver {
   public async capturePaneFrame(paneId: string, historyLines = 400): Promise<PaneFrameResult> {
     const { socketName, rawPaneId } = this.resolvePaneTarget(paneId);
     const n = historyLines <= 0 ? 0 : clampCaptureLines(historyLines);
-    const [metaRaw, screenAnsi] = await Promise.all([
-      this.execTmux(
-        [
-          'display-message',
-          '-p',
-          '-t',
-          rawPaneId,
-          '#{pane_width}\t#{pane_height}\t#{cursor_x}\t#{cursor_y}\t#{cursor_flag}\t#{alternate_on}\t#{history_size}\t#{mouse_any_flag}\t#{mouse_button_flag}\t#{mouse_standard_flag}\t#{mouse_sgr_flag}',
-        ],
-        3000,
-        socketName
-      ),
-      this.execTmux(['capture-pane', '-e', '-p', '-t', rawPaneId], 4000, socketName),
-    ]);
+    const sep = `<<<AM_FRAME_${crypto.randomBytes(6).toString('hex')}>>>`;
 
-    const parts = metaRaw.trim().split('\t');
-    const width = Math.max(20, Number.parseInt(parts[0] ?? '80', 10) || 80);
-    const height = Math.max(5, Number.parseInt(parts[1] ?? '24', 10) || 24);
-    const cursorX = Math.max(0, Number.parseInt(parts[2] ?? '0', 10) || 0);
-    const cursorY = Math.max(0, Number.parseInt(parts[3] ?? '0', 10) || 0);
-    const cursorVisible = parts[4] !== '0';
-    const alternateOn = parts[5] === '1';
-    const historySize = Math.max(0, Number.parseInt(parts[6] ?? '0', 10) || 0);
-    const mouseEnabled = parts[7] === '1' || parts[8] === '1' || parts[9] === '1';
-    const mouseSgr = parts[10] === '1';
+    // Combine display-message + capture-pane into a single tmux `;` command chain
+    // to cut local capture subprocess spawn overhead ~50% (especially on alt-screen TUIs).
+    const combinedRaw = await this.execTmux(
+      [
+        'display-message',
+        '-p',
+        '-t',
+        rawPaneId,
+        `${LOCAL_TMUX_FRAME_META_FORMAT}\t${sep}`,
+        ';',
+        'capture-pane',
+        '-e',
+        '-p',
+        '-t',
+        rawPaneId,
+      ],
+      4000,
+      socketName
+    );
+
+    const parsed = parseLocalTmuxCombinedFrameOutput(combinedRaw, sep);
 
     let historyAnsi = '';
-    if (!alternateOn && historySize > 0 && n > 0) {
-      const fetchLines = Math.min(n, historySize);
+    if (!parsed.alternateOn && parsed.historySize > 0 && n > 0) {
+      const fetchLines = Math.min(n, parsed.historySize);
       historyAnsi = await this.execTmux(
         ['capture-pane', '-e', '-p', '-S', `-${fetchLines}`, '-E', '-1', '-t', rawPaneId],
         4000,
@@ -293,16 +336,16 @@ export class LocalTmuxDriver implements HostDriver {
     }
 
     return {
-      width,
-      height,
-      cursorX,
-      cursorY,
-      cursorVisible,
-      alternateOn,
-      mouseEnabled,
-      mouseSgr,
+      width: parsed.width,
+      height: parsed.height,
+      cursorX: parsed.cursorX,
+      cursorY: parsed.cursorY,
+      cursorVisible: parsed.cursorVisible,
+      alternateOn: parsed.alternateOn,
+      mouseEnabled: parsed.mouseEnabled,
+      mouseSgr: parsed.mouseSgr,
       historyAnsi,
-      screenAnsi,
+      screenAnsi: parsed.screenAnsi,
     };
   }
 

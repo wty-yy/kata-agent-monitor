@@ -75,6 +75,7 @@ interface CachedKittyWindow {
   width: number;
   height: number;
   inAlternateScreen?: boolean;
+  isAgentTui?: boolean;
 }
 
 export interface KittyRawWindow {
@@ -202,6 +203,11 @@ const KITTY_CURSOR_TRAILER_RE =
 
 const TUI_BOX_OR_CHROME_RE =
   /[╭╮╰╯┌┐└┘]|[─━═]{8,}|(?:esc(?:ape)?\s+to\s+interrupt|shift\+tab\s+to\s+cycle|\?\s+for\s+shortcuts|--\s*(?:INSERT|NORMAL|VISUAL|REPLACE)\s*--)/i;
+
+const AGENT_TUI_SCREEN_HINT_RE =
+  /(?:esc(?:ape)?\s+to\s+interrupt|shift\+tab\s+to\s+cycle|\?\s+for\s+shortcuts|antigravity|claude\s*code|codex)/i;
+
+const AGENT_TUI_PROMPT_LINE_RE = /^\s*(?:[│┃║|]\s*)?[❯›>](?:\s|$)/m;
 
 function normalizeExeName(arg: string): string {
   const trimmed = arg.trim();
@@ -971,6 +977,7 @@ export class LocalKittyDriver {
             isFocused: boolean;
             isActive: boolean;
             inAlternateScreen?: boolean;
+            isAgentTui: boolean;
             currentCommand: string;
             paneTitle: string;
             currentPath: string;
@@ -1026,6 +1033,10 @@ export class LocalKittyDriver {
             const chosenPid = selectedFg && selectedFg.pid > 0 ? selectedFg.pid : shellPid;
             const chosenCmdline = selectedFg && selectedFg.cmdline.length > 0 ? selectedFg.cmdline : winCmdline;
             const currentCommand = extractCurrentCommand(chosenCmdline, winCmdline);
+            const isAgentTui =
+              matchAgentName(chosenCmdline) !== null ||
+              matchAgentName(winCmdline) !== null ||
+              fgEntries.some((fg) => matchAgentName(fg.cmdline) !== null);
             const currentPath = (selectedFg?.cwd || winCwd || '').trim();
             const width = Math.max(1, toPositiveInt(rawWin?.columns, 80));
             const height = Math.max(1, toPositiveInt(rawWin?.lines, 24));
@@ -1040,6 +1051,7 @@ export class LocalKittyDriver {
                 typeof rawWin?.in_alternate_screen === 'boolean'
                   ? rawWin.in_alternate_screen
                   : undefined,
+              isAgentTui,
               currentCommand,
               paneTitle: winTitle || currentCommand,
               currentPath,
@@ -1068,6 +1080,7 @@ export class LocalKittyDriver {
               width: win.width,
               height: win.height,
               inAlternateScreen: win.inAlternateScreen,
+              isAgentTui: win.isAgentTui,
             });
 
             nextWindows.push({
@@ -1335,6 +1348,13 @@ export class LocalKittyDriver {
           for (const tab of Array.isArray(osWin?.tabs) ? (osWin.tabs as RawKittyTabJson[]) : []) {
             for (const win of Array.isArray(tab?.windows) ? (tab.windows as RawKittyWindowJson[]) : []) {
               if (toPositiveInt(win?.id, 0) === target.windowId) {
+                const winCmd = toStringArray(win?.cmdline);
+                const fgRawList = Array.isArray(win?.foreground_processes)
+                  ? (win.foreground_processes as RawKittyForegroundProcess[])
+                  : [];
+                const isAgentTui =
+                  matchAgentName(winCmd) !== null ||
+                  fgRawList.some((fg) => matchAgentName(toStringArray(fg?.cmdline)) !== null);
                 cached = {
                   socketPath: target.socketPath,
                   kittyPid: target.kittyPid,
@@ -1345,6 +1365,7 @@ export class LocalKittyDriver {
                     typeof win?.in_alternate_screen === 'boolean'
                       ? win.in_alternate_screen
                       : undefined,
+                  isAgentTui,
                 };
                 this.windowCache.set(paneId, cached);
               }
@@ -1359,11 +1380,13 @@ export class LocalKittyDriver {
     const width = Math.max(20, cached?.width ?? 80);
     const height = Math.max(5, cached?.height ?? 24);
     const clampedHistory = historyLines <= 0 ? 0 : clampCaptureLines(historyLines);
+    // Skip redundant `--extent=all` capture when Kitty explicitly reports alternate screen
+    const skipAllExtent = cached?.inAlternateScreen === true;
 
     let rawScreen = '';
     let rawAll: string | null = null;
     try {
-      if (clampedHistory > 0) {
+      if (clampedHistory > 0 && !skipAllExtent) {
         const [screenOut, allOut] = await Promise.all([
           this.fetchScreenText(target.socketPath, target.windowId),
           this.runner
@@ -1437,6 +1460,15 @@ export class LocalKittyDriver {
         historyInfo.allLineCount === historyInfo.screenLineCount;
     }
 
+    // Kitty `ls` does not expose DEC 1000/1006 mouse-tracking flags, so infer SGR mouse support
+    // when an alt-screen AI agent TUI (`agy`/`claude`/`codex`/etc.) is detected; otherwise
+    // wheel scrolling would degrade to Up/Down arrow keys cycling input history.
+    const inferredAgentMouse =
+      alternateOn &&
+      (cached?.isAgentTui === true ||
+        AGENT_TUI_SCREEN_HINT_RE.test(plainScreen) ||
+        (hasTuiBoxOrChrome && AGENT_TUI_PROMPT_LINE_RE.test(plainScreen)));
+
     return {
       width,
       height,
@@ -1444,8 +1476,8 @@ export class LocalKittyDriver {
       cursorY,
       cursorVisible,
       alternateOn,
-      mouseEnabled: false,
-      mouseSgr: false,
+      mouseEnabled: inferredAgentMouse,
+      mouseSgr: inferredAgentMouse,
       historyAnsi: alternateOn ? '' : historyInfo.historyAnsi,
       screenAnsi,
     };

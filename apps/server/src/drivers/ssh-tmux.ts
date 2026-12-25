@@ -81,6 +81,18 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
+const SSH_MOUSE_WHEEL_RE = /\x1b\[<(?:64|65);|\x1b\[M[\x60\x61]/;
+
+/**
+ * Returns the remote post-input repaint sleep duration (seconds) before capturing the pane frame:
+ * - `0.04` (40ms) for SGR/X10 mouse wheel sequences so Ink/React TUIs (`agy`/`claude`/`codex`)
+ *   finish repainting before capture instead of returning a stale identical frame.
+ * - `0.02` (20ms) for regular interactive keystrokes.
+ */
+export function getSshPostInputSleepSec(data: string): string {
+  return SSH_MOUSE_WHEEL_RE.test(data) ? '0.04' : '0.02';
+}
+
 interface ExecError extends Error {
   code?: string | number;
   stderr?: string;
@@ -604,8 +616,11 @@ export class SshTmuxDriver implements HostDriver {
     const sep = `<<<AM_FRAME_${crypto.randomBytes(6).toString('hex')}>>>`;
     const qp = shellQuote(paneId);
     const captureCmd = this.buildCaptureFrameCommand(paneId, historyLines, sep);
-    // Single SSH ControlMaster round-trip: inject input, allow TUI 20ms to repaint, and capture frame immediately
-    const combinedCmd = `tmux send-keys -t ${qp} -H ${hexArgs.join(' ')} && sleep 0.02 && ${captureCmd}`;
+    const sleepSec = getSshPostInputSleepSec(data);
+    // Single SSH ControlMaster round-trip: inject input, allow TUI to repaint
+    // (40ms for mouse wheel so Ink/React TUIs finish redrawing, 20ms for regular keys),
+    // and capture frame immediately.
+    const combinedCmd = `tmux send-keys -t ${qp} -H ${hexArgs.join(' ')} && sleep ${sleepSec} && ${captureCmd}`;
     const raw = await this.execRemote(combinedCmd, 8000);
     return this.parseCapturedFrameOutput(raw, sep);
   }

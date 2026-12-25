@@ -38,9 +38,108 @@ function clampInputPayload(data: string): string {
   return data.slice(0, end);
 }
 
-interface PendingInputOp {
+export const MAX_COALESCED_WHEEL_TICKS_PER_OP = 3;
+export const MAX_QUEUED_WHEEL_OPS = 6;
+export const LOCAL_FAST_POLL_BURST_OFFSETS_MS = [35, 85, 160] as const;
+export const SSH_FAST_POLL_FOLLOW_UP_MS = 90;
+
+const MOUSE_WHEEL_SEQ_RE = /(?:\x1b\[<(?:64|65);\d+;\d+[Mm]|\x1b\[M[\x60\x61][\x20-\xff]{2})/g;
+
+export interface PendingInputOp {
   kind: 'input' | 'paste';
   data: string;
+  isWheel?: boolean;
+  wheelTicks?: number;
+}
+
+/**
+ * If `data` consists exclusively of SGR or X10 mouse wheel escape sequences,
+ * returns the individual tick sequences; otherwise returns `null`.
+ */
+export function splitMouseWheelInputTicks(data: string): string[] | null {
+  if (!data) return null;
+  MOUSE_WHEEL_SEQ_RE.lastIndex = 0;
+  const ticks: string[] = [];
+  let matchedChars = 0;
+  let match: RegExpExecArray | null;
+  while ((match = MOUSE_WHEEL_SEQ_RE.exec(data)) !== null) {
+    if (match.index !== matchedChars) {
+      return null;
+    }
+    ticks.push(match[0]);
+    matchedChars += match[0].length;
+  }
+  return ticks.length > 0 && matchedChars === data.length ? ticks : null;
+}
+
+/**
+ * Enqueues a Tier-1/Tier-2 input payload into the ordered FIFO queue:
+ * - Atomic paste payloads act as strict FIFO barriers.
+ * - Pure mouse-wheel bursts are capped at `maxWheelTicksPerOp` (default 3) ticks per op
+ *   so continuous scrolling emits intermediate capture frames instead of collapsing into
+ *   a single giant multi-screen jump that breaks frame overlap.
+ * - Regular keystrokes still coalesce cleanly (preserving fast typing / `y\r` + `y\r`).
+ */
+export function enqueuePaneTermInputOp(
+  pendingOps: PendingInputOp[],
+  clamped: string,
+  maxWheelTicksPerOp = MAX_COALESCED_WHEEL_TICKS_PER_OP
+): void {
+  if (!clamped) return;
+  if (shouldUseAtomicPaste(clamped)) {
+    pendingOps.push({ kind: 'paste', data: clamped });
+    return;
+  }
+
+  const wheelTicks = splitMouseWheelInputTicks(clamped);
+  if (wheelTicks !== null) {
+    const cap = Math.max(1, Math.floor(maxWheelTicksPerOp));
+    let idx = 0;
+    const tail = pendingOps[pendingOps.length - 1];
+    if (tail && tail.kind === 'input' && tail.isWheel) {
+      const existingTicks = tail.wheelTicks ?? 1;
+      const room = Math.max(0, cap - existingTicks);
+      if (room > 0) {
+        const take = Math.min(room, wheelTicks.length);
+        tail.data += wheelTicks.slice(0, take).join('');
+        tail.wheelTicks = existingTicks + take;
+        idx += take;
+      }
+    }
+    while (idx < wheelTicks.length) {
+      const queuedWheelOps = pendingOps.reduce((n, op) => n + (op.isWheel ? 1 : 0), 0);
+      if (queuedWheelOps >= MAX_QUEUED_WHEEL_OPS) {
+        // Bound runaway trackpad/touch backlog on slow SSH links while preserving latest direction
+        const firstWheelIdx = pendingOps.findIndex((op) => op.isWheel);
+        if (firstWheelIdx >= 0) {
+          pendingOps.splice(firstWheelIdx, 1);
+        } else {
+          break;
+        }
+      }
+      const chunk = wheelTicks.slice(idx, idx + cap);
+      pendingOps.push({
+        kind: 'input',
+        data: chunk.join(''),
+        isWheel: true,
+        wheelTicks: chunk.length,
+      });
+      idx += chunk.length;
+    }
+    return;
+  }
+
+  const tail = pendingOps[pendingOps.length - 1];
+  if (
+    tail &&
+    tail.kind === 'input' &&
+    !tail.isWheel &&
+    tail.data.length + clamped.length <= MAX_ATOMIC_PASTE_CHARS
+  ) {
+    tail.data += clamped;
+  } else {
+    pendingOps.push({ kind: 'input', data: clamped });
+  }
 }
 
 /**
@@ -101,13 +200,23 @@ export function registerPaneTermWs(
     let frameSeq = 0;
     let consecutiveErrors = 0;
     let followUpTimer: NodeJS.Timeout | null = null;
+    let fastPollTimer: NodeJS.Timeout | null = null;
+    let fastPollBurstToken = 0;
     let inputSeq = 0;
+
+    const cancelFastPollBurst = (): void => {
+      fastPollBurstToken += 1;
+      if (fastPollTimer !== null) {
+        clearTimeout(fastPollTimer);
+        fastPollTimer = null;
+      }
+    };
 
     const emitFrameIfChanged = (
       frameData: Awaited<ReturnType<typeof driver.capturePaneFrame>>,
       force = false
-    ): void => {
-      if (closed) return;
+    ): boolean => {
+      if (closed) return false;
       consecutiveErrors = 0;
 
       const historyHash = sha1(frameData.historyAnsi);
@@ -118,8 +227,11 @@ export function registerPaneTermWs(
       );
 
       if (!force && frameHash === lastFrameHash) {
-        return;
+        return false;
       }
+
+      // A new frame arrived — cancel any remaining fast-poll retry timers immediately
+      cancelFastPollBurst();
 
       const capturedAt = Date.now();
       const historyChanged = lastHistoryHash === null || historyHash !== lastHistoryHash;
@@ -155,11 +267,11 @@ export function registerPaneTermWs(
             frameSeq,
             capturedAt
           );
-          if (!delta) return;
+          if (!delta) return false;
           frameSeq = delta.seq;
           lastTermState = nextState;
           safeSend(socket, { type: 'frame_delta', delta });
-          return;
+          return true;
         }
 
         frameSeq += 1;
@@ -173,7 +285,7 @@ export function registerPaneTermWs(
             historyAnsi: frameData.historyAnsi,
           },
         });
-        return;
+        return true;
       }
 
       safeSend(socket, {
@@ -181,6 +293,7 @@ export function registerPaneTermWs(
         historyChanged,
         frame: fullFrame,
       });
+      return true;
     };
 
     // Ordered FIFO queue: adjacent Tier-1 raw inputs coalesce for low-latency bursts (e.g. wheel swipes),
@@ -232,11 +345,30 @@ export function registerPaneTermWs(
           }
 
           if (frameData) {
-            emitFrameIfChanged(frameData, false);
-            scheduleFollowUp(130);
+            const changed = emitFrameIfChanged(frameData, false);
+            if (pendingOps.length === 0) {
+              if (!changed) {
+                // Ink/React TUIs often repaint in 25–55ms; run a short adaptive capture burst
+                // that cancels early the moment frameHash changes.
+                scheduleAdaptiveFastPoll(
+                  driver.isLocal ? LOCAL_FAST_POLL_BURST_OFFSETS_MS : [SSH_FAST_POLL_FOLLOW_UP_MS]
+                );
+              } else {
+                scheduleFollowUp(130);
+              }
+            }
           } else {
-            void pollOnce(false);
-            scheduleFollowUp(110);
+            if (op.isWheel && pendingOps.length > 0) {
+              // Ensure continuous wheel bursts on non-capture drivers still stream intermediate frames
+              await pollOnce(false);
+            } else {
+              void pollOnce(false);
+              if (pendingOps.length === 0) {
+                scheduleAdaptiveFastPoll(
+                  driver.isLocal ? LOCAL_FAST_POLL_BURST_OFFSETS_MS : [SSH_FAST_POLL_FOLLOW_UP_MS]
+                );
+              }
+            }
           }
         }
       } catch (err) {
@@ -313,15 +445,47 @@ export function registerPaneTermWs(
       }
       followUpTimer = setTimeout(() => {
         followUpTimer = null;
-        if (!flushingInput && !paused) {
+        if (!paused && (!flushingInput || !driver.sendRawInputAndCapture)) {
           void pollOnce(false);
         }
       }, delayMs);
     };
 
+    const scheduleAdaptiveFastPoll = (offsetsMs: readonly number[]) => {
+      if (closed || paused || offsetsMs.length === 0) return;
+      cancelFastPollBurst();
+      const token = fastPollBurstToken;
+      const startedAt = Date.now();
+
+      const scheduleStep = (stepIdx: number) => {
+        if (closed || paused || token !== fastPollBurstToken || stepIdx >= offsetsMs.length) {
+          return;
+        }
+        const waitMs = Math.max(0, offsetsMs[stepIdx] - (Date.now() - startedAt));
+        fastPollTimer = setTimeout(() => {
+          fastPollTimer = null;
+          if (closed || paused || token !== fastPollBurstToken) return;
+          const proceed = () => {
+            if (!closed && !paused && token === fastPollBurstToken && stepIdx + 1 < offsetsMs.length) {
+              scheduleStep(stepIdx + 1);
+            }
+          };
+          // If a combined send+capture op is already running, let it emit/re-arm without double-capturing
+          if (flushingInput && driver.sendRawInputAndCapture) {
+            proceed();
+            return;
+          }
+          void pollOnce(false).finally(proceed);
+        }, waitMs);
+      };
+
+      scheduleStep(0);
+    };
+
     const pollIntervalMs = driver.isLocal ? 180 : 350;
     const timer = setInterval(() => {
-      if (flushingInput || paused) return;
+      if (paused) return;
+      if (flushingInput && driver.sendRawInputAndCapture) return;
       void pollOnce(false);
     }, pollIntervalMs);
 
@@ -329,6 +493,7 @@ export function registerPaneTermWs(
       if (closed) return;
       closed = true;
       clearInterval(timer);
+      cancelFastPollBurst();
       if (followUpTimer !== null) {
         clearTimeout(followUpTimer);
         followUpTimer = null;
@@ -370,17 +535,9 @@ export function registerPaneTermWs(
         } else if (msg.type === 'input' && typeof msg.data === 'string' && msg.data.length > 0) {
           const clamped = clampInputPayload(msg.data);
           // Inspect BEFORE coalescing so fast keystrokes (`y\r` + `y\r`) never get misclassified as paste,
-          // while bulk external/legacy `input` payloads still route atomically through paste-buffer.
-          if (shouldUseAtomicPaste(clamped)) {
-            pendingOps.push({ kind: 'paste', data: clamped });
-          } else {
-            const tail = pendingOps[pendingOps.length - 1];
-            if (tail && tail.kind === 'input' && tail.data.length + clamped.length <= MAX_ATOMIC_PASTE_CHARS) {
-              tail.data += clamped;
-            } else {
-              pendingOps.push({ kind: 'input', data: clamped });
-            }
-          }
+          // pure wheel bursts stay capped at <= 3 ticks per op for intermediate frames, and bulk legacy
+          // `input` payloads still route atomically through paste-buffer.
+          enqueuePaneTermInputOp(pendingOps, clamped);
           void flushPendingInput();
         }
       } catch {

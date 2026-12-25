@@ -151,19 +151,29 @@ function diffScreenLines(
     if (identical) return null;
   }
 
-  // Evaluate shift = 0 and small upward scroll shifts 1..min(12, prev.length - 1)
-  const maxShift = Math.min(12, Math.max(0, prev.length - 1));
+  // Evaluate shift = 0 and signed vertical shifts -12..+12:
+  // - shift > 0: content shifted up (scrolling down / new output appended at bottom)
+  // - shift < 0: content shifted down (scrolling up into older TUI history)
+  const maxPosShift = Math.min(12, Math.max(0, prev.length - 1));
+  const maxNegShift = Math.min(12, Math.max(0, prev.length > 0 ? next.length - 1 : 0));
+  const candidateShifts: number[] = [0];
+  const maxAbsShift = Math.max(maxPosShift, maxNegShift);
+  for (let d = 1; d <= maxAbsShift; d++) {
+    if (d <= maxPosShift) candidateShifts.push(d);
+    if (d <= maxNegShift) candidateShifts.push(-d);
+  }
+
   let bestShift = 0;
   let bestBytes = Number.POSITIVE_INFINITY;
   let bestPatches: Array<[number, string]> = [];
 
-  for (let shift = 0; shift <= maxShift; shift++) {
+  for (const shift of candidateShifts) {
     const patches: Array<[number, string]> = [];
-    let bytes = shift > 0 ? 16 : 0; // tiny cost bias favoring shift=0 on ties
+    let bytes = shift !== 0 ? 16 : 0; // tiny cost bias favoring shift=0 on ties
 
     for (let i = 0; i < next.length; i++) {
       const prevIdx = i + shift;
-      const prevLine = prevIdx < prev.length ? prev[prevIdx] : undefined;
+      const prevLine = prevIdx >= 0 && prevIdx < prev.length ? prev[prevIdx] : undefined;
       if (prevLine !== next[i]) {
         patches.push([i, next[i]]);
         bytes += next[i].length + 8;
@@ -261,7 +271,7 @@ export function computePaneTermDelta(
   };
   if (metaPatch) delta.meta = metaPatch;
   if (screenDiff) {
-    if (screenDiff.screenShift > 0) delta.screenShift = screenDiff.screenShift;
+    if (screenDiff.screenShift !== 0) delta.screenShift = screenDiff.screenShift;
     if (screenDiff.screenLineCount !== undefined) {
       delta.screenLineCount = screenDiff.screenLineCount;
     }
@@ -288,7 +298,7 @@ export function applyPaneTermDelta(
   let screenLines = prev.screenLines;
   const shift = delta.screenShift ?? 0;
   const hasScreenChange =
-    shift > 0 ||
+    shift !== 0 ||
     delta.screenLineCount !== undefined ||
     (delta.screenPatches !== undefined && delta.screenPatches.length > 0);
 
@@ -297,7 +307,7 @@ export function applyPaneTermDelta(
     const nextScreen = new Array<string>(nextLen);
     for (let i = 0; i < nextLen; i++) {
       const srcIdx = i + shift;
-      nextScreen[i] = srcIdx < prev.screenLines.length ? prev.screenLines[srcIdx] : '';
+      nextScreen[i] = srcIdx >= 0 && srcIdx < prev.screenLines.length ? prev.screenLines[srcIdx] : '';
     }
     if (delta.screenPatches) {
       for (const [idx, line] of delta.screenPatches) {

@@ -1,0 +1,1862 @@
+import {
+  adaptAnsiLineToCols,
+  adaptAnsiLinesToCols,
+  getCharDisplayWidth,
+  type VisualRowMapping,
+} from './terminal-reflow.js';
+
+export const DEFAULT_ALT_SCROLL_MAX_BODY_LINES = 400;
+export const DEFAULT_ALT_SCROLL_PREFETCH_THRESHOLD = 5;
+
+const ANSI_STRIP_RE =
+  /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9:;<=>?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
+
+const PURE_RULE_RE = /^[\s─━═┄┅┈┉\-_=~•·╭╮╰╯┌┐└┘┬┴┼├┤╔╗╚╝╦╩╬╠╣]+$/;
+const HORIZONTAL_DIVIDER_RE = /^\s*[╭┌╔]?[─━═\-]{6,}[╮┐╗]?\s*$/;
+const BOTTOM_BORDER_RE = /^\s*[╰└╚]?[─━═\-]{6,}[╯┘╝]?\s*$/;
+const PROMPT_LINE_RE = /^\s*(?:[│┃║|]\s*)?[❯›>➜λ](?:\s.*)?$/;
+const TUI_FOOTER_HINT_RE =
+  /(?:--\s*(?:INSERT(?:\s*\([^)]*\))?|NORMAL|VISUAL(?:\s+(?:LINE|BLOCK))?|V-LINE|V-BLOCK|(?:V-)?REPLACE|SELECT|COMMAND)\s*--|^\s*(?:INSERT|NORMAL|VISUAL|REPLACE)\s*[│|]|\?\s+for\s+shortcuts|esc(?:ape)?\s+to\s+(?:interrupt|cancel)|shift\+tab\s+to\s+cycle|ctrl\+[a-z]\s+to\b)/i;
+
+const RIGHT_SCROLLBAR_RE = /[█▓▒░│┃║▎▍▌▋▊▉▐╽╿╷╵]+\s*$/;
+const TABLE_CANDIDATE_RE = /[│┃║┌┬┐├┼┤└┴┘╭╮╰╯╔╦╗╠╬╣╚╩╝]/;
+
+export type AltScrollChromeMode = 'auto' | 'pinned' | 'inline';
+
+export interface AltScrollFrameInput {
+  /** Pane identifier; switching paneKey resets cached history cleanly. */
+  paneKey?: string;
+  /** Raw pane width in columns. Changing width resets cached history. */
+  width: number;
+  /** Raw pane height in rows. Changing height resets cached history. */
+  height: number;
+  /** Raw ANSI lines of the current screen frame. */
+  lines: readonly string[];
+  /** 0-indexed logical cursor column in the raw frame. */
+  cursorX: number;
+  /** 0-indexed logical cursor row in the raw frame. */
+  cursorY: number;
+  /** Whether the cursor is visible in the raw frame. Defaults to true. */
+  cursorVisible?: boolean;
+  /** Whether the pane is currently in alternate screen mode; false resets the stitcher. */
+  alternateOn: boolean;
+}
+
+export interface AltScrollBodyLine {
+  readonly id: number;
+  raw: string;
+  norm: string;
+}
+
+export type AltScrollIngestOutcome =
+  | 'init'
+  | 'reset'
+  | 'noop'
+  | 'updated'
+  | 'scrolled_up'
+  | 'scrolled_down';
+
+export interface AltScrollIngestResult {
+  outcome: AltScrollIngestOutcome;
+  /**
+   * Signed shift detected in the body region:
+   * - `> 0`: content moved down on screen (user scrolled UP into older history).
+   * - `< 0`: content moved up on screen (user scrolled DOWN or new output streamed at bottom).
+   * - `0`: no shift (in-place update, chrome-only update, init, or reset).
+   */
+  shift: number;
+  prependedLines: number;
+  appendedLines: number;
+  remoteScrolledUp: boolean;
+  hasUnseenOutput: boolean;
+  bodyLineCount: number;
+  remoteWindowStart: number;
+  remoteBodyHeight: number;
+}
+
+export interface AltScrollViewportOptions {
+  /** Exact number of visible rows in the xterm.js viewport. */
+  viewportRows: number;
+  /**
+   * Optional wrap column width when viewport cols < frame width.
+   * Pass `null` or `undefined` when no client-side wrapping is active.
+   */
+  wrapCols?: number | null;
+  /**
+   * Chrome layout strategy:
+   * - `'pinned'`: pins `topChrome` at top and `bottomChrome` at bottom; scrolls body in middle.
+   * - `'inline'`: attaches `topChrome` before body and `bottomChrome` once at tail of body.
+   * - `'auto'` (default): uses `'pinned'` when `bottomChrome` uses <= 30% of `viewportRows`
+   *   and leaves at least 4 body rows; otherwise `'inline'`.
+   */
+  chromeMode?: AltScrollChromeMode;
+  /**
+   * Optional explicit visual scroll offset from the bottom (`0` = bottom).
+   * When omitted, uses the stitcher's internal `lineId`-anchored scroll position.
+   */
+  bottomOffsetRows?: number;
+  /**
+   * Number of visual rows from the top/bottom cached edge that triggers proactive edge prefetch.
+   * Defaults to stitcher's `prefetchThresholdRows` (5, recommended 4..6).
+   */
+  prefetchThresholdRows?: number;
+}
+
+export interface AltScrollEdgePrefetch {
+  rowsAboveViewport: number;
+  rowsBelowViewport: number;
+  nearTopEdge: boolean;
+  /** True when within bottom prefetch threshold AND `remoteScrolledUp` is true. */
+  nearBottomEdge: boolean;
+  /** True when within bottom prefetch threshold regardless of `remoteScrolledUp`. */
+  withinBottomThreshold: boolean;
+  recommendedDirection: 'up' | 'down' | null;
+}
+
+export interface AltScrollRemoteBodyRowRange {
+  startRow0: number;
+  endRow0: number;
+  /** 1-indexed first row of scrollable body (safe for SGR mouse coordinates). */
+  startRow1: number;
+  /** 1-indexed last row of scrollable body (safe for SGR mouse coordinates). */
+  endRow1: number;
+  /** 1-indexed middle row of scrollable body (ideal target for SGR wheel sequences). */
+  midRow1: number;
+}
+
+export interface AltScrollViewportResult {
+  lines: string[];
+  visualRowMap: VisualRowMapping[];
+  cursorViewportRow: number;
+  cursorViewportCol: number;
+  cursorInViewport: boolean;
+  cursorVisible: boolean;
+  totalScrollableRows: number;
+  scrollableViewportRows: number;
+  topVisualRow: number;
+  maxTopVisualRow: number;
+  bottomOffsetRows: number;
+  isAtLocalBottom: boolean;
+  /** True only when BOTH local viewport AND remote TUI are anchored at the live bottom. */
+  isAtLiveBottom: boolean;
+  remoteScrolledUp: boolean;
+  hasUnseenOutput: boolean;
+  effectiveChromeMode: 'pinned' | 'inline';
+  topChromeRows: number;
+  bottomChromeRows: number;
+  edgePrefetch: AltScrollEdgePrefetch;
+  remoteBodyRowRange: AltScrollRemoteBodyRowRange;
+}
+
+export interface AltScrollStepResult {
+  /** Signed visual rows actually scrolled locally (+ = up, - = down). */
+  consumedRows: number;
+  /** Signed leftover visual rows past the local boundary (`consumedRows + remainingRows === deltaRows`). */
+  remainingRows: number;
+  viewport: AltScrollViewportResult;
+}
+
+export interface AltScrollAnchor {
+  lineId: number;
+  subRow: number;
+}
+
+export interface AltScrollStitcherOptions {
+  /** Maximum logical body lines retained in the ring buffer (default 400). */
+  maxBodyLines?: number;
+  /** Default visual-row threshold for edge prefetch detection (default 5). */
+  prefetchThresholdRows?: number;
+}
+
+export interface AltScrollStitcherSnapshot {
+  initialized: boolean;
+  paneKey: string | null;
+  width: number;
+  height: number;
+  topChrome: string[];
+  bodyLines: Array<{ id: number; raw: string }>;
+  bottomChrome: string[];
+  remoteWindowStart: number;
+  remoteBodyHeight: number;
+  evictedNewerCount: number;
+  remoteScrolledUp: boolean;
+  isPinnedToBottom: boolean;
+  hasUnseenOutput: boolean;
+  anchor: AltScrollAnchor | null;
+}
+
+interface WrappedSingleCacheEntry {
+  cols: number;
+  raw: string;
+  lines: string[];
+  rowOffsets: number[];
+}
+
+interface WrappedTableCacheEntry {
+  cols: number;
+  lines: string[];
+  visualRowMap: VisualRowMapping[];
+}
+
+interface VisualUnit {
+  lineId: number;
+  subRow: number;
+  text: string;
+  mapping: VisualRowMapping;
+  sourceKind: 'top' | 'body' | 'bottom';
+  sourceIdx: number;
+}
+
+interface ShiftAlignmentMatch {
+  shift: number;
+  score: number;
+  matchedCount: number;
+  matchedNonBlank: number;
+  /** Matched span [mStart..mEnd] in `next` coordinates. */
+  mStart: number;
+  mEnd: number;
+  bodyTop: number;
+  bodyBottom: number;
+}
+
+function stripAnsiPlain(text: string): string {
+  if (!text) return '';
+  return text.replace(ANSI_STRIP_RE, '');
+}
+
+function measurePlainDisplayWidth(plain: string): number {
+  let width = 0;
+  for (const ch of plain) {
+    const cp = ch.codePointAt(0);
+    if (cp !== undefined) {
+      width += getCharDisplayWidth(cp);
+    }
+  }
+  return width;
+}
+
+/**
+ * Strips ANSI escapes and masks right-edge TUI scrollbar tracks/thumbs so
+ * consecutive scrolled frames align cleanly even as the scrollbar moves.
+ */
+export function normalizeAltScrollLineForMatch(line: string, paneWidth?: number): string {
+  if (!line) return '';
+  let plain = stripAnsiPlain(line).replace(/\r/g, '');
+  if (!plain) return '';
+
+  const sbMatch = plain.match(RIGHT_SCROLLBAR_RE);
+  if (sbMatch && sbMatch.index !== undefined) {
+    const rightWidth = measurePlainDisplayWidth(plain.trimEnd());
+    const prefix = plain.slice(0, sbMatch.index);
+    const hasWideGapBeforeGlyph = /\s{2,}$/.test(prefix);
+    const nearRightEdge =
+      typeof paneWidth === 'number' && paneWidth >= 20 && rightWidth >= paneWidth - 2;
+    if (nearRightEdge || (hasWideGapBeforeGlyph && rightWidth >= 20)) {
+      plain = prefix;
+    }
+  }
+
+  return plain.trimEnd();
+}
+
+function isHorizontalDivider(normLine: string): boolean {
+  return HORIZONTAL_DIVIDER_RE.test(normLine) || BOTTOM_BORDER_RE.test(normLine);
+}
+
+function isPureRuleOrBorder(normLine: string): boolean {
+  const trimmed = normLine.trim();
+  return trimmed.length > 0 && PURE_RULE_RE.test(trimmed);
+}
+
+/**
+ * Heuristic detector for fixed TUI top/bottom chrome (e.g. `─` divider + `>` input prompt +
+ * `-- INSERT --` / `? for shortcuts` status footer) on a single frame.
+ */
+export function detectAltScreenChromeBounds(
+  rawLines: readonly string[],
+  cursorY: number,
+  paneWidth?: number
+): { topChromeCount: number; bottomChromeStart: number } {
+  const H = rawLines.length;
+  if (H < 6) {
+    return { topChromeCount: 0, bottomChromeStart: H };
+  }
+
+  const norm = rawLines.map((l) => normalizeAltScrollLineForMatch(l, paneWidth));
+
+  // Scan bottom region (at most 40% of screen height, capped at 12 rows)
+  const maxBottomRows = Math.min(12, Math.floor(H * 0.4));
+  const searchMin = Math.max(2, H - maxBottomRows);
+
+  // Ignore trailing purely empty rows when inspecting footer structure
+  let lastVisible = H - 1;
+  while (lastVisible > searchMin && norm[lastVisible].trim().length === 0) {
+    lastVisible -= 1;
+  }
+
+  let bottomChromeStart = H;
+
+  // 1. Check for a TUI prompt/input box in the bottom region
+  let promptRow = -1;
+  for (let r = lastVisible; r >= searchMin; r--) {
+    if (PROMPT_LINE_RE.test(norm[r])) {
+      promptRow = r;
+      break;
+    }
+  }
+
+  // Also check if cursor sits directly inside a bottom divider-enclosed input box
+  if (promptRow < 0 && cursorY >= searchMin && cursorY <= lastVisible) {
+    let hasDividerAbove = false;
+    for (let r = cursorY - 1; r >= Math.max(1, searchMin - 2); r--) {
+      if (isHorizontalDivider(norm[r])) {
+        hasDividerAbove = true;
+        break;
+      }
+      if (norm[r].trim().length > 0 && !/^\s*[│┃║|]/.test(norm[r])) {
+        break;
+      }
+    }
+    let hasFooterOrDividerBelow = false;
+    for (let r = cursorY + 1; r <= lastVisible; r++) {
+      if (isHorizontalDivider(norm[r]) || TUI_FOOTER_HINT_RE.test(norm[r])) {
+        hasFooterOrDividerBelow = true;
+        break;
+      }
+    }
+    if (hasDividerAbove && hasFooterOrDividerBelow) {
+      promptRow = cursorY;
+    }
+  }
+
+  if (promptRow >= searchMin) {
+    // Require confirmation that this prompt belongs to a TUI composer (divider above/below,
+    // footer hint below, or cursor sitting at/below the prompt) so normal prose starting with `>`
+    // (e.g. Markdown blockquote near bottom) is never misclassified as fixed input chrome.
+    let dividerAbove = -1;
+    for (let r = promptRow - 1; r >= Math.max(1, promptRow - 4); r--) {
+      if (isHorizontalDivider(norm[r])) {
+        dividerAbove = r;
+        break;
+      }
+      // Allow multi-line wrapped input or empty spacing inside box, but stop on unrelated body prose
+      const trimmed = norm[r].trim();
+      if (trimmed.length > 0 && !/^[│┃║|]/.test(trimmed) && r < promptRow - 1) {
+        break;
+      }
+    }
+
+    let hasConfirmBelow = cursorY >= promptRow && cursorY <= lastVisible;
+    for (let r = promptRow + 1; r <= lastVisible && !hasConfirmBelow; r++) {
+      if (isHorizontalDivider(norm[r]) || TUI_FOOTER_HINT_RE.test(norm[r])) {
+        hasConfirmBelow = true;
+      }
+    }
+
+    if (dividerAbove >= 1 && (hasConfirmBelow || cursorY >= dividerAbove)) {
+      bottomChromeStart = dividerAbove;
+    } else if (hasConfirmBelow) {
+      bottomChromeStart = promptRow;
+    }
+  }
+
+  // 2. Fallback: standalone status/mode footer bar at the bottom (e.g. divider + `-- INSERT --` / `? for shortcuts`)
+  if (bottomChromeStart === H && lastVisible >= searchMin) {
+    let footerTop = H;
+    for (let r = lastVisible; r >= Math.max(searchMin, lastVisible - 3); r--) {
+      const text = norm[r].trim();
+      if (!text) continue;
+      if (TUI_FOOTER_HINT_RE.test(text)) {
+        footerTop = r;
+        continue;
+      }
+      if (footerTop < H && isHorizontalDivider(norm[r])) {
+        footerTop = r;
+        break;
+      }
+      break;
+    }
+    if (footerTop < H) {
+      bottomChromeStart = footerTop;
+    }
+  }
+
+  // Keep at least 3 body rows
+  if (bottomChromeStart < 3) {
+    bottomChromeStart = H;
+  }
+
+  return { topChromeCount: 0, bottomChromeStart };
+}
+
+function buildLineWeights(
+  normPrev: readonly string[],
+  normNext: readonly string[],
+  prevLimit: number,
+  nextLimit: number
+): { prevFreq: Map<string, number>; nextFreq: Map<string, number> } {
+  const prevFreq = new Map<string, number>();
+  const nextFreq = new Map<string, number>();
+  for (let i = 0; i < prevLimit; i++) {
+    const k = normPrev[i];
+    prevFreq.set(k, (prevFreq.get(k) ?? 0) + 1);
+  }
+  for (let i = 0; i < nextLimit; i++) {
+    const k = normNext[i];
+    nextFreq.set(k, (nextFreq.get(k) ?? 0) + 1);
+  }
+  return { prevFreq, nextFreq };
+}
+
+function scoreMatchedLine(
+  normLine: string,
+  prevFreq: Map<string, number>,
+  nextFreq: Map<string, number>
+): number {
+  const trimmed = normLine.trim();
+  if (trimmed.length === 0) return 0.1;
+  if (isPureRuleOrBorder(trimmed)) return 0.25;
+  if (trimmed.length < 4) return 0.5;
+  const pf = prevFreq.get(normLine) ?? 1;
+  const nf = nextFreq.get(normLine) ?? 1;
+  return pf === 1 && nf === 1 ? 2.0 : 1.0;
+}
+
+function findBestBodyShiftAlignment(
+  normPrev: readonly string[],
+  normNext: readonly string[],
+  prevSearchStart: number,
+  prevSearchEnd: number,
+  nextSearchStart: number,
+  nextSearchEnd: number
+): { best: ShiftAlignmentMatch | null; zeroScore: number; zeroMatchedNonBlank: number } {
+  const prevLen = Math.max(0, prevSearchEnd - prevSearchStart);
+  const nextLen = Math.max(0, nextSearchEnd - nextSearchStart);
+  const minLen = Math.min(prevLen, nextLen);
+  if (minLen < 3) {
+    return { best: null, zeroScore: 0, zeroMatchedNonBlank: 0 };
+  }
+
+  const prevSlice = normPrev.slice(prevSearchStart, prevSearchEnd);
+  const nextSlice = normNext.slice(nextSearchStart, nextSearchEnd);
+  const { prevFreq, nextFreq } = buildLineWeights(prevSlice, nextSlice, prevLen, nextLen);
+
+  // Compute shift = 0 baseline score in the search window
+  let zeroScore = 0;
+  let zeroMatchedNonBlank = 0;
+  for (let i = 0; i < minLen; i++) {
+    if (prevSlice[i] === nextSlice[i]) {
+      zeroScore += scoreMatchedLine(nextSlice[i], prevFreq, nextFreq);
+      if (nextSlice[i].trim().length > 0) zeroMatchedNonBlank += 1;
+    }
+  }
+
+  const maxShift = Math.max(1, minLen - 2);
+  const minRunRows = minLen >= 6 ? 3 : 2;
+  const minRunScore = minLen >= 6 ? 4.0 : 2.5;
+
+  let best: ShiftAlignmentMatch | null = null;
+
+  for (let absD = 1; absD <= maxShift; absD++) {
+    for (const sign of [1, -1] as const) {
+      const d = absD * sign;
+      // In relative coordinates inside the search window:
+      // pair is (prevSlice[i - d], nextSlice[i])
+      const iStart = Math.max(0, d);
+      const iEnd = Math.min(nextLen - 1, prevLen - 1 + d);
+      if (iEnd - iStart + 1 < minRunRows) continue;
+
+      // Collect contiguous matched runs at shift `d`
+      interface MatchRun {
+        start: number;
+        end: number;
+        score: number;
+        count: number;
+        nonBlank: number;
+      }
+      const runs: MatchRun[] = [];
+      let curStart = -1;
+      let curScore = 0;
+      let curCount = 0;
+      let curNonBlank = 0;
+
+      for (let i = iStart; i <= iEnd; i++) {
+        const pIdx = i - d;
+        const matched = prevSlice[pIdx] === nextSlice[i];
+        if (matched) {
+          if (curStart < 0) {
+            curStart = i;
+            curScore = 0;
+            curCount = 0;
+            curNonBlank = 0;
+          }
+          curScore += scoreMatchedLine(nextSlice[i], prevFreq, nextFreq);
+          curCount += 1;
+          if (nextSlice[i].trim().length > 0) curNonBlank += 1;
+        } else if (curStart >= 0) {
+          runs.push({
+            start: curStart,
+            end: i - 1,
+            score: curScore,
+            count: curCount,
+            nonBlank: curNonBlank,
+          });
+          curStart = -1;
+        }
+      }
+      if (curStart >= 0) {
+        runs.push({
+          start: curStart,
+          end: iEnd,
+          score: curScore,
+          count: curCount,
+          nonBlank: curNonBlank,
+        });
+      }
+
+      if (runs.length === 0) continue;
+
+      // Merge adjacent runs at the SAME shift `d` separated by a single transient/spinner row
+      // when both flanks carry real information weight.
+      const mergedRuns: MatchRun[] = [runs[0]];
+      for (let r = 1; r < runs.length; r++) {
+        const prevRun = mergedRuns[mergedRuns.length - 1];
+        const nextRun = runs[r];
+        const gap = nextRun.start - prevRun.end - 1;
+        if (gap === 1 && prevRun.score >= 2.5 && nextRun.score >= 2.5) {
+          prevRun.end = nextRun.end;
+          prevRun.score += nextRun.score;
+          prevRun.count += nextRun.count;
+          prevRun.nonBlank += nextRun.nonBlank;
+        } else {
+          mergedRuns.push(nextRun);
+        }
+      }
+
+      for (const run of mergedRuns) {
+        if (run.count < minRunRows || run.score < minRunScore || run.nonBlank < 1) {
+          continue;
+        }
+
+        // Trim leading/trailing rows that are stationary (unchanged at same absolute row)
+        // AND pure blank/rule/chrome lines so fixed headers/footers never leak into the shifted run.
+        let rStart = run.start;
+        let rEnd = run.end;
+        let rScore = run.score;
+        let rCount = run.count;
+        let rNonBlank = run.nonBlank;
+
+        while (rStart <= rEnd) {
+          const absNext = nextSearchStart + rStart;
+          const absPrev = prevSearchStart + rStart;
+          const isStationary =
+            absPrev < normPrev.length &&
+            absNext < normNext.length &&
+            normPrev[absPrev] === normNext[absNext];
+          const text = nextSlice[rStart].trim();
+          if (isStationary && (text.length === 0 || isPureRuleOrBorder(text))) {
+            rScore -= scoreMatchedLine(nextSlice[rStart], prevFreq, nextFreq);
+            rCount -= 1;
+            if (text.length > 0) rNonBlank -= 1;
+            rStart += 1;
+          } else {
+            break;
+          }
+        }
+
+        while (rEnd >= rStart) {
+          const absNext = nextSearchStart + rEnd;
+          const absPrev = prevSearchStart + rEnd;
+          const isStationary =
+            absPrev < normPrev.length &&
+            absNext < normNext.length &&
+            normPrev[absPrev] === normNext[absNext];
+          const text = nextSlice[rEnd].trim();
+          if (isStationary && (text.length === 0 || isPureRuleOrBorder(text))) {
+            rScore -= scoreMatchedLine(nextSlice[rEnd], prevFreq, nextFreq);
+            rCount -= 1;
+            if (text.length > 0) rNonBlank -= 1;
+            rEnd -= 1;
+          } else {
+            break;
+          }
+        }
+
+        if (rCount < minRunRows || rScore < minRunScore || rNonBlank < 1) {
+          continue;
+        }
+
+        // Require at least 2 matched non-blank lines unless the frame itself is tiny
+        if (minLen >= 6 && rNonBlank < 2 && rScore < 6.0) {
+          continue;
+        }
+
+        const absMStart = nextSearchStart + rStart;
+        const absMEnd = nextSearchStart + rEnd;
+        const bodyTop = d > 0 ? Math.max(nextSearchStart, absMStart - d) : absMStart;
+        const bodyBottom =
+          d > 0 ? absMEnd : Math.min(nextSearchEnd - 1, absMEnd + -d);
+
+        const candidate: ShiftAlignmentMatch = {
+          shift: d,
+          score: rScore,
+          matchedCount: rCount,
+          matchedNonBlank: rNonBlank,
+          mStart: absMStart,
+          mEnd: absMEnd,
+          bodyTop,
+          bodyBottom,
+        };
+
+        if (
+          !best ||
+          candidate.score > best.score + 0.01 ||
+          (Math.abs(candidate.score - best.score) <= 0.01 &&
+            (Math.abs(candidate.shift) < Math.abs(best.shift) ||
+              (Math.abs(candidate.shift) === Math.abs(best.shift) &&
+                candidate.matchedCount > best.matchedCount)))
+        ) {
+          best = candidate;
+        }
+      }
+    }
+  }
+
+  // Must decisively beat the stationary (d === 0) alignment so small accidental repetitions
+  // inside a non-scrolling frame never trigger a false shift.
+  if (best && best.score <= zeroScore + 1.0) {
+    return { best: null, zeroScore, zeroMatchedNonBlank };
+  }
+
+  return { best, zeroScore, zeroMatchedNonBlank };
+}
+
+/**
+ * Pure helper computing edge-prefetch flags from remaining rows above/below the viewport.
+ */
+export function computeAltScrollEdgePrefetch(
+  rowsAboveViewport: number,
+  rowsBelowViewport: number,
+  remoteScrolledUp: boolean,
+  thresholdRows: number = DEFAULT_ALT_SCROLL_PREFETCH_THRESHOLD,
+  scrollDir: 'up' | 'down' | null = null
+): AltScrollEdgePrefetch {
+  const safeAbove = Math.max(0, Math.floor(rowsAboveViewport));
+  const safeBelow = Math.max(0, Math.floor(rowsBelowViewport));
+  const threshold = Math.max(0, Math.floor(thresholdRows));
+
+  const nearTopEdge = safeAbove <= threshold;
+  const withinBottomThreshold = safeBelow <= threshold;
+  const nearBottomEdge = withinBottomThreshold && remoteScrolledUp;
+
+  let recommendedDirection: 'up' | 'down' | null = null;
+  if (scrollDir === 'up') {
+    recommendedDirection = nearTopEdge ? 'up' : null;
+  } else if (scrollDir === 'down') {
+    recommendedDirection = nearBottomEdge ? 'down' : null;
+  } else if (nearTopEdge && !nearBottomEdge) {
+    recommendedDirection = 'up';
+  } else if (nearBottomEdge && !nearTopEdge) {
+    recommendedDirection = 'down';
+  } else if (nearTopEdge && nearBottomEdge) {
+    recommendedDirection = safeAbove <= safeBelow ? 'up' : 'down';
+  }
+
+  return {
+    rowsAboveViewport: safeAbove,
+    rowsBelowViewport: safeBelow,
+    nearTopEdge,
+    nearBottomEdge,
+    withinBottomThreshold,
+    recommendedDirection,
+  };
+}
+
+/**
+ * Pure directional helper for deciding whether a scroll gesture approaching a cached
+ * top/bottom edge should fire a proactive remote wheel prefetch.
+ */
+export function getEdgePrefetchDirection(
+  viewport: Pick<AltScrollViewportResult, 'edgePrefetch' | 'remoteScrolledUp'>,
+  scrollDir: 'up' | 'down',
+  thresholdRows?: number
+): 'up' | 'down' | null {
+  if (thresholdRows !== undefined) {
+    const recomputed = computeAltScrollEdgePrefetch(
+      viewport.edgePrefetch.rowsAboveViewport,
+      viewport.edgePrefetch.rowsBelowViewport,
+      viewport.remoteScrolledUp,
+      thresholdRows,
+      scrollDir
+    );
+    return recomputed.recommendedDirection;
+  }
+  if (scrollDir === 'up') {
+    return viewport.edgePrefetch.nearTopEdge ? 'up' : null;
+  }
+  return viewport.edgePrefetch.nearBottomEdge ? 'down' : null;
+}
+
+/**
+ * Stateful, pure alt-screen scrollback stitcher for interactive TUIs (`agy`, `claude`, `codex`, etc.).
+ *
+ * Separates fixed `topChrome` / `bottomChrome` from the scrollable `body`, stitches consecutive
+ * scrolled frames into a bounded logical ring buffer (~400 lines) with monotonic `lineId`s,
+ * anchors viewport scroll position by `(lineId, subRow)` so prepends/streams/rewraps never jump,
+ * memoizes per-`(lineId, wrapCols)` ANSI reflow, and exposes exact `visualRowMap`, cursor geometry,
+ * `remoteScrolledUp` tracking, and edge-prefetch signals.
+ */
+export class AltScrollStitcher {
+  private readonly maxBodyLines: number;
+  private readonly defaultPrefetchThreshold: number;
+
+  private initialized = false;
+  private paneKey: string | null = null;
+  private width = 0;
+  private height = 0;
+  private cursorX = 0;
+  private cursorY = 0;
+  private cursorVisible = true;
+
+  private prevRawLines: string[] = [];
+  private prevNormLines: string[] = [];
+  private prevBodyTop = 0;
+  private prevBodyBottom = -1;
+  private hasEmpiricalChrome = false;
+
+  private topChrome: string[] = [];
+  private body: AltScrollBodyLine[] = [];
+  private bottomChrome: string[] = [];
+
+  /** Start index inside `this.body` corresponding to the remote TUI's live body window. */
+  private remoteWindowStart = 0;
+  /** Number of logical rows in the remote TUI's current body window. */
+  private remoteBodyHeight = 0;
+  /** Count of newer tail lines evicted when scrolling up past `maxBodyLines`. */
+  private evictedNewerCount = 0;
+
+  private nextLineId = 1;
+  private isPinnedToBottom = true;
+  private anchor: AltScrollAnchor | null = null;
+  private unseenOutput = false;
+
+  private readonly singleLineWrapCache = new Map<number, WrappedSingleCacheEntry>();
+  private readonly tableBlockWrapCache = new Map<string, WrappedTableCacheEntry>();
+
+  constructor(options?: AltScrollStitcherOptions) {
+    this.maxBodyLines = Math.max(
+      40,
+      Math.floor(options?.maxBodyLines ?? DEFAULT_ALT_SCROLL_MAX_BODY_LINES)
+    );
+    this.defaultPrefetchThreshold = Math.max(
+      0,
+      Math.floor(options?.prefetchThresholdRows ?? DEFAULT_ALT_SCROLL_PREFETCH_THRESHOLD)
+    );
+  }
+
+  public reset(): void {
+    this.initialized = false;
+    this.paneKey = null;
+    this.width = 0;
+    this.height = 0;
+    this.cursorX = 0;
+    this.cursorY = 0;
+    this.cursorVisible = true;
+    this.prevRawLines = [];
+    this.prevNormLines = [];
+    this.prevBodyTop = 0;
+    this.prevBodyBottom = -1;
+    this.hasEmpiricalChrome = false;
+    this.topChrome = [];
+    this.body = [];
+    this.bottomChrome = [];
+    this.remoteWindowStart = 0;
+    this.remoteBodyHeight = 0;
+    this.evictedNewerCount = 0;
+    this.isPinnedToBottom = true;
+    this.anchor = null;
+    this.unseenOutput = false;
+    this.singleLineWrapCache.clear();
+    this.tableBlockWrapCache.clear();
+  }
+
+  private allocBodyLine(raw: string, norm?: string): AltScrollBodyLine {
+    const id = this.nextLineId++;
+    return {
+      id,
+      raw,
+      norm: norm ?? normalizeAltScrollLineForMatch(raw, this.width),
+    };
+  }
+
+  private evictLineCache(id: number): void {
+    this.singleLineWrapCache.delete(id);
+  }
+
+  private initFromFrame(frame: AltScrollFrameInput, outcome: 'init' | 'reset'): AltScrollIngestResult {
+    this.reset();
+    this.initialized = true;
+    this.paneKey = frame.paneKey ?? null;
+    this.width = frame.width;
+    this.height = frame.height;
+    this.cursorX = Math.max(0, frame.cursorX);
+    this.cursorY = Math.max(0, frame.cursorY);
+    this.cursorVisible = frame.cursorVisible ?? true;
+
+    const rawLines = [...frame.lines];
+    const normLines = rawLines.map((l) => normalizeAltScrollLineForMatch(l, frame.width));
+    const bounds = detectAltScreenChromeBounds(rawLines, this.cursorY, frame.width);
+
+    this.topChrome = rawLines.slice(0, bounds.topChromeCount);
+    const bodyRaw = rawLines.slice(bounds.topChromeCount, bounds.bottomChromeStart);
+    this.bottomChrome = rawLines.slice(bounds.bottomChromeStart);
+
+    this.body = bodyRaw.map((raw, idx) =>
+      this.allocBodyLine(raw, normLines[bounds.topChromeCount + idx])
+    );
+    this.prevRawLines = rawLines;
+    this.prevNormLines = normLines;
+    this.prevBodyTop = bounds.topChromeCount;
+    this.prevBodyBottom = bounds.bottomChromeStart - 1;
+    this.remoteWindowStart = 0;
+    this.remoteBodyHeight = this.body.length;
+    this.evictedNewerCount = 0;
+    this.isPinnedToBottom = true;
+    this.anchor = null;
+    this.unseenOutput = false;
+
+    return {
+      outcome,
+      shift: 0,
+      prependedLines: 0,
+      appendedLines: 0,
+      remoteScrolledUp: false,
+      hasUnseenOutput: false,
+      bodyLineCount: this.body.length,
+      remoteWindowStart: this.remoteWindowStart,
+      remoteBodyHeight: this.remoteBodyHeight,
+    };
+  }
+
+  public getLinesBelowRemoteWindow(): number {
+    const remoteEnd = this.remoteWindowStart + this.remoteBodyHeight;
+    return Math.max(0, this.body.length - remoteEnd);
+  }
+
+  public isRemoteScrolledUp(): boolean {
+    return this.getLinesBelowRemoteWindow() > 0 || this.evictedNewerCount > 0;
+  }
+
+  public isAtLocalBottom(): boolean {
+    return this.isPinnedToBottom;
+  }
+
+  public isAtLiveBottom(): boolean {
+    return this.isPinnedToBottom && !this.isRemoteScrolledUp();
+  }
+
+  public hasUnseenOutput(): boolean {
+    return this.unseenOutput;
+  }
+
+  public getBodyLineCount(): number {
+    return this.body.length;
+  }
+
+  public getRemoteBodyRowRange(): AltScrollRemoteBodyRowRange {
+    const totalRows = Math.max(
+      1,
+      this.prevRawLines.length || this.height || this.topChrome.length + this.remoteBodyHeight + this.bottomChrome.length
+    );
+    const startRow0 = Math.max(0, Math.min(totalRows - 1, this.topChrome.length));
+    const bodyLen = Math.max(1, this.remoteBodyHeight || totalRows - startRow0 - this.bottomChrome.length);
+    const endRow0 = Math.max(startRow0, Math.min(totalRows - 1, startRow0 + bodyLen - 1));
+    const midRow0 = Math.floor((startRow0 + endRow0) / 2);
+    return {
+      startRow0,
+      endRow0,
+      startRow1: startRow0 + 1,
+      endRow1: endRow0 + 1,
+      midRow1: midRow0 + 1,
+    };
+  }
+
+  public scrollToBottom(): void {
+    this.isPinnedToBottom = true;
+    this.anchor = null;
+    this.unseenOutput = false;
+  }
+
+  /**
+   * Called by the frontend once it confirms the remote TUI has returned to live bottom
+   * (e.g., after completing a Scroll-to-Bottom sync or pressing End/sending input).
+   */
+  public markRemoteAtBottom(): void {
+    this.evictedNewerCount = 0;
+    const remoteEnd = this.remoteWindowStart + this.remoteBodyHeight;
+    if (remoteEnd < this.body.length) {
+      const removed = this.body.splice(remoteEnd);
+      for (const line of removed) this.evictLineCache(line.id);
+    }
+  }
+
+  public getSnapshot(): AltScrollStitcherSnapshot {
+    return {
+      initialized: this.initialized,
+      paneKey: this.paneKey,
+      width: this.width,
+      height: this.height,
+      topChrome: [...this.topChrome],
+      bodyLines: this.body.map((b) => ({ id: b.id, raw: b.raw })),
+      bottomChrome: [...this.bottomChrome],
+      remoteWindowStart: this.remoteWindowStart,
+      remoteBodyHeight: this.remoteBodyHeight,
+      evictedNewerCount: this.evictedNewerCount,
+      remoteScrolledUp: this.isRemoteScrolledUp(),
+      isPinnedToBottom: this.isPinnedToBottom,
+      hasUnseenOutput: this.unseenOutput,
+      anchor: this.anchor ? { ...this.anchor } : null,
+    };
+  }
+
+  /**
+   * Ingests the next raw alt-screen frame, detecting fixed chrome vs scrolling body
+   * and stitching any newly revealed older/newer lines into the bounded ring buffer.
+   */
+  public ingestFrame(frame: AltScrollFrameInput): AltScrollIngestResult {
+    if (!frame.alternateOn) {
+      const wasInit = this.initialized;
+      this.reset();
+      return {
+        outcome: wasInit ? 'reset' : 'noop',
+        shift: 0,
+        prependedLines: 0,
+        appendedLines: 0,
+        remoteScrolledUp: false,
+        hasUnseenOutput: false,
+        bodyLineCount: 0,
+        remoteWindowStart: 0,
+        remoteBodyHeight: 0,
+      };
+    }
+
+    const incomingPaneKey = frame.paneKey ?? null;
+    if (!this.initialized) {
+      return this.initFromFrame(frame, 'init');
+    }
+
+    if (
+      incomingPaneKey !== this.paneKey ||
+      frame.width !== this.width ||
+      frame.height !== this.height
+    ) {
+      return this.initFromFrame(frame, 'reset');
+    }
+
+    const nextRaw = [...frame.lines];
+    const nextNorm = nextRaw.map((l) => normalizeAltScrollLineForMatch(l, frame.width));
+    const nextCursorX = Math.max(0, frame.cursorX);
+    const nextCursorY = Math.max(0, frame.cursorY);
+    const nextCursorVisible = frame.cursorVisible ?? true;
+
+    // Fast path: byte-for-byte identical frame lines
+    if (
+      nextRaw.length === this.prevRawLines.length &&
+      nextRaw.every((line, idx) => line === this.prevRawLines[idx])
+    ) {
+      this.cursorX = nextCursorX;
+      this.cursorY = nextCursorY;
+      this.cursorVisible = nextCursorVisible;
+      return {
+        outcome: 'noop',
+        shift: 0,
+        prependedLines: 0,
+        appendedLines: 0,
+        remoteScrolledUp: this.isRemoteScrolledUp(),
+        hasUnseenOutput: this.unseenOutput,
+        bodyLineCount: this.body.length,
+        remoteWindowStart: this.remoteWindowStart,
+        remoteBodyHeight: this.remoteBodyHeight,
+      };
+    }
+
+    const nextHeuristic = detectAltScreenChromeBounds(nextRaw, nextCursorY, frame.width);
+    const prevHeuristicBottom = this.prevBodyBottom >= 0 ? this.prevBodyBottom + 1 : this.prevRawLines.length;
+
+    // Determine the body search boundaries in `prev` and `next` so fixed input boxes
+    // (including multi-line input boxes that grow/shrink by 1 row) never pollute shift detection.
+    const prevSearchStart = this.hasEmpiricalChrome ? this.prevBodyTop : 0;
+    const nextSearchStart = this.hasEmpiricalChrome
+      ? Math.min(this.prevBodyTop, Math.max(0, nextRaw.length - 3))
+      : 0;
+    const prevSearchEnd = Math.min(this.prevRawLines.length, prevHeuristicBottom);
+    const nextSearchEnd = Math.min(nextRaw.length, nextHeuristic.bottomChromeStart);
+
+    let alignment = findBestBodyShiftAlignment(
+      this.prevNormLines,
+      nextNorm,
+      prevSearchStart,
+      prevSearchEnd,
+      nextSearchStart,
+      nextSearchEnd
+    );
+
+    // If constrained empirical chrome bounds failed (e.g., chrome changed significantly), retry
+    // against heuristic bounds across the full top-to-bottom body region before giving up.
+    if (
+      !alignment.best &&
+      (prevSearchStart > 0 || prevSearchEnd < this.prevRawLines.length || nextSearchEnd < nextRaw.length)
+    ) {
+      const fullFallback = findBestBodyShiftAlignment(
+        this.prevNormLines,
+        nextNorm,
+        0,
+        Math.min(this.prevRawLines.length, nextHeuristic.bottomChromeStart),
+        0,
+        nextHeuristic.bottomChromeStart
+      );
+      if (fullFallback.best) {
+        alignment = fullFallback;
+      }
+    }
+
+    this.cursorX = nextCursorX;
+    this.cursorY = nextCursorY;
+    this.cursorVisible = nextCursorVisible;
+
+    if (alignment.best) {
+      return this.applyShiftedFrame(nextRaw, nextNorm, alignment.best);
+    }
+
+    // No reliable vertical shift detected (d === 0): either in-place update or disjoint screen reset
+    return this.applyUnshiftedFrame(nextRaw, nextNorm, nextHeuristic);
+  }
+
+  private applyShiftedFrame(
+    nextRaw: string[],
+    nextNorm: string[],
+    match: ShiftAlignmentMatch
+  ): AltScrollIngestResult {
+    const d = match.shift;
+    const prevTop = this.prevBodyTop;
+    const prevBottom = this.prevBodyBottom;
+
+    // Adopt empirical chrome bounds derived directly from what actually scrolled
+    let nextBodyTop = match.bodyTop;
+    let nextBodyBottom = match.bodyBottom;
+
+    // Keep previously confirmed chrome bounds tight if outer edges are stationary chrome
+    if (nextBodyTop < 0) nextBodyTop = 0;
+    if (nextBodyBottom >= nextRaw.length) nextBodyBottom = nextRaw.length - 1;
+
+    // Reconcile any newly discovered fixed topChrome or bottomChrome that had previously
+    // been included inside `this.body` on initial cold-start frames.
+    if (nextBodyTop > prevTop) {
+      const trimTop = Math.min(nextBodyTop - prevTop, this.remoteBodyHeight);
+      if (trimTop > 0 && this.remoteWindowStart + trimTop <= this.body.length) {
+        const removed = this.body.splice(this.remoteWindowStart, trimTop);
+        for (const l of removed) this.evictLineCache(l.id);
+        this.remoteBodyHeight = Math.max(0, this.remoteBodyHeight - trimTop);
+      }
+    }
+    if (prevBottom >= 0 && nextBodyBottom < prevBottom) {
+      const trimBottom = Math.min(prevBottom - nextBodyBottom, this.remoteBodyHeight);
+      if (trimBottom > 0) {
+        const removeStart = this.remoteWindowStart + this.remoteBodyHeight - trimBottom;
+        if (removeStart >= 0 && removeStart + trimBottom <= this.body.length) {
+          const removed = this.body.splice(removeStart, trimBottom);
+          for (const l of removed) this.evictLineCache(l.id);
+          this.remoteBodyHeight = Math.max(0, this.remoteBodyHeight - trimBottom);
+        }
+      }
+    }
+
+    const nextBodyHeight = Math.max(0, nextBodyBottom - nextBodyTop + 1);
+    const nextBodyRaw = nextRaw.slice(nextBodyTop, nextBodyBottom + 1);
+    const nextBodyNorm = nextNorm.slice(nextBodyTop, nextBodyBottom + 1);
+
+    let prependedLines = 0;
+    let appendedLines = 0;
+
+    if (d > 0) {
+      // Scrolled UP into older history: `nextBody[0..d-1]` are older lines above previous window.
+      // `prevBody[0..nextBodyHeight-d-1]` moved to `nextBody[d..nextBodyHeight-1]`.
+      const targetStart = this.remoteWindowStart - d;
+      if (targetStart >= 0) {
+        // Older lines are already cached in `this.body[targetStart .. targetStart + d - 1]`
+        this.remoteWindowStart = targetStart;
+        for (let i = 0; i < nextBodyHeight; i++) {
+          const bIdx = this.remoteWindowStart + i;
+          if (bIdx < this.body.length) {
+            this.reconcileBodySlot(bIdx, nextBodyRaw[i], nextBodyNorm[i]);
+          } else {
+            this.body.push(this.allocBodyLine(nextBodyRaw[i], nextBodyNorm[i]));
+          }
+        }
+      } else {
+        // Need to prepend `-targetStart` brand-new older lines before `this.body[0]`
+        const needPrepend = -targetStart;
+        const newOlder: AltScrollBodyLine[] = [];
+        for (let i = 0; i < needPrepend; i++) {
+          newOlder.push(this.allocBodyLine(nextBodyRaw[i], nextBodyNorm[i]));
+        }
+        this.body.unshift(...newOlder);
+        prependedLines = needPrepend;
+        this.remoteWindowStart = 0;
+
+        // Reconcile the overlapping portion cleanly (preserving existing `lineId`s!)
+        for (let i = needPrepend; i < nextBodyHeight; i++) {
+          if (i < this.body.length) {
+            this.reconcileBodySlot(i, nextBodyRaw[i], nextBodyNorm[i]);
+          } else {
+            this.body.push(this.allocBodyLine(nextBodyRaw[i], nextBodyNorm[i]));
+          }
+        }
+
+        // Enforce bounded ring buffer by trimming oldest-below-window tail lines
+        if (this.body.length > this.maxBodyLines) {
+          const excess = this.body.length - this.maxBodyLines;
+          const evicted = this.body.splice(this.maxBodyLines, excess);
+          for (const l of evicted) this.evictLineCache(l.id);
+          this.evictedNewerCount += evicted.length;
+        }
+      }
+    } else {
+      // d < 0: Scrolled DOWN toward newer history OR new live lines streamed at bottom.
+      const k = -d;
+      const wasAtLiveBottom = !this.isRemoteScrolledUp();
+      const targetStart = this.remoteWindowStart + k;
+      this.remoteWindowStart = targetStart;
+
+      // Ensure `this.body` covers `[targetStart .. targetStart + nextBodyHeight - 1]`
+      for (let i = 0; i < nextBodyHeight; i++) {
+        const bIdx = targetStart + i;
+        if (bIdx < this.body.length) {
+          this.reconcileBodySlot(bIdx, nextBodyRaw[i], nextBodyNorm[i]);
+        } else {
+          this.body.push(this.allocBodyLine(nextBodyRaw[i], nextBodyNorm[i]));
+          appendedLines += 1;
+        }
+      }
+
+      if (appendedLines > 0 && this.evictedNewerCount > 0) {
+        this.evictedNewerCount = Math.max(0, this.evictedNewerCount - appendedLines);
+      }
+
+      // If remote was at live bottom and new output streamed while user was scrolled up locally,
+      // flag unseen output without moving the user's anchor.
+      if (wasAtLiveBottom && appendedLines > 0 && !this.isPinnedToBottom) {
+        this.unseenOutput = true;
+      }
+
+      // Enforce bounded ring buffer by trimming oldest lines from the head
+      if (this.body.length > this.maxBodyLines) {
+        const drop = this.body.length - this.maxBodyLines;
+        const removed = this.body.splice(0, drop);
+        for (const l of removed) this.evictLineCache(l.id);
+        this.remoteWindowStart = Math.max(0, this.remoteWindowStart - drop);
+        this.clampAnchorAfterHeadDrop();
+      }
+    }
+
+    this.remoteBodyHeight = nextBodyHeight;
+    this.topChrome = nextRaw.slice(0, nextBodyTop);
+    this.bottomChrome = nextRaw.slice(nextBodyBottom + 1);
+    this.prevRawLines = nextRaw;
+    this.prevNormLines = nextNorm;
+    this.prevBodyTop = nextBodyTop;
+    this.prevBodyBottom = nextBodyBottom;
+    this.hasEmpiricalChrome = true;
+    this.tableBlockWrapCache.clear();
+
+    return {
+      outcome: d > 0 ? 'scrolled_up' : 'scrolled_down',
+      shift: d,
+      prependedLines,
+      appendedLines,
+      remoteScrolledUp: this.isRemoteScrolledUp(),
+      hasUnseenOutput: this.unseenOutput,
+      bodyLineCount: this.body.length,
+      remoteWindowStart: this.remoteWindowStart,
+      remoteBodyHeight: this.remoteBodyHeight,
+    };
+  }
+
+  private applyUnshiftedFrame(
+    nextRaw: string[],
+    nextNorm: string[],
+    nextHeuristic: { topChromeCount: number; bottomChromeStart: number }
+  ): AltScrollIngestResult {
+    const nextBodyTop = this.hasEmpiricalChrome
+      ? Math.min(this.prevBodyTop, Math.max(0, nextRaw.length - 1))
+      : nextHeuristic.topChromeCount;
+    const nextBodyBottom = Math.min(
+      nextRaw.length - 1,
+      Math.max(
+        nextBodyTop,
+        this.hasEmpiricalChrome
+          ? Math.min(this.prevBodyBottom, nextHeuristic.bottomChromeStart - 1)
+          : nextHeuristic.bottomChromeStart - 1
+      )
+    );
+
+    const nextBodyRaw = nextRaw.slice(nextBodyTop, nextBodyBottom + 1);
+    const nextBodyNorm = nextNorm.slice(nextBodyTop, nextBodyBottom + 1);
+    const nextBodyHeight = nextBodyRaw.length;
+
+    // Check overlap ratio against the currently live remote window to detect disjoint screens
+    // (e.g. opening `/help`, `/model`, `htop`, clearing screen, or switching TUI views).
+    const compareLen = Math.min(this.remoteBodyHeight, nextBodyHeight);
+    let prevNonBlank = 0;
+    let nextNonBlank = 0;
+    let matchedNonBlank = 0;
+
+    for (let i = 0; i < compareLen; i++) {
+      const bIdx = this.remoteWindowStart + i;
+      const pNorm = bIdx < this.body.length ? this.body[bIdx].norm : '';
+      const nNorm = nextBodyNorm[i];
+      const pHas = pNorm.trim().length > 0;
+      const nHas = nNorm.trim().length > 0;
+      if (pHas) prevNonBlank += 1;
+      if (nHas) nextNonBlank += 1;
+      if (pHas && nHas && pNorm === nNorm) {
+        matchedNonBlank += 1;
+      }
+    }
+
+    const minNonBlank = Math.min(prevNonBlank, nextNonBlank);
+    const isClearedScreen = prevNonBlank >= 4 && nextNonBlank === 0;
+    const isDisjointReplace =
+      isClearedScreen || (minNonBlank >= 4 && matchedNonBlank / minNonBlank < 0.25);
+
+    if (isDisjointReplace) {
+      return this.initFromFrame(
+        {
+          paneKey: this.paneKey ?? undefined,
+          width: this.width,
+          height: this.height,
+          lines: nextRaw,
+          cursorX: this.cursorX,
+          cursorY: this.cursorY,
+          cursorVisible: this.cursorVisible,
+          alternateOn: true,
+        },
+        'reset'
+      );
+    }
+
+    // In-place update inside the active remote window (preserves `lineId` for every unchanged line!)
+    let bodyChanged = false;
+    const commonLen = Math.min(this.remoteBodyHeight, nextBodyHeight);
+    for (let i = 0; i < commonLen; i++) {
+      const bIdx = this.remoteWindowStart + i;
+      if (bIdx < this.body.length) {
+        if (this.reconcileBodySlot(bIdx, nextBodyRaw[i], nextBodyNorm[i])) {
+          bodyChanged = true;
+        }
+      }
+    }
+
+    // Handle 1–2 row remote body height adjustment (e.g. bottom input box grew/shrank)
+    let appendedLines = 0;
+    if (nextBodyHeight > this.remoteBodyHeight) {
+      const extraCount = nextBodyHeight - this.remoteBodyHeight;
+      const insertAt = this.remoteWindowStart + this.remoteBodyHeight;
+      // If cached lines already sit right below the remote window and match the newly revealed rows
+      // (e.g., taller input box shrank back after submit), reconcile them in-place without duplicating.
+      let matchedCachedTail = false;
+      if (insertAt + extraCount <= this.body.length) {
+        matchedCachedTail = true;
+        for (let i = 0; i < extraCount; i++) {
+          if (this.body[insertAt + i].norm !== nextBodyNorm[this.remoteBodyHeight + i]) {
+            matchedCachedTail = false;
+            break;
+          }
+        }
+      }
+      if (matchedCachedTail) {
+        for (let i = 0; i < extraCount; i++) {
+          this.reconcileBodySlot(
+            insertAt + i,
+            nextBodyRaw[this.remoteBodyHeight + i],
+            nextBodyNorm[this.remoteBodyHeight + i]
+          );
+        }
+      } else {
+        const extraLines: AltScrollBodyLine[] = [];
+        for (let i = 0; i < extraCount; i++) {
+          extraLines.push(
+            this.allocBodyLine(
+              nextBodyRaw[this.remoteBodyHeight + i],
+              nextBodyNorm[this.remoteBodyHeight + i]
+            )
+          );
+        }
+        if (insertAt >= this.body.length) {
+          this.body.push(...extraLines);
+          appendedLines = extraCount;
+        } else {
+          this.body.splice(insertAt, 0, ...extraLines);
+        }
+      }
+      bodyChanged = true;
+    } else if (nextBodyHeight < this.remoteBodyHeight) {
+      const shrinkCount = this.remoteBodyHeight - nextBodyHeight;
+      const removeAt = this.remoteWindowStart + nextBodyHeight;
+      const hasCachedBelow = this.remoteWindowStart + this.remoteBodyHeight < this.body.length;
+      if (removeAt < this.body.length) {
+        // Only splice out rows that were actually moved into bottomChrome (or when at live bottom with nothing cached below);
+        // when scrolled up and a growing input box covers real body lines, preserve them below the window so zero lines are lost!
+        const firstNewBottomChromeNorm =
+          nextBodyBottom + 1 < nextNorm.length ? nextNorm[nextBodyBottom + 1] : null;
+        const looksLikeChrome =
+          firstNewBottomChromeNorm !== null &&
+          this.body[removeAt].norm === firstNewBottomChromeNorm;
+        if (!hasCachedBelow || looksLikeChrome) {
+          const removed = this.body.splice(removeAt, shrinkCount);
+          for (const l of removed) this.evictLineCache(l.id);
+        }
+        bodyChanged = true;
+      }
+    }
+
+    if (bodyChanged && !this.isRemoteScrolledUp() && !this.isPinnedToBottom) {
+      this.unseenOutput = true;
+    }
+
+    if (this.body.length > this.maxBodyLines) {
+      const drop = this.body.length - this.maxBodyLines;
+      const removed = this.body.splice(0, drop);
+      for (const l of removed) this.evictLineCache(l.id);
+      this.remoteWindowStart = Math.max(0, this.remoteWindowStart - drop);
+      this.clampAnchorAfterHeadDrop();
+    }
+
+    this.remoteBodyHeight = nextBodyHeight;
+    this.topChrome = nextRaw.slice(0, nextBodyTop);
+    this.bottomChrome = nextRaw.slice(nextBodyBottom + 1);
+    this.prevRawLines = nextRaw;
+    this.prevNormLines = nextNorm;
+    this.prevBodyTop = nextBodyTop;
+    this.prevBodyBottom = nextBodyBottom;
+    if (bodyChanged) {
+      this.tableBlockWrapCache.clear();
+    }
+
+    return {
+      outcome: 'updated',
+      shift: 0,
+      prependedLines: 0,
+      appendedLines,
+      remoteScrolledUp: this.isRemoteScrolledUp(),
+      hasUnseenOutput: this.unseenOutput,
+      bodyLineCount: this.body.length,
+      remoteWindowStart: this.remoteWindowStart,
+      remoteBodyHeight: this.remoteBodyHeight,
+    };
+  }
+
+  /**
+   * Updates an existing slot in `this.body` while preserving its `lineId` whenever normalized
+   * content matches (or refreshing raw ANSI styling without breaking viewport anchoring).
+   * Returns true if the normalized text itself changed.
+   */
+  private reconcileBodySlot(idx: number, raw: string, norm: string): boolean {
+    const slot = this.body[idx];
+    if (!slot) return false;
+    if (slot.raw === raw) return false;
+    const normChanged = slot.norm !== norm;
+    slot.raw = raw;
+    slot.norm = norm;
+    this.evictLineCache(slot.id);
+    return normChanged;
+  }
+
+  private clampAnchorAfterHeadDrop(): void {
+    if (!this.anchor || this.body.length === 0) return;
+    if (this.anchor.lineId > 0 && !this.body.some((b) => b.id === this.anchor!.lineId)) {
+      this.anchor = { lineId: this.body[0].id, subRow: 0 };
+    }
+  }
+
+  private wrapSingleBodyLine(
+    line: AltScrollBodyLine,
+    wrapCols: number | null
+  ): { lines: string[]; rowOffsets: number[] } {
+    if (wrapCols === null) {
+      return { lines: [line.raw], rowOffsets: [0] };
+    }
+    const cached = this.singleLineWrapCache.get(line.id);
+    if (cached && cached.cols === wrapCols && cached.raw === line.raw) {
+      return { lines: cached.lines, rowOffsets: cached.rowOffsets };
+    }
+    const adapted = adaptAnsiLineToCols(line.raw, wrapCols);
+    this.singleLineWrapCache.set(line.id, {
+      cols: wrapCols,
+      raw: line.raw,
+      lines: adapted.lines,
+      rowOffsets: adapted.rowOffsets,
+    });
+    return { lines: adapted.lines, rowOffsets: adapted.rowOffsets };
+  }
+
+  private mapBodyIdxToRemoteRow(bodyIdx: number): number {
+    const bodyStart = this.topChrome.length;
+    const maxBodyOffset = Math.max(0, this.remoteBodyHeight - 1);
+    const rel = bodyIdx - this.remoteWindowStart;
+    return bodyStart + Math.max(0, Math.min(maxBodyOffset, rel));
+  }
+
+  private buildBodyVisualUnits(wrapCols: number | null): VisualUnit[] {
+    const units: VisualUnit[] = [];
+    const total = this.body.length;
+    if (total === 0) return units;
+
+    if (wrapCols === null) {
+      for (let i = 0; i < total; i++) {
+        const line = this.body[i];
+        units.push({
+          lineId: line.id,
+          subRow: 0,
+          text: line.raw,
+          mapping: {
+            logicalLine: this.mapBodyIdxToRemoteRow(i),
+            colOffset: 0,
+          },
+          sourceKind: 'body',
+          sourceIdx: i,
+        });
+      }
+      return units;
+    }
+
+    const safeCols = Math.max(20, Math.floor(wrapCols));
+    let i = 0;
+    while (i < total) {
+      // Detect contiguous box-drawing table candidate blocks so tables reflow as aligned units
+      if (TABLE_CANDIDATE_RE.test(this.body[i].norm)) {
+        let j = i + 1;
+        while (j < total && TABLE_CANDIDATE_RE.test(this.body[j].norm)) {
+          j += 1;
+        }
+        if (j - i >= 2) {
+          const blockSlice = this.body.slice(i, j);
+          const blockKey = `${safeCols}:${blockSlice.map((b) => b.id).join(',')}`;
+          let cachedBlock = this.tableBlockWrapCache.get(blockKey);
+          if (!cachedBlock) {
+            const adapted = adaptAnsiLinesToCols(
+              blockSlice.map((b) => b.raw),
+              safeCols,
+              0,
+              0
+            );
+            cachedBlock = {
+              cols: safeCols,
+              lines: adapted.lines,
+              visualRowMap: adapted.visualRowMap,
+            };
+            this.tableBlockWrapCache.set(blockKey, cachedBlock);
+          }
+
+          const subRowCounter = new Map<number, number>();
+          for (let r = 0; r < cachedBlock.lines.length; r++) {
+            const m = cachedBlock.visualRowMap[r] ?? { logicalLine: 0, colOffset: 0 };
+            const localBodyIdx = i + Math.max(0, Math.min(blockSlice.length - 1, m.logicalLine));
+            const lineObj = this.body[localBodyIdx];
+            const subRow = subRowCounter.get(lineObj.id) ?? 0;
+            subRowCounter.set(lineObj.id, subRow + 1);
+            units.push({
+              lineId: lineObj.id,
+              subRow,
+              text: cachedBlock.lines[r],
+              mapping: {
+                logicalLine: this.mapBodyIdxToRemoteRow(localBodyIdx),
+                colOffset: m.colOffset,
+                ...(m.softWrapped ? { softWrapped: true } : {}),
+              },
+              sourceKind: 'body',
+              sourceIdx: localBodyIdx,
+            });
+          }
+          i = j;
+          continue;
+        }
+      }
+
+      const lineObj = this.body[i];
+      const wrapped = this.wrapSingleBodyLine(lineObj, safeCols);
+      const remoteRow = this.mapBodyIdxToRemoteRow(i);
+      for (let r = 0; r < wrapped.lines.length; r++) {
+        units.push({
+          lineId: lineObj.id,
+          subRow: r,
+          text: wrapped.lines[r],
+          mapping:
+            r > 0
+              ? { logicalLine: remoteRow, colOffset: wrapped.rowOffsets[r] ?? 0, softWrapped: true }
+              : { logicalLine: remoteRow, colOffset: wrapped.rowOffsets[r] ?? 0 },
+          sourceKind: 'body',
+          sourceIdx: i,
+        });
+      }
+      i += 1;
+    }
+
+    return units;
+  }
+
+  private buildChromeVisualUnits(
+    chromeLines: readonly string[],
+    sourceKind: 'top' | 'bottom',
+    remoteStartRow: number,
+    wrapCols: number | null
+  ): VisualUnit[] {
+    const units: VisualUnit[] = [];
+    if (chromeLines.length === 0) return units;
+    const idBase = sourceKind === 'top' ? -1000 : -2000;
+
+    if (wrapCols === null) {
+      for (let i = 0; i < chromeLines.length; i++) {
+        units.push({
+          lineId: idBase - i,
+          subRow: 0,
+          text: chromeLines[i],
+          mapping: { logicalLine: remoteStartRow + i, colOffset: 0 },
+          sourceKind,
+          sourceIdx: i,
+        });
+      }
+      return units;
+    }
+
+    const safeCols = Math.max(20, Math.floor(wrapCols));
+    const adapted = adaptAnsiLinesToCols([...chromeLines], safeCols, 0, 0);
+    const subRowCounter = new Map<number, number>();
+    for (let r = 0; r < adapted.lines.length; r++) {
+      const m = adapted.visualRowMap[r] ?? { logicalLine: 0, colOffset: 0 };
+      const localIdx = Math.max(0, Math.min(chromeLines.length - 1, m.logicalLine));
+      const lineId = idBase - localIdx;
+      const subRow = subRowCounter.get(lineId) ?? 0;
+      subRowCounter.set(lineId, subRow + 1);
+      units.push({
+        lineId,
+        subRow,
+        text: adapted.lines[r],
+        mapping: {
+          logicalLine: remoteStartRow + localIdx,
+          colOffset: m.colOffset,
+          ...(m.softWrapped ? { softWrapped: true } : {}),
+        },
+        sourceKind,
+        sourceIdx: localIdx,
+      });
+    }
+    return units;
+  }
+
+  private resolveEffectiveChromeMode(
+    requested: AltScrollChromeMode,
+    viewportRows: number,
+    topChromeRows: number,
+    bottomChromeRows: number
+  ): 'pinned' | 'inline' {
+    const middleRows = viewportRows - topChromeRows - bottomChromeRows;
+    if (requested === 'inline') return 'inline';
+    if (requested === 'pinned') {
+      return middleRows >= 4 ? 'pinned' : 'inline';
+    }
+    // 'auto': pin chrome on desktop / tall viewports when bottomChrome <= 30% of rows and >= 4 body rows remain
+    if (
+      middleRows >= 4 &&
+      bottomChromeRows <= Math.floor(viewportRows * 0.3)
+    ) {
+      return 'pinned';
+    }
+    return 'inline';
+  }
+
+  private resolveTopVisualRow(
+    scrollableUnits: readonly VisualUnit[],
+    maxTop: number,
+    explicitBottomOffset?: number
+  ): number {
+    if (maxTop <= 0) return 0;
+
+    if (typeof explicitBottomOffset === 'number' && Number.isFinite(explicitBottomOffset)) {
+      const clampedOff = Math.max(0, Math.min(maxTop, Math.floor(explicitBottomOffset)));
+      return maxTop - clampedOff;
+    }
+
+    if (this.isPinnedToBottom || !this.anchor) {
+      return maxTop;
+    }
+
+    const { lineId, subRow } = this.anchor;
+    let bestIdx = -1;
+    let fallbackLineIdx = -1;
+    for (let i = 0; i < scrollableUnits.length; i++) {
+      const u = scrollableUnits[i];
+      if (u.lineId === lineId) {
+        if (fallbackLineIdx < 0) fallbackLineIdx = i;
+        if (u.subRow === subRow) {
+          bestIdx = i;
+          break;
+        }
+        if (u.subRow < subRow) {
+          bestIdx = i;
+        }
+      }
+    }
+    const resolved = bestIdx >= 0 ? bestIdx : fallbackLineIdx >= 0 ? fallbackLineIdx : maxTop;
+    return Math.max(0, Math.min(maxTop, resolved));
+  }
+
+  private locateCursorInUnits(
+    displayUnits: readonly VisualUnit[],
+    wrapCols: number | null
+  ): { row: number; col: number; inViewport: boolean } {
+    const safeCols = wrapCols !== null ? Math.max(20, Math.floor(wrapCols)) : Math.max(1, this.width);
+    const targetKind: 'top' | 'body' | 'bottom' =
+      this.cursorY < this.topChrome.length
+        ? 'top'
+        : this.cursorY < this.topChrome.length + this.remoteBodyHeight
+          ? 'body'
+          : 'bottom';
+
+    const targetSourceIdx =
+      targetKind === 'top'
+        ? this.cursorY
+        : targetKind === 'body'
+          ? this.remoteWindowStart + (this.cursorY - this.topChrome.length)
+          : this.cursorY - (this.topChrome.length + this.remoteBodyHeight);
+
+    const matchingIndices: number[] = [];
+    for (let i = 0; i < displayUnits.length; i++) {
+      const u = displayUnits[i];
+      if (u.sourceKind === targetKind && u.sourceIdx === targetSourceIdx) {
+        matchingIndices.push(i);
+      }
+    }
+
+    if (matchingIndices.length === 0) {
+      return {
+        row: Math.max(0, displayUnits.length - 1),
+        col: Math.max(0, Math.min(safeCols - 1, this.cursorX)),
+        inViewport: false,
+      };
+    }
+
+    let chosenIdx = matchingIndices[0];
+    const targetX = Math.max(0, this.cursorX);
+    for (const idx of matchingIndices) {
+      const colOff = displayUnits[idx].mapping.colOffset;
+      if (targetX >= colOff) {
+        chosenIdx = idx;
+      } else {
+        break;
+      }
+    }
+
+    const offsetInSubRow = Math.max(0, targetX - displayUnits[chosenIdx].mapping.colOffset);
+    return {
+      row: chosenIdx,
+      col: Math.max(0, Math.min(safeCols - 1, offsetInSubRow)),
+      inViewport: true,
+    };
+  }
+
+  private buildLayout(options: AltScrollViewportOptions): {
+    rows: number;
+    wrapCols: number | null;
+    effectiveMode: 'pinned' | 'inline';
+    topUnits: VisualUnit[];
+    bottomUnits: VisualUnit[];
+    scrollableUnits: VisualUnit[];
+    scrollableViewportRows: number;
+    maxTop: number;
+  } {
+    const rows = Math.max(1, Math.floor(options.viewportRows));
+    const wrapCols =
+      typeof options.wrapCols === 'number' && Number.isFinite(options.wrapCols) && options.wrapCols > 0
+        ? Math.max(20, Math.floor(options.wrapCols))
+        : null;
+
+    const topUnits = this.buildChromeVisualUnits(this.topChrome, 'top', 0, wrapCols);
+    const bodyUnits = this.buildBodyVisualUnits(wrapCols);
+    const bottomRemoteStart = this.topChrome.length + this.remoteBodyHeight;
+    const bottomUnits = this.buildChromeVisualUnits(
+      this.bottomChrome,
+      'bottom',
+      bottomRemoteStart,
+      wrapCols
+    );
+
+    const effectiveMode = this.resolveEffectiveChromeMode(
+      options.chromeMode ?? 'auto',
+      rows,
+      topUnits.length,
+      bottomUnits.length
+    );
+
+    const scrollableUnits =
+      effectiveMode === 'pinned' ? bodyUnits : [...topUnits, ...bodyUnits, ...bottomUnits];
+
+    const scrollableViewportRows =
+      effectiveMode === 'pinned'
+        ? Math.max(1, rows - topUnits.length - bottomUnits.length)
+        : rows;
+
+    const maxTop = Math.max(0, scrollableUnits.length - scrollableViewportRows);
+
+    return {
+      rows,
+      wrapCols,
+      effectiveMode,
+      topUnits,
+      bottomUnits,
+      scrollableUnits,
+      scrollableViewportRows,
+      maxTop,
+    };
+  }
+
+  /**
+   * Renders an exact `viewportRows`-tall slice of the stitched buffer (respecting pinned or inline
+   * chrome layout), returning adapted ANSI lines, exact `visualRowMap`, cursor coordinates,
+   * bottom-state flags, and proactive edge-prefetch signals.
+   */
+  public renderViewport(options: AltScrollViewportOptions): AltScrollViewportResult {
+    const layout = this.buildLayout(options);
+    const topVisualRow = this.resolveTopVisualRow(
+      layout.scrollableUnits,
+      layout.maxTop,
+      options.bottomOffsetRows
+    );
+    return this.assembleViewportResult(layout, topVisualRow, options.prefetchThresholdRows);
+  }
+
+  /**
+   * Scrolls the local cached viewport by `deltaRows` visual rows using `lineId` anchoring.
+   *
+   * Convention:
+   * - `deltaRows > 0`: scroll UP into older cached history
+   * - `deltaRows < 0`: scroll DOWN toward newer content / live bottom
+   *
+   * Invariant: `consumedRows + remainingRows === deltaRows`.
+   */
+  public scrollByVisualRows(
+    deltaRows: number,
+    options: AltScrollViewportOptions
+  ): AltScrollStepResult {
+    const layout = this.buildLayout(options);
+    const requested = Math.trunc(deltaRows);
+    const curTop = this.resolveTopVisualRow(layout.scrollableUnits, layout.maxTop);
+
+    if (requested === 0 || layout.maxTop <= 0) {
+      const viewport = this.assembleViewportResult(
+        layout,
+        curTop,
+        options.prefetchThresholdRows,
+        requested > 0 ? 'up' : requested < 0 ? 'down' : null
+      );
+      return {
+        consumedRows: 0,
+        remainingRows: requested,
+        viewport,
+      };
+    }
+
+    // Positive deltaRows moves UP (decreases topVisualRow); negative deltaRows moves DOWN (increases topVisualRow)
+    const nextTop = Math.max(0, Math.min(layout.maxTop, curTop - requested));
+    const consumedRows = curTop - nextTop; // signed matching deltaRows
+    const remainingRows = requested - consumedRows;
+
+    if (nextTop >= layout.maxTop) {
+      this.isPinnedToBottom = true;
+      this.anchor = null;
+      this.unseenOutput = false;
+    } else {
+      this.isPinnedToBottom = false;
+      const anchorUnit = layout.scrollableUnits[nextTop];
+      this.anchor = anchorUnit
+        ? { lineId: anchorUnit.lineId, subRow: anchorUnit.subRow }
+        : null;
+    }
+
+    const scrollDir: 'up' | 'down' | null =
+      requested > 0 ? 'up' : requested < 0 ? 'down' : null;
+    const viewport = this.assembleViewportResult(
+      layout,
+      nextTop,
+      options.prefetchThresholdRows,
+      scrollDir
+    );
+
+    return {
+      consumedRows,
+      remainingRows,
+      viewport,
+    };
+  }
+
+  private assembleViewportResult(
+    layout: ReturnType<AltScrollStitcher['buildLayout']>,
+    topVisualRow: number,
+    prefetchThresholdRows?: number,
+    scrollDir: 'up' | 'down' | null = null
+  ): AltScrollViewportResult {
+    const sliceEnd = Math.min(
+      layout.scrollableUnits.length,
+      topVisualRow + layout.scrollableViewportRows
+    );
+    const middleUnits = layout.scrollableUnits.slice(topVisualRow, sliceEnd);
+
+    const displayUnits: VisualUnit[] =
+      layout.effectiveMode === 'pinned'
+        ? [...layout.topUnits, ...middleUnits, ...layout.bottomUnits]
+        : middleUnits;
+
+    const cursorInfo = this.locateCursorInUnits(displayUnits, layout.wrapCols);
+    const rowsAboveViewport = topVisualRow;
+    const rowsBelowViewport = Math.max(0, layout.maxTop - topVisualRow);
+    const remoteScrolledUp = this.isRemoteScrolledUp();
+    const isAtLocalBottom = rowsBelowViewport === 0;
+    const isAtLiveBottom = isAtLocalBottom && !remoteScrolledUp;
+
+    const threshold =
+      prefetchThresholdRows !== undefined
+        ? prefetchThresholdRows
+        : this.defaultPrefetchThreshold;
+
+    const edgePrefetch = computeAltScrollEdgePrefetch(
+      rowsAboveViewport,
+      rowsBelowViewport,
+      remoteScrolledUp,
+      threshold,
+      scrollDir
+    );
+
+    return {
+      lines: displayUnits.map((u) => u.text),
+      visualRowMap: displayUnits.map((u) => u.mapping),
+      cursorViewportRow: cursorInfo.row,
+      cursorViewportCol: cursorInfo.col,
+      cursorInViewport: cursorInfo.inViewport,
+      cursorVisible: this.cursorVisible && cursorInfo.inViewport,
+      totalScrollableRows: layout.scrollableUnits.length,
+      scrollableViewportRows: layout.scrollableViewportRows,
+      topVisualRow,
+      maxTopVisualRow: layout.maxTop,
+      bottomOffsetRows: rowsBelowViewport,
+      isAtLocalBottom,
+      isAtLiveBottom,
+      remoteScrolledUp,
+      hasUnseenOutput: this.unseenOutput,
+      effectiveChromeMode: layout.effectiveMode,
+      topChromeRows: layout.effectiveMode === 'pinned' ? layout.topUnits.length : 0,
+      bottomChromeRows: layout.effectiveMode === 'pinned' ? layout.bottomUnits.length : 0,
+      edgePrefetch,
+      remoteBodyRowRange: this.getRemoteBodyRowRange(),
+    };
+  }
+}

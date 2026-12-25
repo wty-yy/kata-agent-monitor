@@ -8,3 +8,4 @@ export * from './prompt-cut.js';
 export * from './session-order.js';
 export * from './snapshot-delta.js';
 export * from './pane-term-delta.js';
+export * from './alt-scroll-stitcher.js';
