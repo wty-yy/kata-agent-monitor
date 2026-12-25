@@ -186,7 +186,34 @@ const updateFeishuSessionSchema = z.object({
 
 const sendFeishuMessageSchema = z.object({
   text: z.string().trim().min(1, '消息内容不能为空').max(100_000),
+  mode: z.enum(['queue', 'steer']).optional(),
 });
+
+const feishuCardActionSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('approval'),
+    action: z.enum(['approve', 'cancel']),
+    approvalId: z.string().trim().min(1, 'approvalId 不能为空').max(128),
+  }),
+  z.object({
+    kind: z.literal('approval_batch'),
+    action: z.enum(['approve_batch', 'cancel_batch']),
+    approvalIds: z
+      .array(z.string().trim().min(1, 'approvalId 不能为空').max(128))
+      .min(1, 'approvalIds 不能为空')
+      .max(100),
+  }),
+  z.object({
+    kind: z.literal('goal'),
+    action: z.enum(['goal_now', 'goal_pause', 'goal_resume', 'goal_stop']),
+    goalId: z.string().trim().min(1, 'goalId 不能为空').max(128),
+  }),
+  z.object({
+    kind: z.literal('queue'),
+    action: z.enum(['queue_steer', 'queue_clear', 'queue_remove']),
+    itemId: z.string().trim().min(1).max(128).optional(),
+  }),
+]);
 
 const openFeishuInTmuxSchema = z
   .object({
@@ -711,10 +738,29 @@ export function registerApiRoutes(
         return;
       }
       try {
-        return await monitor.sendFeishuMessage(request.params.paneKey, parsed.data.text);
+        return await monitor.sendFeishuMessage(request.params.paneKey, parsed.data.text, {
+          mode: parsed.data.mode,
+        });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        const status = /正在执行|正在运行/.test(msg) ? 409 : 400;
+        return reply.code(400).send({ error: msg });
+      }
+    }
+  );
+
+  app.post<{ Params: { paneKey: string } }>(
+    '/api/feishu/sessions/:paneKey/card-action',
+    async (request, reply) => {
+      const parsed = feishuCardActionSchema.safeParse(request.body);
+      if (!parsed.success) {
+        sendZodError(reply, parsed.error);
+        return;
+      }
+      try {
+        return await monitor.handleFeishuCardAction(request.params.paneKey, parsed.data);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const status = /Invalid Feishu session|not found|未找到/.test(msg) ? 404 : 400;
         return reply.code(status).send({ error: msg });
       }
     }

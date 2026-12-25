@@ -8,6 +8,8 @@ import type {
   AppSettings,
   ConversationTranscriptResponse,
   CreateHostRequest,
+  FeishuCardActionRequest,
+  FeishuCardActionResponse,
   HostInfo,
   HostPathsResponse,
   HostTree,
@@ -1950,7 +1952,8 @@ export class MonitorEngine extends EventEmitter {
 
   public async sendFeishuMessage(
     paneKey: string,
-    text: string
+    text: string,
+    options?: { mode?: 'queue' | 'steer' }
   ): Promise<SendFeishuMessageResponse> {
     const parsed = parsePaneKey(paneKey);
     if (!parsed || parsed.hostId !== 'local' || !isFeishuPaneId(parsed.paneId)) {
@@ -1985,7 +1988,7 @@ export class MonitorEngine extends EventEmitter {
       }
     }
 
-    this.feishuMonitor.sendFollowUpMessage(parsed.paneId, text);
+    const result = this.feishuMonitor.sendFollowUpMessage(parsed.paneId, text, options);
     if (this.paneByKey.has(paneKey)) {
       this.setPaneRead(paneKey, false);
       if (this.paneByKey.get(paneKey)?.archived) {
@@ -1993,7 +1996,30 @@ export class MonitorEngine extends EventEmitter {
       }
     }
     setTimeout(() => void this.pollHost('local'), 180);
-    return { ok: true, delivery: 'headless', paneKey };
+    return {
+      ok: true,
+      delivery: 'headless',
+      paneKey,
+      queued: result.queued,
+      queueLength: result.queueLength,
+      steered: result.steered,
+    };
+  }
+
+  public async handleFeishuCardAction(
+    paneKey: string,
+    req: FeishuCardActionRequest
+  ): Promise<FeishuCardActionResponse> {
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed || parsed.hostId !== 'local' || !isFeishuPaneId(parsed.paneId)) {
+      throw new Error(`Invalid Feishu session paneKey: ${paneKey}`);
+    }
+    if (!this.feishuMonitor) {
+      throw new Error('Feishu Agent monitor unavailable');
+    }
+    const result = await this.feishuMonitor.handleCardAction(parsed.paneId, req);
+    await this.pollHost('local').catch(() => {});
+    return result;
   }
 
   public cancelFeishuTurn(paneKey: string): boolean {

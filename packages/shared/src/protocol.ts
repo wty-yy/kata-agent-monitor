@@ -3,6 +3,9 @@ import type {
   AntigravityAppTranscriptResponse,
   AppSettings,
   ConversationTranscriptResponse,
+  FeishuGoalItem,
+  FeishuPendingApproval,
+  FeishuQueuedMessageItem,
   FeishuSessionMeta,
   HostInfo,
   HostPathsResponse,
@@ -165,10 +168,35 @@ export interface OpenFeishuInTmuxResponse {
   alreadyOpen?: boolean;
 }
 
+export interface SendFeishuMessageRequest {
+  text: string;
+  mode?: 'queue' | 'steer';
+}
+
 export interface SendFeishuMessageResponse {
   ok: boolean;
-  delivery: 'headless' | 'tmux';
+  delivery: 'headless' | 'tmux' | 'feishu_bridge';
   paneKey: string;
+  queued?: boolean;
+  queueLength?: number;
+  steered?: boolean;
+}
+
+export type FeishuCardActionRequest =
+  | { kind: 'approval'; action: 'approve' | 'cancel'; approvalId: string }
+  | { kind: 'approval_batch'; action: 'approve_batch' | 'cancel_batch'; approvalIds: string[] }
+  | {
+      kind: 'goal';
+      action: 'goal_now' | 'goal_pause' | 'goal_resume' | 'goal_stop';
+      goalId: string;
+    }
+  | { kind: 'queue'; action: 'queue_steer' | 'queue_clear' | 'queue_remove'; itemId?: string };
+
+export interface FeishuCardActionResponse {
+  ok: boolean;
+  toastType: 'success' | 'info' | 'warning' | 'error';
+  message: string;
+  updatedStatus?: string;
 }
 
 export interface KillPaneRequest {
@@ -268,6 +296,9 @@ export type {
   AntigravityAppPaneMeta,
   AntigravityAppTranscriptResponse,
   ConversationTranscriptResponse,
+  FeishuGoalItem,
+  FeishuPendingApproval,
+  FeishuQueuedMessageItem,
   FeishuSessionMeta,
   HostPathsResponse,
   KittyPaneMeta,

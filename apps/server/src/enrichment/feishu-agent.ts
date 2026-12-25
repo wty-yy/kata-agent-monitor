@@ -9,8 +9,11 @@ import type {
   AgentKind,
   ConversationTranscriptResponse,
   ConversationTurnItem,
+  FeishuCardActionRequest,
+  FeishuCardActionResponse,
   FeishuGoalItem,
   FeishuPendingApproval,
+  FeishuQueuedMessageItem,
   FeishuSessionMeta,
   FeishuWorkspaceOption,
   GoalProgress,
@@ -42,6 +45,219 @@ const FEISHU_API_TIMEOUT_MS = 4000;
 const FEISHU_TRANSIENT_RETRY_MS = 10 * 60_000;
 const FEISHU_NEGATIVE_CACHE_TTL_MS = 24 * 60 * 60_000;
 const FEISHU_TOPIC_TITLE_MAX_LEN = 64;
+const DEFAULT_QUEUE_WATCH_INTERVAL_MS = 1500;
+const STEER_INIT_WAIT_FALLBACK_MS = 2000;
+const PYTHON_APPROVAL_TIMEOUT_MS = 25_000;
+const PYTHON_CARD_PATCH_TIMEOUT_MS = 8_000;
+
+export function normalizeFeishuAutoApproveMode(raw: string | null | undefined): string | null {
+  if (raw == null) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'none' || lower === 'off') return 'off';
+  if (lower === 'move') return 'move';
+  if (lower === 'all' || lower === 'on') return 'all';
+  return trimmed;
+}
+
+export function formatMergedQueuedMessages(texts: readonly string[]): string {
+  const cleaned = texts.map((t) => t.trim()).filter(Boolean);
+  if (cleaned.length === 0) return '';
+  if (cleaned.length === 1) return cleaned[0];
+  const parts = cleaned.map((t, idx) => `[${idx + 1}] ${t}`);
+  return `（以下为连续发送的 ${cleaned.length} 条补充消息，请一并处理）\n\n${parts.join('\n\n')}`;
+}
+
+function isSlashCommandText(text: string): boolean {
+  return text.trimStart().startsWith('/');
+}
+
+const FEISHU_CARD_ACTION_HELPER_PY = `
+import json
+import logging
+import sys
+
+logging.basicConfig(stream=sys.stderr, level=logging.WARNING)
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+
+def main():
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+    except Exception as exc:
+        emit({"ok": False, "toastType": "error", "message": f"无效请求参数：{exc}"})
+        return
+
+    op = str(payload.get("op") or "")
+    config_path = payload.get("configPath")
+    chat_id = str(payload.get("chatId") or "")
+    approval_ids = [str(x) for x in (payload.get("approvalIds") or []) if str(x).strip()]
+    goal_id = str(payload.get("goalId") or "").strip()
+
+    try:
+        from feishu_agent.config import load_settings
+        from feishu_agent.storage.store import StateStore
+        from feishu_agent.feishu.oauth import FeishuUserAuthManager
+        from feishu_agent.feishu.client import LarkFeishuClient
+        from feishu_agent.feishu.docs_service import FeishuDocService
+        from feishu_agent.feishu.cards import (
+            build_approval_resolved_card,
+            build_batch_approval_resolved_card,
+            build_goal_checkin_card,
+        )
+        from feishu_agent.bridge.orchestrator import _format_execution_result
+    except Exception as exc:
+        emit({"ok": False, "toastType": "error", "message": f"无法加载 kata-feishu-agent 运行环境：{exc}"})
+        return
+
+    try:
+        settings = load_settings(config_path)
+    except Exception as exc:
+        emit({"ok": False, "toastType": "error", "message": f"加载飞书配置失败：{exc}"})
+        return
+
+    store = StateStore(settings.resolved_db_path)
+    try:
+        user_auth = FeishuUserAuthManager(settings, store)
+        client = LarkFeishuClient(settings, user_auth=user_auth)
+        docs_service = FeishuDocService(client, settings)
+
+        def patch_approval_cards(resolved_list):
+            if not resolved_list:
+                return
+            by_card = {}
+            for apr in resolved_list:
+                cid = (apr.card_message_id or "").strip()
+                if cid:
+                    by_card.setdefault(cid, []).append(apr)
+            for cid, group in by_card.items():
+                try:
+                    if len(group) >= 2:
+                        card = build_batch_approval_resolved_card(group)
+                    else:
+                        card = build_approval_resolved_card(group[0])
+                    client.update_card_message(cid, card)
+                except Exception:
+                    pass
+
+        if op == "patch_goal_card":
+            if goal_id:
+                goal = store.get_goal_task(goal_id)
+                if goal is not None and goal.card_message_id:
+                    try:
+                        summary_text = goal.last_summary or goal.last_note or "目标状态已更新。"
+                        card = build_goal_checkin_card(goal, summary_text)
+                        client.update_card_message(goal.card_message_id, card)
+                    except Exception:
+                        pass
+            emit({"ok": True, "toastType": "info", "message": "patched"})
+            return
+
+        if op == "patch_approval_cards":
+            items = []
+            for aid in approval_ids:
+                apr = store.get_pending_approval(aid)
+                if apr is not None and (not chat_id or apr.chat_id == chat_id):
+                    items.append(apr)
+            patch_approval_cards(items)
+            emit({"ok": True, "toastType": "info", "message": "patched"})
+            return
+
+        if op == "execute_approved":
+            results = []
+            resolved_objs = []
+            for aid in approval_ids:
+                apr = store.get_pending_approval(aid)
+                if apr is None:
+                    results.append({"approvalId": aid, "ok": False, "status": "missing", "message": f"未找到审批单 {aid}"})
+                    continue
+                if chat_id and apr.chat_id != chat_id:
+                    results.append({"approvalId": aid, "ok": False, "status": "forbidden", "message": "审批单不属于当前会话"})
+                    continue
+                if apr.status != "approved":
+                    results.append({"approvalId": aid, "ok": False, "status": apr.status, "message": f"审批单状态为 {apr.status}"})
+                    resolved_objs.append(apr)
+                    continue
+                try:
+                    exec_res = docs_service.execute_approved_action(apr)
+                    result_msg = _format_execution_result(exec_res)
+                    store.transition_approval(
+                        aid,
+                        expected_status="approved",
+                        new_status="executed",
+                        result_message=result_msg,
+                    )
+                    audit_status = "executed"
+                    audit_detail = {
+                        "approval_id": aid,
+                        "action_type": apr.action_type,
+                        "result": exec_res,
+                        "source": "agent_monitor",
+                    }
+                    item_ok = True
+                except Exception as exc:
+                    result_msg = f"执行失败：{exc}"
+                    store.transition_approval(
+                        aid,
+                        expected_status="approved",
+                        new_status="failed",
+                        result_message=result_msg,
+                    )
+                    audit_status = "failed"
+                    audit_detail = {
+                        "approval_id": aid,
+                        "action_type": apr.action_type,
+                        "error": str(exc),
+                        "source": "agent_monitor",
+                    }
+                    item_ok = False
+
+                resolved = store.get_pending_approval(aid) or apr
+                resolved_objs.append(resolved)
+                try:
+                    store.append_audit_log(
+                        actor_open_id=resolved.requester_open_id,
+                        chat_id=resolved.chat_id,
+                        action=f"execute_{resolved.action_type}",
+                        target=resolved.document_id,
+                        status=audit_status,
+                        detail=audit_detail,
+                    )
+                except Exception:
+                    pass
+                results.append({
+                    "approvalId": aid,
+                    "ok": item_ok,
+                    "status": audit_status,
+                    "message": result_msg,
+                })
+
+            patch_approval_cards(resolved_objs)
+            all_ok = bool(results) and all(r.get("ok") for r in results)
+            any_ok = any(r.get("ok") for r in results)
+            emit({
+                "ok": all_ok or any_ok,
+                "toastType": "success" if all_ok else ("warning" if any_ok else "error"),
+                "message": results[0]["message"] if len(results) == 1 else "",
+                "items": results,
+            })
+            return
+
+        emit({"ok": False, "toastType": "error", "message": f"未知操作类型：{op}"})
+    except Exception as exc:
+        emit({"ok": False, "toastType": "error", "message": f"执行失败：{exc}"})
+    finally:
+        try:
+            store.close()
+        except Exception:
+            pass
+
+if __name__ == "__main__":
+    main()
+`.trim();
 
 const FEISHU_BOT_SENDER_PREFIX_RE =
   /^(?:Gemini\s*助手|飞书助手|飞书机器人|AI\s*助手|Feishu\s*(?:Agent|Bot)|Antigravity(?:\s*Bot)?)\s*[:：]\s*/i;
@@ -404,6 +620,7 @@ function unquoteYamlScalar(raw: string): string {
 export interface ParsedFeishuConfig {
   dbPath: string;
   feishuDomain: 'feishu' | 'lark';
+  queueMergeMessages: boolean;
   defaultWorkspace: string;
   workspaces: FeishuWorkspaceOption[];
   agyBinary: string;
@@ -416,6 +633,7 @@ export interface ParsedFeishuConfig {
 export function parseFeishuConfigYaml(yamlText: string, baseDir: string): ParsedFeishuConfig {
   let dbPath = path.join(baseDir, 'data', 'feishu_agent.db');
   let feishuDomain: 'feishu' | 'lark' = 'feishu';
+  let queueMergeMessages = true;
   let defaultWorkspace = 'notes';
   let agyBinary = 'agy';
   const workspacesMap = new Map<string, { path: string; description?: string }>();
@@ -451,10 +669,20 @@ export function parseFeishuConfigYaml(yamlText: string, baseDir: string): Parsed
     }
 
     if (topSection === 'feishu' && indent === 2) {
-      const m = trimmed.match(/^domain:\s*(.+)$/);
-      if (m) {
-        const val = unquoteYamlScalar(m[1]).toLowerCase();
+      const dm = trimmed.match(/^domain:\s*(.+)$/);
+      if (dm) {
+        const val = unquoteYamlScalar(dm[1]).toLowerCase();
         feishuDomain = val === 'lark' ? 'lark' : 'feishu';
+        continue;
+      }
+      const qm = trimmed.match(/^queue_merge_messages:\s*(.+)$/);
+      if (qm) {
+        const val = unquoteYamlScalar(qm[1]).toLowerCase();
+        if (val === 'false' || val === '0' || val === 'no' || val === 'off') {
+          queueMergeMessages = false;
+        } else if (val === 'true' || val === '1' || val === 'yes' || val === 'on') {
+          queueMergeMessages = true;
+        }
       }
       continue;
     }
@@ -548,6 +776,7 @@ export function parseFeishuConfigYaml(yamlText: string, baseDir: string): Parsed
   return {
     dbPath,
     feishuDomain,
+    queueMergeMessages,
     defaultWorkspace,
     workspaces,
     agyBinary,
@@ -583,6 +812,9 @@ interface PendingApprovalRow {
   summary: string;
   created_at: string;
   expires_at: string;
+  document_id?: string | null;
+  preview_before?: string | null;
+  preview_after?: string | null;
 }
 
 interface GoalTaskRow {
@@ -598,6 +830,8 @@ interface GoalTaskRow {
   next_run_at: string;
   last_run_at: string | null;
   last_summary: string;
+  last_note?: string | null;
+  history_json?: string | null;
   updated_at: string;
 }
 
@@ -675,6 +909,44 @@ interface RunningWebTurn {
   chatId: string;
   child: ChildProcess;
   startedAt: number;
+  conversationId: string | null;
+  cancelledByUser: boolean;
+  steeredByUser: boolean;
+  steerPending: boolean;
+  steerTimer: NodeJS.Timeout | null;
+}
+
+export interface SendFollowUpMessageOptions {
+  mode?: 'queue' | 'steer';
+}
+
+export interface SendFollowUpMessageResult {
+  pid: number;
+  queued: boolean;
+  queueLength: number;
+  steered: boolean;
+}
+
+export interface FeishuCardActionHelperPayload {
+  op: 'execute_approved' | 'patch_approval_cards' | 'patch_goal_card';
+  configPath: string;
+  chatId: string;
+  approvalIds?: string[];
+  goalId?: string;
+}
+
+export interface FeishuCardActionHelperItemResult {
+  approvalId: string;
+  ok: boolean;
+  status: string;
+  message: string;
+}
+
+export interface FeishuCardActionHelperResult {
+  ok: boolean;
+  toastType: 'success' | 'info' | 'warning' | 'error';
+  message: string;
+  items?: FeishuCardActionHelperItemResult[];
 }
 
 export interface FeishuAgentMonitorOptions {
@@ -687,6 +959,14 @@ export interface FeishuAgentMonitorOptions {
   enableFeishuApiLookup?: boolean;
   /** Optional custom `fetch` implementation for deterministic unit testing. */
   fetchImpl?: typeof fetch;
+  /** Optional custom `spawn` implementation for deterministic unit testing of queued/steered web turns. */
+  spawnImpl?: typeof spawn;
+  /** Polling interval (ms) for draining queued messages while a Feishu-side turn finishes (default 1500). */
+  queueWatchIntervalMs?: number;
+  /** Optional custom helper runner for approval execution & Feishu card patching (deterministic unit tests). */
+  cardActionHelperRunner?: (
+    payload: FeishuCardActionHelperPayload
+  ) => Promise<FeishuCardActionHelperResult>;
 }
 
 export class FeishuAgentMonitor {
@@ -698,6 +978,11 @@ export class FeishuAgentMonitor {
   private readonly topicTitleCachePath: string | null;
   private readonly enableFeishuApiLookup: boolean;
   private readonly fetchImpl: typeof fetch | null;
+  private readonly spawnImpl: typeof spawn;
+  private readonly queueWatchIntervalMs: number;
+  private readonly cardActionHelperRunner?: (
+    payload: FeishuCardActionHelperPayload
+  ) => Promise<FeishuCardActionHelperResult>;
 
   private configCache: { mtimeMs: number; parsed: ParsedFeishuConfig } | null = null;
   private envCredsCache: { mtimeMs: number; creds: FeishuApiCredentials | null } | null = null;
@@ -705,10 +990,17 @@ export class FeishuAgentMonitor {
   private readonlyDbPath: string | null = null;
   private readonlyDbHasTopicTitle = false;
   private readonlyDbHasTopicRootMsg = false;
+  private readonlyDbHasApprovalDocumentId = false;
+  private readonlyDbHasApprovalPreviewBefore = false;
+  private readonlyDbHasApprovalPreviewAfter = false;
+  private readonlyDbHasGoalLastNote = false;
+  private readonlyDbHasGoalHistoryJson = false;
   private lastOpenAttemptAt = 0;
 
   private procScanCache: { at: number; convToPid: Map<string, number> } | null = null;
   private readonly runningWebTurns = new Map<string, RunningWebTurn>();
+  private readonly pendingWebQueue = new Map<string, FeishuQueuedMessageItem[]>();
+  private readonly queueDrainTimers = new Map<string, NodeJS.Timeout>();
   private readonly paneIdToChatId = new Map<string, string>();
 
   private readonly rootTitleCache = new Map<string, RootMessageTitleCacheEntry>();
@@ -745,6 +1037,12 @@ export class FeishuAgentMonitor {
         : options.fetchImpl !== undefined || !isCustomFeishuDir;
     this.fetchImpl =
       options.fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+    this.spawnImpl = options.spawnImpl ?? spawn;
+    this.queueWatchIntervalMs = Math.max(
+      20,
+      options.queueWatchIntervalMs ?? DEFAULT_QUEUE_WATCH_INTERVAL_MS
+    );
+    this.cardActionHelperRunner = options.cardActionHelperRunner;
   }
 
   public isAvailable(): boolean {
@@ -802,6 +1100,11 @@ export class FeishuAgentMonitor {
       this.readonlyDbPath = cfg.dbPath;
       this.readonlyDbHasTopicTitle = false;
       this.readonlyDbHasTopicRootMsg = false;
+      this.readonlyDbHasApprovalDocumentId = false;
+      this.readonlyDbHasApprovalPreviewBefore = false;
+      this.readonlyDbHasApprovalPreviewAfter = false;
+      this.readonlyDbHasGoalLastNote = false;
+      this.readonlyDbHasGoalHistoryJson = false;
       try {
         const cols = this.readonlyDb.prepare(`PRAGMA table_info(chat_sessions)`).all() as Array<{
           name?: string;
@@ -809,6 +1112,27 @@ export class FeishuAgentMonitor {
         const colSet = new Set(cols.map((c) => c.name));
         this.readonlyDbHasTopicTitle = colSet.has('topic_title');
         this.readonlyDbHasTopicRootMsg = colSet.has('topic_root_message_id');
+      } catch {
+        // Older or unexpected schema
+      }
+      try {
+        const cols = this.readonlyDb
+          .prepare(`PRAGMA table_info(pending_approvals)`)
+          .all() as Array<{ name?: string }>;
+        const colSet = new Set(cols.map((c) => c.name));
+        this.readonlyDbHasApprovalDocumentId = colSet.has('document_id');
+        this.readonlyDbHasApprovalPreviewBefore = colSet.has('preview_before');
+        this.readonlyDbHasApprovalPreviewAfter = colSet.has('preview_after');
+      } catch {
+        // Older or unexpected schema
+      }
+      try {
+        const cols = this.readonlyDb.prepare(`PRAGMA table_info(goal_tasks)`).all() as Array<{
+          name?: string;
+        }>;
+        const colSet = new Set(cols.map((c) => c.name));
+        this.readonlyDbHasGoalLastNote = colSet.has('last_note');
+        this.readonlyDbHasGoalHistoryJson = colSet.has('history_json');
       } catch {
         // Older or unexpected schema
       }
@@ -1212,8 +1536,9 @@ export class FeishuAgentMonitor {
   }
 
   private buildFeishuGoalProgress(goals: FeishuGoalItem[], now: number): GoalProgress | null {
-    if (goals.length === 0) return null;
-    const primary = goals[0];
+    const activeOnly = goals.filter((g) => g.status === 'active');
+    if (activeOnly.length === 0) return null;
+    const primary = activeOnly[0];
     const isAlarm = primary.taskKind.includes('alarm');
     const intervalText = this.formatIntervalText(primary.intervalSeconds);
     const hasMax = primary.maxIterations > 0;
@@ -1296,9 +1621,15 @@ export class FeishuAgentMonitor {
         }
       }
 
+      const approvalExtraCols = [
+        this.readonlyDbHasApprovalDocumentId ? 'document_id' : 'NULL AS document_id',
+        this.readonlyDbHasApprovalPreviewBefore ? 'preview_before' : 'NULL AS preview_before',
+        this.readonlyDbHasApprovalPreviewAfter ? 'preview_after' : 'NULL AS preview_after',
+      ].join(', ');
       const approvalRows = db
         .prepare(
-          `SELECT approval_id, chat_id, action_type, doc_label, summary, created_at, expires_at
+          `SELECT approval_id, chat_id, action_type, doc_label, summary, created_at, expires_at,
+                  ${approvalExtraCols}
            FROM pending_approvals
            WHERE status = 'pending'
            ORDER BY created_at DESC`
@@ -1310,6 +1641,15 @@ export class FeishuAgentMonitor {
         const expMs = parseAgyTimestamp(row.expires_at) ?? now + 60_000;
         if (expMs <= now) continue;
         const list = approvalsByChat.get(row.chat_id) ?? [];
+        const docId = row.document_id?.trim() || undefined;
+        const previewBefore =
+          typeof row.preview_before === 'string' && row.preview_before.length > 0
+            ? row.preview_before
+            : undefined;
+        const previewAfter =
+          typeof row.preview_after === 'string' && row.preview_after.length > 0
+            ? row.preview_after
+            : undefined;
         list.push({
           approvalId: row.approval_id,
           actionType: row.action_type,
@@ -1317,20 +1657,27 @@ export class FeishuAgentMonitor {
           summary: row.summary,
           createdAt: parseAgyTimestamp(row.created_at) ?? now,
           expiresAt: expMs,
+          ...(docId ? { documentId: docId } : {}),
+          ...(previewBefore !== undefined ? { previewBefore } : {}),
+          ...(previewAfter !== undefined ? { previewAfter } : {}),
         });
         approvalsByChat.set(row.chat_id, list);
       }
 
       let goalRows: GoalTaskRow[] = [];
       try {
+        const goalExtraCols = [
+          this.readonlyDbHasGoalLastNote ? 'last_note' : "'' AS last_note",
+          this.readonlyDbHasGoalHistoryJson ? 'history_json' : "NULL AS history_json",
+        ].join(', ');
         goalRows = db
           .prepare(
             `SELECT goal_id, session_key, feishu_chat_id, task_kind, status, goal_prompt,
                     interval_seconds, max_iterations, iteration_count, next_run_at,
-                    last_run_at, last_summary, updated_at
+                    last_run_at, last_summary, ${goalExtraCols}, updated_at
              FROM goal_tasks
-             WHERE status IN ('active', 'running', 'pending')
-             ORDER BY updated_at DESC`
+             WHERE status IN ('active', 'paused', 'running', 'pending')
+             ORDER BY CASE WHEN status = 'paused' THEN 1 ELSE 0 END ASC, updated_at DESC`
           )
           .all() as GoalTaskRow[];
       } catch {
@@ -1341,6 +1688,18 @@ export class FeishuAgentMonitor {
       for (const row of goalRows) {
         const key = row.session_key || row.feishu_chat_id;
         const list = goalsByChat.get(key) ?? [];
+        const lastNote = row.last_note?.trim() || undefined;
+        let phaseHistoryCount: number | undefined;
+        if (typeof row.history_json === 'string' && row.history_json.trim()) {
+          try {
+            const parsedHist = JSON.parse(row.history_json);
+            if (Array.isArray(parsedHist)) {
+              phaseHistoryCount = parsedHist.length;
+            }
+          } catch {
+            // Ignore invalid JSON
+          }
+        }
         list.push({
           goalId: row.goal_id,
           taskKind: row.task_kind || 'goal',
@@ -1352,6 +1711,8 @@ export class FeishuAgentMonitor {
           lastRunAt: parseAgyTimestamp(row.last_run_at),
           nextRunAt: parseAgyTimestamp(row.next_run_at),
           lastSummary: row.last_summary || '',
+          ...(lastNote ? { lastNote } : {}),
+          ...(phaseHistoryCount !== undefined ? { phaseHistoryCount } : {}),
         });
         goalsByChat.set(key, list);
       }
@@ -1369,6 +1730,7 @@ export class FeishuAgentMonitor {
         const procPid = convId ? procMap.get(convId) ?? 0 : 0;
         const pendingApprovals = approvalsByChat.get(row.chat_id) ?? [];
         const activeGoals = goalsByChat.get(row.chat_id) ?? [];
+        const queuedMessages = this.getQueuedMessages(paneId);
 
         const updatedAtMs = parseAgyTimestamp(row.updated_at) ?? now;
         const recentlyTouched = now - updatedAtMs < 30 * 60_000;
@@ -1380,6 +1742,7 @@ export class FeishuAgentMonitor {
           isWebRunningTurn ||
           pendingApprovals.length > 0 ||
           activeGoals.length > 0 ||
+          queuedMessages.length > 0 ||
           recentlyTouched;
         if (!hasActivity) continue;
 
@@ -1434,13 +1797,17 @@ export class FeishuAgentMonitor {
           docAlias: row.doc_alias || '',
           modelOverride: row.model_override?.trim() || null,
           accountOverride: acct,
-          autoApproveMode: row.auto_approve_mode?.trim() || null,
+          autoApproveMode: normalizeFeishuAutoApproveMode(row.auto_approve_mode),
           isFeishuActiveTurn,
           isWebRunningTurn,
           pendingApprovals,
           activeGoals,
           availableWorkspaces: cfg.workspaces,
           availableAccounts,
+          queuedMessages,
+          queueMergeEnabled: cfg.queueMergeMessages,
+          canCancelTurn: Boolean(isWebRunningTurn),
+          canSteerQueue: queuedMessages.length > 0 && !isFeishuActiveTurn,
         };
 
         snapshots.push({
@@ -1517,7 +1884,11 @@ export class FeishuAgentMonitor {
       const kept: FeishuSessionSnapshot[] = [];
       let idleCount = 0;
       for (const s of snapshots) {
-        const alwaysKeep = s.isRunning || s.isWaitingApproval || s.meta.activeGoals.length > 0;
+        const alwaysKeep =
+          s.isRunning ||
+          s.isWaitingApproval ||
+          s.meta.activeGoals.length > 0 ||
+          s.meta.queuedMessages.length > 0;
         if (alwaysKeep) {
           kept.push(s);
         } else if (idleCount < MAX_RECENT_FEISHU_SESSIONS) {
@@ -1652,7 +2023,7 @@ export class FeishuAgentMonitor {
           : cur.account_override;
       const nextAutoApprove =
         patch.autoApproveMode !== undefined
-          ? patch.autoApproveMode?.trim() || null
+          ? normalizeFeishuAutoApproveMode(patch.autoApproveMode)
           : cur.auto_approve_mode;
       const nextConvId = patch.resetConversation ? null : cur.agy_conversation_id;
       const nowIso = new Date().toISOString();
@@ -1709,23 +2080,101 @@ export class FeishuAgentMonitor {
     return configured;
   }
 
-  public sendFollowUpMessage(paneId: string, text: string): { pid: number } {
-    const trimmed = text.trim();
-    if (!trimmed) {
-      throw new Error('消息内容不能为空');
+  public getQueuedMessages(paneId: string): FeishuQueuedMessageItem[] {
+    const list = this.pendingWebQueue.get(paneId);
+    if (!list || list.length === 0) return [];
+    return list.map((item) => ({ ...item }));
+  }
+
+  private clearQueueDrainTimer(paneId: string): void {
+    const timer = this.queueDrainTimers.get(paneId);
+    if (timer) {
+      clearInterval(timer);
+      this.queueDrainTimers.delete(paneId);
+    }
+  }
+
+  private ensureQueueDrainWatcher(paneId: string): void {
+    if (this.closed) return;
+    if (this.queueDrainTimers.has(paneId)) return;
+    const queue = this.pendingWebQueue.get(paneId);
+    if (!queue || queue.length === 0) return;
+
+    const timer = setInterval(() => {
+      if (this.closed) {
+        this.clearQueueDrainTimer(paneId);
+        return;
+      }
+      const q = this.pendingWebQueue.get(paneId);
+      if (!q || q.length === 0) {
+        this.clearQueueDrainTimer(paneId);
+        return;
+      }
+      if (this.runningWebTurns.has(paneId)) {
+        this.clearQueueDrainTimer(paneId);
+        return;
+      }
+      this.procScanCache = null;
+      const session = this.findSessionByPaneId(paneId);
+      if (!session) {
+        this.clearQueueDrainTimer(paneId);
+        return;
+      }
+      if (!session.meta.isFeishuActiveTurn && !session.isRunning) {
+        this.clearQueueDrainTimer(paneId);
+        this.drainNextQueuedBatch(paneId, session.conversationId);
+      }
+    }, this.queueWatchIntervalMs);
+    timer.unref?.();
+    this.queueDrainTimers.set(paneId, timer);
+  }
+
+  private popNextQueuedBatch(paneId: string): {
+    items: FeishuQueuedMessageItem[];
+    promptText: string;
+  } | null {
+    const queue = this.pendingWebQueue.get(paneId);
+    if (!queue || queue.length === 0) return null;
+
+    const mergeEnabled = this.getConfig()?.queueMergeMessages ?? true;
+    const first = queue.shift()!;
+    const batch: FeishuQueuedMessageItem[] = [first];
+
+    if (mergeEnabled && !isSlashCommandText(first.text)) {
+      while (queue.length > 0 && !isSlashCommandText(queue[0].text)) {
+        batch.push(queue.shift()!);
+      }
     }
 
-    const session = this.findSessionByPaneId(paneId);
-    if (!session) {
-      throw new Error(`未找到飞书会话: ${paneId}`);
-    }
-    if (session.meta.isFeishuActiveTurn) {
-      throw new Error('飞书端正在执行本轮对话，请等待完成后再发消息以免冲突');
-    }
-    if (session.meta.isWebRunningTurn || session.isRunning) {
-      throw new Error('该会话当前有任务正在运行中，请等待本轮完成或先停止');
+    if (queue.length === 0) {
+      this.pendingWebQueue.delete(paneId);
+      this.clearQueueDrainTimer(paneId);
     }
 
+    const promptText = formatMergedQueuedMessages(batch.map((item) => item.text));
+    return { items: batch, promptText };
+  }
+
+  private killTurnForSteer(turn: RunningWebTurn): void {
+    turn.steerPending = false;
+    if (turn.steerTimer) {
+      clearTimeout(turn.steerTimer);
+      turn.steerTimer = null;
+    }
+    try {
+      turn.child.kill('SIGTERM');
+    } catch {
+      // Ignore kill race
+    }
+  }
+
+  private spawnWebTurn(
+    session: FeishuSessionSnapshot,
+    promptText: string,
+    overrideConversationId?: string | null
+  ): { pid: number } {
+    const paneId = session.paneId;
+    const effectiveConvId = overrideConversationId ?? session.conversationId;
     const bin = this.resolveAgyBinaryForSession(session);
     const cwd = fs.existsSync(session.workspacePath) ? session.workspacePath : os.homedir();
     const args: string[] = [
@@ -1738,13 +2187,13 @@ export class FeishuAgentMonitor {
       '0s',
       '--disable-slash-commands',
     ];
-    if (session.conversationId) {
-      args.push('--conversation', session.conversationId);
+    if (effectiveConvId) {
+      args.push('--conversation', effectiveConvId);
     }
     if (session.meta.modelOverride) {
       args.push('--model', session.meta.modelOverride);
     }
-    args.push('-p', trimmed);
+    args.push('-p', promptText);
 
     const env = { ...process.env };
     for (const key of Object.keys(env)) {
@@ -1753,7 +2202,7 @@ export class FeishuAgentMonitor {
       }
     }
 
-    const child = spawn(bin, args, {
+    const child = this.spawnImpl(bin, args, {
       cwd,
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -1764,13 +2213,19 @@ export class FeishuAgentMonitor {
       chatId: session.chatId,
       child,
       startedAt: Date.now(),
+      conversationId: effectiveConvId ?? null,
+      cancelledByUser: false,
+      steeredByUser: false,
+      steerPending: false,
+      steerTimer: null,
     };
     this.runningWebTurns.set(paneId, turn);
+    this.clearQueueDrainTimer(paneId);
     this.procScanCache = null;
 
     // Parse init line in case session was reset and got a brand-new conversation_id
     let stdoutBuf = '';
-    let capturedConvId = Boolean(session.conversationId);
+    let capturedConvId = Boolean(effectiveConvId);
     child.stdout?.on('data', (chunk: Buffer) => {
       if (capturedConvId) return;
       stdoutBuf += chunk.toString('utf8');
@@ -1789,8 +2244,12 @@ export class FeishuAgentMonitor {
                 : null;
           if (cid) {
             capturedConvId = true;
+            turn.conversationId = cid;
             this.persistConversationId(session.chatId, cid);
             this.onActivity?.();
+            if (turn.steerPending) {
+              this.killTurnForSteer(turn);
+            }
             break;
           }
         } catch {
@@ -1802,24 +2261,308 @@ export class FeishuAgentMonitor {
     // Drain stderr so pipe never blocks
     child.stderr?.resume();
 
+    let finished = false;
     const finish = () => {
+      if (finished) return;
+      finished = true;
+      if (turn.steerTimer) {
+        clearTimeout(turn.steerTimer);
+        turn.steerTimer = null;
+      }
       if (this.runningWebTurns.get(paneId) === turn) {
         this.runningWebTurns.delete(paneId);
       }
       this.procScanCache = null;
       this.touchSessionUpdatedAt(session.chatId);
-      this.onActivity?.();
+
+      const shouldAutoDrain =
+        !this.closed &&
+        (!turn.cancelledByUser || turn.steeredByUser) &&
+        this.getQueuedMessages(paneId).length > 0;
+
+      if (shouldAutoDrain) {
+        this.drainNextQueuedBatch(paneId, turn.conversationId);
+      } else {
+        this.onActivity?.();
+      }
     };
-    child.on('exit', finish);
-    child.on('error', finish);
+    child.once('exit', finish);
+    child.once('error', finish);
 
     this.onActivity?.();
     return { pid: child.pid ?? 0 };
   }
 
+  private drainNextQueuedBatch(
+    paneId: string,
+    preferredConversationId?: string | null
+  ): { started: boolean; pid: number } {
+    this.clearQueueDrainTimer(paneId);
+    if (this.closed) return { started: false, pid: 0 };
+
+    const activeWebTurn = this.runningWebTurns.get(paneId);
+    if (activeWebTurn && activeWebTurn.child.exitCode === null) {
+      return { started: false, pid: 0 };
+    }
+
+    const session = this.findSessionByPaneId(paneId);
+    if (!session) return { started: false, pid: 0 };
+
+    if (session.meta.isFeishuActiveTurn || session.isRunning) {
+      this.ensureQueueDrainWatcher(paneId);
+      return { started: false, pid: 0 };
+    }
+
+    const batch = this.popNextQueuedBatch(paneId);
+    if (!batch || !batch.promptText) return { started: false, pid: 0 };
+
+    const spawned = this.spawnWebTurn(
+      session,
+      batch.promptText,
+      preferredConversationId ?? session.conversationId
+    );
+    return { started: true, pid: spawned.pid };
+  }
+
+  public sendFollowUpMessage(
+    paneId: string,
+    text: string,
+    options?: SendFollowUpMessageOptions
+  ): SendFollowUpMessageResult {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      throw new Error('消息内容不能为空');
+    }
+
+    const session = this.findSessionByPaneId(paneId);
+    if (!session) {
+      throw new Error(`未找到飞书会话: ${paneId}`);
+    }
+
+    const mode = options?.mode ?? 'queue';
+    const webTurn = this.runningWebTurns.get(paneId) ?? null;
+    const isWebRunningTurn = Boolean(webTurn && webTurn.child.exitCode === null);
+    const isBusy = isWebRunningTurn || session.meta.isFeishuActiveTurn || session.isRunning;
+    const existingQueue = this.pendingWebQueue.get(paneId) ?? [];
+
+    if (isBusy) {
+      const item: FeishuQueuedMessageItem = {
+        id: `q_${crypto.randomBytes(6).toString('hex')}`,
+        text: trimmed,
+        queuedAt: Date.now(),
+        source: 'web',
+        removable: true,
+      };
+      const queue = this.pendingWebQueue.get(paneId) ?? [];
+      queue.push(item);
+      this.pendingWebQueue.set(paneId, queue);
+
+      if (mode === 'steer' && isWebRunningTurn) {
+        this.steerQueuedMessages(paneId);
+        return {
+          pid: webTurn?.child.pid ?? 0,
+          queued: true,
+          queueLength: this.getQueuedMessages(paneId).length,
+          steered: true,
+        };
+      }
+
+      if (!isWebRunningTurn) {
+        this.ensureQueueDrainWatcher(paneId);
+      }
+      this.onActivity?.();
+      return {
+        pid: 0,
+        queued: true,
+        queueLength: queue.length,
+        steered: false,
+      };
+    }
+
+    if (existingQueue.length > 0) {
+      const item: FeishuQueuedMessageItem = {
+        id: `q_${crypto.randomBytes(6).toString('hex')}`,
+        text: trimmed,
+        queuedAt: Date.now(),
+        source: 'web',
+        removable: true,
+      };
+      existingQueue.push(item);
+      this.pendingWebQueue.set(paneId, existingQueue);
+      const drained = this.drainNextQueuedBatch(paneId, session.conversationId);
+      return {
+        pid: drained.pid,
+        queued: false,
+        queueLength: this.getQueuedMessages(paneId).length,
+        steered: mode === 'steer',
+      };
+    }
+
+    const spawned = this.spawnWebTurn(session, trimmed, session.conversationId);
+    return {
+      pid: spawned.pid,
+      queued: false,
+      queueLength: 0,
+      steered: false,
+    };
+  }
+
+  public steerQueuedMessages(paneId: string): FeishuCardActionResponse {
+    const queue = this.pendingWebQueue.get(paneId);
+    if (!queue || queue.length === 0) {
+      return {
+        ok: false,
+        toastType: 'info',
+        message: '待执行队列为空。',
+      };
+    }
+
+    const session = this.findSessionByPaneId(paneId);
+    if (!session) {
+      return {
+        ok: false,
+        toastType: 'error',
+        message: '未找到对应的飞书会话。',
+      };
+    }
+
+    const turn = this.runningWebTurns.get(paneId) ?? null;
+    const isWebRunningTurn = Boolean(turn && turn.child.exitCode === null);
+
+    if (isWebRunningTurn && turn) {
+      turn.steeredByUser = true;
+      turn.cancelledByUser = false;
+      this.clearQueueDrainTimer(paneId);
+
+      if (turn.conversationId) {
+        this.killTurnForSteer(turn);
+      } else {
+        turn.steerPending = true;
+        if (!turn.steerTimer) {
+          turn.steerTimer = setTimeout(() => {
+            if (turn.steerPending) {
+              this.killTurnForSteer(turn);
+            }
+          }, STEER_INIT_WAIT_FALLBACK_MS);
+          turn.steerTimer.unref?.();
+        }
+      }
+      this.onActivity?.();
+      return {
+        ok: true,
+        toastType: 'success',
+        message: '已触发立刻插话，正在切入排队消息执行。',
+        updatedStatus: 'steering',
+      };
+    }
+
+    if (session.meta.isFeishuActiveTurn) {
+      this.ensureQueueDrainWatcher(paneId);
+      return {
+        ok: true,
+        toastType: 'info',
+        message: '飞书端正在执行本轮对话，排队消息将在当前回合完成后自动执行。',
+        updatedStatus: 'queued',
+      };
+    }
+
+    if (session.isRunning) {
+      this.ensureQueueDrainWatcher(paneId);
+      return {
+        ok: true,
+        toastType: 'info',
+        message: '当前有外部任务正在执行，排队消息将在完成后自动执行。',
+        updatedStatus: 'queued',
+      };
+    }
+
+    const drained = this.drainNextQueuedBatch(paneId, session.conversationId);
+    return drained.started
+      ? {
+          ok: true,
+          toastType: 'success',
+          message: '已开始执行队列中的消息。',
+          updatedStatus: 'running',
+        }
+      : {
+          ok: false,
+          toastType: 'info',
+          message: '待执行队列为空。',
+        };
+  }
+
+  public clearQueuedMessages(paneId: string): FeishuCardActionResponse {
+    const queue = this.pendingWebQueue.get(paneId);
+    const count = queue?.length ?? 0;
+    this.pendingWebQueue.delete(paneId);
+    this.clearQueueDrainTimer(paneId);
+    this.onActivity?.();
+    if (count === 0) {
+      return {
+        ok: true,
+        toastType: 'info',
+        message: '待执行队列已为空。',
+        updatedStatus: 'empty',
+      };
+    }
+    return {
+      ok: true,
+      toastType: 'success',
+      message: `已清空 ${count} 条待执行消息。`,
+      updatedStatus: 'cleared',
+    };
+  }
+
+  public removeQueuedMessage(paneId: string, itemId?: string): FeishuCardActionResponse {
+    const cleanId = itemId?.trim();
+    if (!cleanId) {
+      return {
+        ok: false,
+        toastType: 'warning',
+        message: '缺少要移除的排队消息 ID。',
+      };
+    }
+    const queue = this.pendingWebQueue.get(paneId);
+    if (!queue || queue.length === 0) {
+      return {
+        ok: false,
+        toastType: 'info',
+        message: '待执行队列已为空。',
+      };
+    }
+    const idx = queue.findIndex((item) => item.id === cleanId);
+    if (idx < 0) {
+      return {
+        ok: false,
+        toastType: 'info',
+        message: '该排队消息不存在或已开始执行。',
+      };
+    }
+    queue.splice(idx, 1);
+    if (queue.length === 0) {
+      this.pendingWebQueue.delete(paneId);
+      this.clearQueueDrainTimer(paneId);
+    }
+    this.onActivity?.();
+    return {
+      ok: true,
+      toastType: 'success',
+      message: '已移除该条排队消息。',
+      updatedStatus: 'removed',
+    };
+  }
+
   public cancelWebTurn(paneId: string): boolean {
     const turn = this.runningWebTurns.get(paneId);
     if (!turn) return false;
+    turn.cancelledByUser = true;
+    turn.steeredByUser = false;
+    turn.steerPending = false;
+    if (turn.steerTimer) {
+      clearTimeout(turn.steerTimer);
+      turn.steerTimer = null;
+    }
+    this.clearQueueDrainTimer(paneId);
     try {
       turn.child.kill('SIGTERM');
     } catch {
@@ -1829,6 +2572,853 @@ export class FeishuAgentMonitor {
     this.procScanCache = null;
     this.onActivity?.();
     return true;
+  }
+
+  public cancelRunningTurn(paneId: string): boolean {
+    return this.cancelWebTurn(paneId);
+  }
+
+  private resolveFeishuVenvPython(): string {
+    return path.join(this.feishuDir, '.venv', 'bin', 'python');
+  }
+
+  private isCardActionHelperAvailable(): boolean {
+    if (this.cardActionHelperRunner) return true;
+    return fs.existsSync(this.resolveFeishuVenvPython()) && fs.existsSync(this.configPath);
+  }
+
+  private async runCardActionHelper(
+    payload: FeishuCardActionHelperPayload,
+    timeoutMs: number
+  ): Promise<FeishuCardActionHelperResult> {
+    if (this.cardActionHelperRunner) {
+      return await this.cardActionHelperRunner(payload);
+    }
+
+    const pythonBin = this.resolveFeishuVenvPython();
+    if (!fs.existsSync(pythonBin)) {
+      return {
+        ok: false,
+        toastType: 'error',
+        message: '未找到 kata-feishu-agent Python 环境，请在飞书客户端处理该审批。',
+      };
+    }
+
+    return await new Promise<FeishuCardActionHelperResult>((resolve) => {
+      const child = spawn(pythonBin, ['-c', FEISHU_CARD_ACTION_HELPER_PY], {
+        cwd: this.feishuDir,
+        env: { ...process.env },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+      const done = (res: FeishuCardActionHelperResult) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(res);
+      };
+
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Ignore
+        }
+        done({
+          ok: false,
+          toastType: 'error',
+          message: '执行飞书审批超时，请稍后刷新查看状态或前往飞书客户端确认。',
+        });
+      }, timeoutMs);
+      timer.unref?.();
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString('utf8');
+      });
+      child.stderr?.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString('utf8');
+      });
+      child.once('error', (err) => {
+        done({
+          ok: false,
+          toastType: 'error',
+          message: `启动审批执行进程失败：${err.message}`,
+        });
+      });
+      child.once('close', (code) => {
+        const lines = stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        for (let i = lines.length - 1; i >= 0; i--) {
+          if (!lines[i].startsWith('{')) continue;
+          try {
+            const parsed = JSON.parse(lines[i]) as Partial<FeishuCardActionHelperResult>;
+            if (typeof parsed.ok === 'boolean') {
+              done({
+                ok: parsed.ok,
+                toastType:
+                  parsed.toastType === 'success' ||
+                  parsed.toastType === 'info' ||
+                  parsed.toastType === 'warning' ||
+                  parsed.toastType === 'error'
+                    ? parsed.toastType
+                    : parsed.ok
+                      ? 'success'
+                      : 'error',
+                message: typeof parsed.message === 'string' ? parsed.message : '',
+                items: Array.isArray(parsed.items) ? parsed.items : undefined,
+              });
+              return;
+            }
+          } catch {
+            // Try earlier line
+          }
+        }
+        const errHint = stderr.trim().split(/\r?\n/).slice(-1)[0] || `exit code ${code ?? 'unknown'}`;
+        done({
+          ok: false,
+          toastType: 'error',
+          message: `执行飞书审批失败：${errHint}`,
+        });
+      });
+
+      try {
+        child.stdin?.end(JSON.stringify(payload));
+      } catch {
+        // Handled by error/close events
+      }
+    });
+  }
+
+  private getTableColumns(db: Database.Database, tableName: string): Set<string> {
+    try {
+      const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name?: string }>;
+      return new Set(cols.map((c) => c.name).filter((n): n is string => Boolean(n)));
+    } catch {
+      return new Set();
+    }
+  }
+
+  private hasTable(db: Database.Database, tableName: string): boolean {
+    try {
+      const row = db
+        .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+        .get(tableName) as { name?: string } | undefined;
+      return Boolean(row?.name);
+    } catch {
+      return false;
+    }
+  }
+
+  private appendAuditLogBestEffort(
+    writeDb: Database.Database,
+    entry: {
+      actorOpenId: string;
+      chatId: string;
+      action: string;
+      target: string;
+      status: string;
+      detail: Record<string, unknown>;
+    }
+  ): void {
+    if (!this.hasTable(writeDb, 'audit_logs')) return;
+    try {
+      writeDb
+        .prepare(
+          `INSERT INTO audit_logs (timestamp, actor_open_id, chat_id, action, target, status, detail_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          new Date().toISOString(),
+          entry.actorOpenId || 'agent_monitor',
+          entry.chatId,
+          entry.action,
+          entry.target || '',
+          entry.status,
+          JSON.stringify(entry.detail)
+        );
+    } catch {
+      // Best-effort audit logging
+    }
+  }
+
+  public async handleCardAction(
+    paneId: string,
+    req: FeishuCardActionRequest
+  ): Promise<FeishuCardActionResponse> {
+    if (req.kind === 'queue') {
+      if (req.action === 'queue_steer') return this.steerQueuedMessages(paneId);
+      if (req.action === 'queue_clear') return this.clearQueuedMessages(paneId);
+      if (req.action === 'queue_remove') return this.removeQueuedMessage(paneId, req.itemId);
+      return { ok: false, toastType: 'warning', message: '不支持的队列操作。' };
+    }
+
+    if (req.kind === 'goal') {
+      return await this.handleGoalCardAction(paneId, req.action, req.goalId);
+    }
+
+    if (req.kind === 'approval') {
+      return await this.handleApprovalCardAction(paneId, req.action, [req.approvalId], false);
+    }
+
+    if (req.kind === 'approval_batch') {
+      const normalizedAction = req.action === 'approve_batch' ? 'approve' : 'cancel';
+      return await this.handleApprovalCardAction(paneId, normalizedAction, req.approvalIds, true);
+    }
+
+    return { ok: false, toastType: 'warning', message: '不支持的卡片操作类型。' };
+  }
+
+  private async handleGoalCardAction(
+    paneId: string,
+    action: 'goal_now' | 'goal_pause' | 'goal_resume' | 'goal_stop',
+    rawGoalId: string
+  ): Promise<FeishuCardActionResponse> {
+    const goalId = rawGoalId.trim();
+    if (!goalId) {
+      return { ok: false, toastType: 'warning', message: '无效的目标任务编号。' };
+    }
+
+    const cfg = this.getConfig();
+    if (!cfg || !fs.existsSync(cfg.dbPath)) {
+      return { ok: false, toastType: 'error', message: 'feishu_agent.db 不可用。' };
+    }
+
+    const session = this.findSessionByPaneId(paneId);
+    if (!session) {
+      return { ok: false, toastType: 'error', message: `未找到对应的飞书会话：${paneId}` };
+    }
+
+    let cardMessageId: string | null = null;
+    let response: FeishuCardActionResponse;
+    let shouldCancelWebTurn = false;
+
+    const writeDb = new Database(cfg.dbPath, { timeout: 5000 });
+    try {
+      writeDb.pragma('busy_timeout = 5000');
+      const cols = this.getTableColumns(writeDb, 'goal_tasks');
+      if (cols.size === 0) {
+        return { ok: false, toastType: 'error', message: '当前数据库不支持目标任务表。' };
+      }
+
+      const row = writeDb
+        .prepare(`SELECT * FROM goal_tasks WHERE goal_id = ?`)
+        .get(goalId) as Record<string, unknown> | undefined;
+      if (!row) {
+        return { ok: false, toastType: 'error', message: `未找到目标任务 ${goalId}。` };
+      }
+
+      const rowSessionKey = String(row.session_key || row.feishu_chat_id || '');
+      if (rowSessionKey !== session.chatId) {
+        return { ok: false, toastType: 'error', message: '该目标任务不属于当前飞书会话。' };
+      }
+
+      const currentStatus = String(row.status || '');
+      cardMessageId =
+        typeof row.card_message_id === 'string' && row.card_message_id.trim()
+          ? row.card_message_id.trim()
+          : null;
+
+      const nowIso = new Date().toISOString();
+      const setClauses: string[] = [];
+      const params: unknown[] = [];
+      const addField = (col: string, val: unknown) => {
+        if (cols.has(col)) {
+          setClauses.push(`${col} = ?`);
+          params.push(val);
+        }
+      };
+
+      if (action === 'goal_now') {
+        if (!['active', 'paused', 'running', 'pending'].includes(currentStatus)) {
+          return {
+            ok: false,
+            toastType: 'warning',
+            message: `目标已处于终态（${currentStatus}），无法触发立即巡检。`,
+            updatedStatus: currentStatus,
+          };
+        }
+        addField('status', 'active');
+        addField('next_run_at', nowIso);
+        addField('consecutive_failures', 0);
+        addField('last_note', '已在 Agent Monitor 触发立即巡检');
+        addField('updated_at', nowIso);
+        response = {
+          ok: true,
+          toastType: 'info',
+          message: `已触发目标 ${goalId} 立即巡检。`,
+          updatedStatus: 'active',
+        };
+      } else if (action === 'goal_pause') {
+        if (!['active', 'running', 'pending'].includes(currentStatus)) {
+          return {
+            ok: false,
+            toastType: 'warning',
+            message: `目标当前状态为 ${currentStatus}，无法暂停。`,
+            updatedStatus: currentStatus,
+          };
+        }
+        addField('status', 'paused');
+        addField('last_note', '已在 Agent Monitor 暂停监督');
+        addField('updated_at', nowIso);
+        response = {
+          ok: true,
+          toastType: 'info',
+          message: `已暂停目标 ${goalId}。`,
+          updatedStatus: 'paused',
+        };
+      } else if (action === 'goal_resume') {
+        if (currentStatus !== 'paused') {
+          return {
+            ok: false,
+            toastType: 'warning',
+            message: `目标当前状态为 ${currentStatus}，无需恢复。`,
+            updatedStatus: currentStatus,
+          };
+        }
+        addField('status', 'active');
+        addField('next_run_at', nowIso);
+        addField('consecutive_failures', 0);
+        addField('last_note', '已在 Agent Monitor 恢复监督');
+        addField('updated_at', nowIso);
+        response = {
+          ok: true,
+          toastType: 'success',
+          message: `已恢复目标 ${goalId}，即将立即巡检。`,
+          updatedStatus: 'active',
+        };
+      } else {
+        // goal_stop — write 'cancelled' to match kata-feishu-agent GoalStatus Literal['active','paused','completed','failed','cancelled']
+        if (['cancelled', 'completed', 'failed', 'stopped'].includes(currentStatus)) {
+          return {
+            ok: false,
+            toastType: 'warning',
+            message: `目标已处于终态（${currentStatus}）。`,
+            updatedStatus: currentStatus,
+          };
+        }
+        addField('status', 'cancelled');
+        addField('last_note', '已在 Agent Monitor 停止目标');
+        addField('updated_at', nowIso);
+        shouldCancelWebTurn = true;
+        response = {
+          ok: true,
+          toastType: 'info',
+          message: `已停止目标 ${goalId}。`,
+          updatedStatus: 'cancelled',
+        };
+      }
+
+      params.push(goalId, rowSessionKey);
+      const ownerWhere = cols.has('session_key') ? 'session_key = ?' : 'feishu_chat_id = ?';
+      writeDb
+        .prepare(`UPDATE goal_tasks SET ${setClauses.join(', ')} WHERE goal_id = ? AND ${ownerWhere}`)
+        .run(...params);
+    } finally {
+      writeDb.close();
+    }
+
+    if (shouldCancelWebTurn) {
+      this.cancelWebTurn(paneId);
+    }
+
+    if (cardMessageId && action !== 'goal_now' && this.isCardActionHelperAvailable()) {
+      try {
+        await this.runCardActionHelper(
+          {
+            op: 'patch_goal_card',
+            configPath: this.configPath,
+            chatId: session.chatId,
+            goalId,
+          },
+          PYTHON_CARD_PATCH_TIMEOUT_MS
+        );
+      } catch {
+        // Best-effort card patch; never fail the goal action
+      }
+    }
+
+    this.onActivity?.();
+    return response;
+  }
+
+  private async handleApprovalCardAction(
+    paneId: string,
+    action: 'approve' | 'cancel',
+    rawApprovalIds: readonly string[],
+    isBatch: boolean
+  ): Promise<FeishuCardActionResponse> {
+    const approvalIds = Array.from(
+      new Set(rawApprovalIds.map((id) => id.trim()).filter(Boolean))
+    );
+    if (approvalIds.length === 0) {
+      return { ok: false, toastType: 'warning', message: '缺少有效的审批单编号。' };
+    }
+
+    const cfg = this.getConfig();
+    if (!cfg || !fs.existsSync(cfg.dbPath)) {
+      return { ok: false, toastType: 'error', message: 'feishu_agent.db 不可用。' };
+    }
+
+    const session = this.findSessionByPaneId(paneId);
+    if (!session) {
+      return { ok: false, toastType: 'error', message: `未找到对应的飞书会话：${paneId}` };
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+
+    type ApprovalDbRow = Record<string, unknown>;
+    const loadApprovalRow = (db: Database.Database, aid: string): ApprovalDbRow | undefined =>
+      db.prepare(`SELECT * FROM pending_approvals WHERE approval_id = ?`).get(aid) as
+        | ApprovalDbRow
+        | undefined;
+
+    const updateApprovalStatus = (
+      db: Database.Database,
+      cols: Set<string>,
+      aid: string,
+      expectedStatus: string,
+      newStatus: string,
+      resultMessage?: string
+    ): number => {
+      const sets: string[] = ['status = ?'];
+      const vals: unknown[] = [newStatus];
+      if (resultMessage !== undefined && cols.has('result_message')) {
+        sets.push('result_message = ?');
+        vals.push(resultMessage);
+      }
+      if (cols.has('updated_at')) {
+        sets.push('updated_at = ?');
+        vals.push(new Date().toISOString());
+      }
+      vals.push(aid, session.chatId, expectedStatus);
+      const res = db
+        .prepare(
+          `UPDATE pending_approvals SET ${sets.join(', ')}
+           WHERE approval_id = ? AND chat_id = ? AND status = ?`
+        )
+        .run(...vals);
+      return res.changes;
+    };
+
+    if (action === 'cancel') {
+      let cancelledIds: string[] = [];
+      let expiredIds: string[] = [];
+      let skippedCount = 0;
+      let hasCardToPatch = false;
+      let singleLatestStatus: string | undefined;
+
+      const writeDb = new Database(cfg.dbPath, { timeout: 5000 });
+      try {
+        writeDb.pragma('busy_timeout = 5000');
+        const cols = this.getTableColumns(writeDb, 'pending_approvals');
+        if (cols.size === 0) {
+          return { ok: false, toastType: 'error', message: '当前数据库不支持审批单表。' };
+        }
+
+        const existingRows: Array<{ id: string; row: ApprovalDbRow }> = [];
+        for (const aid of approvalIds) {
+          const row = loadApprovalRow(writeDb, aid);
+          if (!row) continue;
+          if (String(row.chat_id || '') !== session.chatId) {
+            return {
+              ok: false,
+              toastType: 'error',
+              message: isBatch ? '包含不属于当前飞书会话的审批单。' : '该审批单不属于当前飞书会话。',
+            };
+          }
+          existingRows.push({ id: aid, row });
+        }
+
+        if (existingRows.length === 0) {
+          return {
+            ok: false,
+            toastType: 'error',
+            message: isBatch ? '未找到对应的审批单。' : `未找到审批单 ${approvalIds[0]}。`,
+          };
+        }
+
+        for (const { id, row } of existingRows) {
+          const curStatus = String(row.status || '');
+          const expMs = parseAgyTimestamp(typeof row.expires_at === 'string' ? row.expires_at : null);
+          if (curStatus === 'pending' && expMs !== null && expMs <= nowMs) {
+            updateApprovalStatus(writeDb, cols, id, 'pending', 'expired', '审批单已超时过期。');
+            expiredIds.push(id);
+            singleLatestStatus = 'expired';
+            if (typeof row.card_message_id === 'string' && row.card_message_id.trim()) {
+              hasCardToPatch = true;
+            }
+            continue;
+          }
+          if (curStatus !== 'pending') {
+            skippedCount += 1;
+            singleLatestStatus = curStatus;
+            continue;
+          }
+
+          const changes = updateApprovalStatus(
+            writeDb,
+            cols,
+            id,
+            'pending',
+            'cancelled',
+            '已在 Agent Monitor 取消本次修改。'
+          );
+          if (changes === 1) {
+            cancelledIds.push(id);
+            singleLatestStatus = 'cancelled';
+            if (typeof row.card_message_id === 'string' && row.card_message_id.trim()) {
+              hasCardToPatch = true;
+            }
+            this.appendAuditLogBestEffort(writeDb, {
+              actorOpenId: String(row.requester_open_id || 'agent_monitor'),
+              chatId: session.chatId,
+              action: 'approval_cancel',
+              target: String(row.document_id || row.doc_label || ''),
+              status: 'cancelled',
+              detail: {
+                approval_id: id,
+                action_type: String(row.action_type || ''),
+                source: 'agent_monitor',
+              },
+            });
+          } else {
+            skippedCount += 1;
+            const latest = loadApprovalRow(writeDb, id);
+            singleLatestStatus = latest ? String(latest.status || 'unknown') : 'unknown';
+          }
+        }
+      } finally {
+        writeDb.close();
+      }
+
+      if (hasCardToPatch && (cancelledIds.length > 0 || expiredIds.length > 0) && this.isCardActionHelperAvailable()) {
+        try {
+          await this.runCardActionHelper(
+            {
+              op: 'patch_approval_cards',
+              configPath: this.configPath,
+              chatId: session.chatId,
+              approvalIds: [...cancelledIds, ...expiredIds],
+            },
+            PYTHON_CARD_PATCH_TIMEOUT_MS
+          );
+        } catch {
+          // Best-effort card patch
+        }
+      }
+
+      this.onActivity?.();
+
+      if (!isBatch) {
+        const aid = approvalIds[0];
+        if (cancelledIds.length === 1) {
+          return {
+            ok: true,
+            toastType: 'info',
+            message: `已取消审批单 ${aid}。`,
+            updatedStatus: 'cancelled',
+          };
+        }
+        if (expiredIds.length === 1) {
+          return {
+            ok: false,
+            toastType: 'warning',
+            message: `审批单 ${aid} 已过期，无法取消。`,
+            updatedStatus: 'expired',
+          };
+        }
+        return {
+          ok: false,
+          toastType: 'warning',
+          message: `审批单 ${aid} 当前状态为 ${singleLatestStatus ?? 'unknown'}，无法重复操作。`,
+          updatedStatus: singleLatestStatus,
+        };
+      }
+
+      const ignored = skippedCount + expiredIds.length;
+      if (cancelledIds.length > 0) {
+        return {
+          ok: true,
+          toastType: 'info',
+          message:
+            ignored > 0
+              ? `已批量取消 ${cancelledIds.length} 项审批（另有 ${ignored} 项已处理或已过期）。`
+              : `已批量取消 ${cancelledIds.length} 项审批。`,
+          updatedStatus: 'cancelled',
+        };
+      }
+      return {
+        ok: false,
+        toastType: 'warning',
+        message: '没有可取消的待审批项（均已处理或已过期）。',
+        updatedStatus: expiredIds.length > 0 ? 'expired' : singleLatestStatus,
+      };
+    }
+
+    // ---- Approve / Approve Batch ----
+    const claimedRows: Array<{ id: string; row: ApprovalDbRow }> = [];
+    const expiredIds: string[] = [];
+    let skippedCount = 0;
+    let singleLatestStatus: string | undefined;
+
+    const writeDb = new Database(cfg.dbPath, { timeout: 5000 });
+    try {
+      writeDb.pragma('busy_timeout = 5000');
+      const cols = this.getTableColumns(writeDb, 'pending_approvals');
+      if (cols.size === 0) {
+        return { ok: false, toastType: 'error', message: '当前数据库不支持审批单表。' };
+      }
+
+      const existingRows: Array<{ id: string; row: ApprovalDbRow }> = [];
+      for (const aid of approvalIds) {
+        const row = loadApprovalRow(writeDb, aid);
+        if (!row) continue;
+        if (String(row.chat_id || '') !== session.chatId) {
+          return {
+            ok: false,
+            toastType: 'error',
+            message: isBatch ? '包含不属于当前飞书会话的审批单。' : '该审批单不属于当前飞书会话。',
+          };
+        }
+        existingRows.push({ id: aid, row });
+      }
+
+      if (existingRows.length === 0) {
+        return {
+          ok: false,
+          toastType: 'error',
+          message: isBatch ? '未找到对应的审批单。' : `未找到审批单 ${approvalIds[0]}。`,
+        };
+      }
+
+      // Check expiration & status BEFORE checking Python availability so resolved/expired states are always reported cleanly
+      const pendingCandidates: Array<{ id: string; row: ApprovalDbRow }> = [];
+      for (const entry of existingRows) {
+        const curStatus = String(entry.row.status || '');
+        const expMs = parseAgyTimestamp(
+          typeof entry.row.expires_at === 'string' ? entry.row.expires_at : null
+        );
+        if (curStatus === 'pending' && expMs !== null && expMs <= nowMs) {
+          updateApprovalStatus(writeDb, cols, entry.id, 'pending', 'expired', '审批单已超时过期。');
+          expiredIds.push(entry.id);
+          singleLatestStatus = 'expired';
+          continue;
+        }
+        if (curStatus !== 'pending') {
+          skippedCount += 1;
+          singleLatestStatus = curStatus;
+          continue;
+        }
+        pendingCandidates.push(entry);
+      }
+
+      if (pendingCandidates.length === 0) {
+        this.onActivity?.();
+        if (!isBatch) {
+          const aid = approvalIds[0];
+          if (expiredIds.length === 1) {
+            return {
+              ok: false,
+              toastType: 'warning',
+              message: `审批单 ${aid} 已过期，请重新发起修改请求。`,
+              updatedStatus: 'expired',
+            };
+          }
+          return {
+            ok: false,
+            toastType: 'warning',
+            message: `审批单 ${aid} 当前状态为 ${singleLatestStatus ?? 'unknown'}，无法重复执行。`,
+            updatedStatus: singleLatestStatus,
+          };
+        }
+        return {
+          ok: false,
+          toastType: 'warning',
+          message: '没有可执行的待审批项（均已处理或已过期）。',
+          updatedStatus: expiredIds.length > 0 ? 'expired' : singleLatestStatus,
+        };
+      }
+
+      if (!this.isCardActionHelperAvailable()) {
+        return {
+          ok: false,
+          toastType: 'error',
+          message: '未找到 kata-feishu-agent Python 运行环境，请在飞书客户端确认执行该审批。',
+        };
+      }
+
+      // Atomic CAS `pending -> approved` prevents double execution under concurrent clicks
+      for (const entry of pendingCandidates) {
+        const changes = updateApprovalStatus(
+          writeDb,
+          cols,
+          entry.id,
+          'pending',
+          'approved',
+          '已在 Agent Monitor 确认，正在执行文档修改...'
+        );
+        if (changes === 1) {
+          claimedRows.push(entry);
+        } else {
+          skippedCount += 1;
+          const latest = loadApprovalRow(writeDb, entry.id);
+          singleLatestStatus = latest ? String(latest.status || 'unknown') : 'unknown';
+        }
+      }
+    } finally {
+      writeDb.close();
+    }
+
+    if (claimedRows.length === 0) {
+      this.onActivity?.();
+      if (!isBatch) {
+        return {
+          ok: false,
+          toastType: 'warning',
+          message: `审批单 ${approvalIds[0]} 已被处理（当前状态：${singleLatestStatus ?? 'unknown'}），不会重复执行。`,
+          updatedStatus: singleLatestStatus,
+        };
+      }
+      return {
+        ok: false,
+        toastType: 'warning',
+        message: '没有可执行的待审批项（均已处理或已过期）。',
+      };
+    }
+
+    const claimedIds = claimedRows.map((c) => c.id);
+    let helperRes: FeishuCardActionHelperResult;
+    try {
+      helperRes = await this.runCardActionHelper(
+        {
+          op: 'execute_approved',
+          configPath: this.configPath,
+          chatId: session.chatId,
+          approvalIds: claimedIds,
+        },
+        PYTHON_APPROVAL_TIMEOUT_MS
+      );
+    } catch (err) {
+      helperRes = {
+        ok: false,
+        toastType: 'error',
+        message: `执行失败：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    // Reconcile any row still left in 'approved' (e.g. mock test executor or crashed subprocess)
+    const itemById = new Map((helperRes.items ?? []).map((item) => [item.approvalId, item]));
+    let executedCount = 0;
+    let failedCount = 0;
+    let firstMessage = helperRes.message;
+    let firstError = '';
+
+    const reconcileDb = new Database(cfg.dbPath, { timeout: 5000 });
+    try {
+      reconcileDb.pragma('busy_timeout = 5000');
+      const cols = this.getTableColumns(reconcileDb, 'pending_approvals');
+
+      for (const { id, row } of claimedRows) {
+        const latest = loadApprovalRow(reconcileDb, id);
+        let finalStatus = latest ? String(latest.status || 'failed') : 'failed';
+        let finalMsg =
+          latest && typeof latest.result_message === 'string' && latest.result_message.trim()
+            ? latest.result_message.trim()
+            : '';
+
+        const itemResult = itemById.get(id);
+        if (finalStatus === 'approved') {
+          const itemOk = itemResult ? itemResult.ok : helperRes.ok;
+          const nextStatus = itemOk ? 'executed' : 'failed';
+          const nextMsg =
+            itemResult?.message ||
+            helperRes.message ||
+            (itemOk ? `已执行审批单 ${id}。` : '执行审批失败。');
+          updateApprovalStatus(reconcileDb, cols, id, 'approved', nextStatus, nextMsg);
+          finalStatus = nextStatus;
+          finalMsg = nextMsg;
+          this.appendAuditLogBestEffort(reconcileDb, {
+            actorOpenId: String(row.requester_open_id || 'agent_monitor'),
+            chatId: session.chatId,
+            action: `execute_${String(row.action_type || 'approval')}`,
+            target: String(row.document_id || row.doc_label || ''),
+            status: nextStatus,
+            detail: {
+              approval_id: id,
+              action_type: String(row.action_type || ''),
+              message: nextMsg,
+              source: 'agent_monitor',
+              at: nowIso,
+            },
+          });
+        }
+
+        if (finalStatus === 'executed') {
+          executedCount += 1;
+          if (!firstMessage && finalMsg) firstMessage = finalMsg;
+        } else {
+          failedCount += 1;
+          if (!firstError) firstError = finalMsg || itemResult?.message || helperRes.message || '执行失败';
+        }
+      }
+    } finally {
+      reconcileDb.close();
+    }
+
+    this.onActivity?.();
+
+    if (!isBatch) {
+      const aid = claimedIds[0];
+      if (executedCount === 1) {
+        return {
+          ok: true,
+          toastType: 'success',
+          message: firstMessage || `已执行审批单 ${aid}。`,
+          updatedStatus: 'executed',
+        };
+      }
+      return {
+        ok: false,
+        toastType: 'error',
+        message: firstError || `审批单 ${aid} 执行失败。`,
+        updatedStatus: 'failed',
+      };
+    }
+
+    const ignored = skippedCount + expiredIds.length;
+    if (executedCount > 0 && failedCount === 0) {
+      return {
+        ok: true,
+        toastType: 'success',
+        message:
+          ignored > 0
+            ? `已批量执行 ${executedCount} 项审批（另有 ${ignored} 项已处理或已过期）。`
+            : `已批量执行 ${executedCount} 项审批。`,
+        updatedStatus: 'executed',
+      };
+    }
+    if (executedCount > 0 && failedCount > 0) {
+      return {
+        ok: true,
+        toastType: 'warning',
+        message: `批量执行部分完成：成功 ${executedCount} 项，失败 ${failedCount} 项。`,
+        updatedStatus: 'partial',
+      };
+    }
+    return {
+      ok: false,
+      toastType: 'error',
+      message: firstError
+        ? `批量执行失败（${failedCount} 项）：${firstError}`
+        : `批量执行失败（${failedCount} 项）。`,
+      updatedStatus: 'failed',
+    };
   }
 
   private persistConversationId(chatId: string, conversationId: string): void {
@@ -1867,7 +3457,19 @@ export class FeishuAgentMonitor {
 
   public close(): void {
     this.closed = true;
+    for (const timer of this.queueDrainTimers.values()) {
+      clearInterval(timer);
+    }
+    this.queueDrainTimers.clear();
+    this.pendingWebQueue.clear();
     for (const turn of this.runningWebTurns.values()) {
+      turn.cancelledByUser = true;
+      turn.steeredByUser = false;
+      turn.steerPending = false;
+      if (turn.steerTimer) {
+        clearTimeout(turn.steerTimer);
+        turn.steerTimer = null;
+      }
       try {
         turn.child.kill('SIGTERM');
       } catch {

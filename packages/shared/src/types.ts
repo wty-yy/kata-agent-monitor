@@ -112,12 +112,15 @@ export interface FeishuPendingApproval {
   summary: string;
   createdAt: number;
   expiresAt: number;
+  documentId?: string;
+  previewBefore?: string;
+  previewAfter?: string;
 }
 
 export interface FeishuGoalItem {
   goalId: string;
   taskKind: string;
-  status: string;
+  status: 'active' | 'paused' | 'running' | 'pending' | string;
   goalPrompt: string;
   iterationCount: number;
   maxIterations: number;
@@ -125,6 +128,16 @@ export interface FeishuGoalItem {
   lastRunAt: number | null;
   nextRunAt: number | null;
   lastSummary: string;
+  lastNote?: string;
+  phaseHistoryCount?: number;
+}
+
+export interface FeishuQueuedMessageItem {
+  id: string;
+  text: string;
+  queuedAt: number;
+  source: 'web' | 'feishu';
+  removable: boolean;
 }
 
 export interface FeishuWorkspaceOption {
@@ -148,6 +161,10 @@ export interface FeishuSessionMeta {
   activeGoals: FeishuGoalItem[];
   availableWorkspaces: FeishuWorkspaceOption[];
   availableAccounts: string[];
+  queuedMessages: FeishuQueuedMessageItem[];
+  queueMergeEnabled: boolean;
+  canCancelTurn: boolean;
+  canSteerQueue: boolean;
 }
 
 export interface ConversationToolStep {
