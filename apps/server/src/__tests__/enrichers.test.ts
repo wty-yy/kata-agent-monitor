@@ -1110,6 +1110,318 @@ describe('Native Agent Enrichers (Agy, Claude, Codex)', () => {
       db.close();
     }
   });
+
+  it('keeps active 3h timer (from compact transcript fallback before follow-up Q&A and unrelated task completions) and long-running cron in monitoring even with a concluded Swarm', () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'am-agy-sched-followup-'));
+    dirs.push(baseDir);
+
+    const dbPath = path.join(baseDir, 'conversation_summaries.db');
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        not_fully_idle INTEGER NOT NULL DEFAULT 0,
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time TEXT NOT NULL DEFAULT '',
+        last_user_input_time TEXT NOT NULL DEFAULT ''
+      );
+    `);
+
+    const nowMs = Date.now();
+    const timerCreatedIso = new Date(nowMs - 55 * 60 * 1000).toISOString();
+    const followUpIso = new Date(nowMs - 10 * 60 * 1000).toISOString();
+    const replyIso = new Date(nowMs - 2 * 60 * 1000).toISOString();
+    const cronCreatedIso = new Date(nowMs - 20 * 60 * 60 * 1000).toISOString();
+
+    const go2Id = '85f1004a-dac2-415c-8336-9a23ca9a949c';
+    const g1CronId = '5696ec0c-139d-44ba-b45f-cb105ced7755';
+
+    const insert = db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    insert.run(go2Id, 'Robot Getup Failure Analysis', '已完成分析', 'CASCADE_RUN_STATUS_IDLE', 1, 6516, replyIso, followUpIso);
+    insert.run(g1CronId, 'Mixed MoE CTS SMP', '巡检 #23', 'CASCADE_RUN_STATUS_IDLE', 1, 1487, replyIso, cronCreatedIso);
+    db.close();
+
+    // Case A: go2 skill moe — concluded old Swarm + 3h timer in compact transcript.jsonl BEFORE follow-up Q&A
+    //         + unrelated run_command Task completion SYSTEM_MESSAGEs + huge transcript_full.jsonl tail!
+    const go2SwarmDir = path.join(baseDir, 'brain', go2Id, '.system_generated', 'swarm');
+    fs.mkdirSync(go2SwarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(go2SwarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Implement v0.3.post13 climb safety',
+        members: {
+          coordinator: { conversation_id: go2Id, role: 'coordinator', phase: 'RUNNING', killed: false },
+          verifier: { role: 'worker', phase: 'RUNNING', killed: false },
+        },
+      })
+    );
+    fs.writeFileSync(
+      path.join(go2SwarmDir, 'board.jsonl'),
+      JSON.stringify({ seq: 60, agent: 'coordinator', text: '[done] v0.3.post13 launched' }) + '\n'
+    );
+
+    const go2LogsDir = path.join(baseDir, 'brain', go2Id, '.system_generated', 'logs');
+    fs.mkdirSync(go2LogsDir, { recursive: true });
+    const go2CompactEntries = [
+      {
+        step_index: 6432,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: timerCreatedIso,
+        tool_calls: [
+          {
+            name: 'schedule',
+            arguments: JSON.stringify({
+              DurationSeconds: '10800',
+              Prompt: 'Verify Track B (post18_skill5, GPU 2) finished model_5000.pt',
+            }),
+          },
+        ],
+      },
+      {
+        step_index: 6434,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: timerCreatedIso,
+        content: `Tool is running as a background task with task id: ${go2Id}/task-6434\nTask Description: Timer: 3h, Prompt: Verify Track B`,
+      },
+      {
+        step_index: 6440,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: followUpIso,
+        content: '<USER_REQUEST>\n分析这次 MuJoCo 仿真测试中 post18 四专家表现\n</USER_REQUEST>',
+      },
+      {
+        step_index: 6485,
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: followUpIso,
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${followUpIso} sender=${go2Id}/task-6485 priority=MESSAGE_PRIORITY_HIGH content=Task id "${go2Id}/task-6485" finished with result:\nDone`,
+      },
+      {
+        step_index: 6515,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: replyIso,
+        content: '已完成数据包解压、5 段逐帧碰撞/门控解析。',
+      },
+    ];
+    fs.writeFileSync(
+      path.join(go2LogsDir, 'transcript.jsonl'),
+      go2CompactEntries.map((e) => JSON.stringify(e)).join('\n') + '\n'
+    );
+    // Simulate >512KB of tool outputs in transcript_full.jsonl pushing the timer & USER_INPUT out of tail
+    const bigToolPayload = 'x'.repeat(120 * 1024);
+    const go2FullEntries = [
+      ...go2CompactEntries.slice(0, 3),
+      ...Array.from({ length: 6 }, (_, idx) => ({
+        step_index: 6450 + idx,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: followUpIso,
+        content: bigToolPayload,
+      })),
+      go2CompactEntries[4],
+    ];
+    fs.writeFileSync(
+      path.join(go2LogsDir, 'transcript_full.jsonl'),
+      go2FullEntries.map((e) => JSON.stringify(e)).join('\n') + '\n'
+    );
+
+    // Case B: g1:1.1 — concluded Swarm + hourly cron > 90 entries ago (before last-80 tail slice) + 23 cron wakeups
+    const g1SwarmDir = path.join(baseDir, 'brain', g1CronId, '.system_generated', 'swarm');
+    fs.mkdirSync(g1SwarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(g1SwarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'SMP v1.1.5 Stand Split',
+        members: {
+          coordinator: { conversation_id: g1CronId, role: 'coordinator', phase: 'RUNNING', killed: false },
+          monitor: { role: 'worker', phase: 'RUNNING', killed: false },
+        },
+      })
+    );
+    fs.writeFileSync(
+      path.join(g1SwarmDir, 'board.jsonl'),
+      JSON.stringify({ seq: 31, agent: 'coordinator', text: '[done] SMP v1.1.5 launched' }) + '\n'
+    );
+
+    const g1LogsDir = path.join(baseDir, 'brain', g1CronId, '.system_generated', 'logs');
+    fs.mkdirSync(g1LogsDir, { recursive: true });
+    const g1Entries: unknown[] = [
+      {
+        step_index: 1300,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: cronCreatedIso,
+        tool_calls: [
+          {
+            name: 'schedule',
+            arguments: JSON.stringify({
+              CronExpression: '0 * * * *',
+              Prompt: 'Hourly /goal check for v1.1.6',
+            }),
+          },
+        ],
+      },
+      {
+        step_index: 1301,
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: cronCreatedIso,
+        content: `Tool is running as a background task with task id: ${g1CronId}/task-1301\nTask Description: Cron: 0 * * * *`,
+      },
+    ];
+    for (let k = 0; k < 25; k++) {
+      const tickIso = new Date(nowMs - (25 - k) * 60 * 1000).toISOString();
+      g1Entries.push(
+        {
+          step_index: 1310 + k * 4,
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: tickIso,
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${g1CronId}/task-1301 content=Hourly /goal check`,
+        },
+        {
+          step_index: 1311 + k * 4,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: tickIso,
+          tool_calls: [{ name: 'run_command', arguments: '{"CommandLine":"tmux capture-pane"}' }],
+        },
+        {
+          step_index: 1312 + k * 4,
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: tickIso,
+          content: 'OK',
+        },
+        {
+          step_index: 1313 + k * 4,
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: tickIso,
+          content: `巡检 #${k + 1}：稳步运行。`,
+        }
+      );
+    }
+    fs.writeFileSync(
+      path.join(g1LogsDir, 'transcript_full.jsonl'),
+      g1Entries.map((e) => JSON.stringify(e)).join('\n') + '\n'
+    );
+
+    const enricher = new AgyEnricher(baseDir);
+    try {
+      const go2Res = enricher.enrich(go2Id, nowMs);
+      expect(go2Res).not.toBeNull();
+      expect(go2Res!.isRunning).toBe(false);
+      expect(go2Res!.isMonitoring).toBe(true);
+      expect(go2Res!.dispatchedWorkInCurrentTurn).toBe(false);
+      expect(go2Res!.goalProgress?.active).toBe(true);
+      expect(go2Res!.goalProgress?.mode).toBe('schedule');
+      expect(go2Res!.goalProgress?.scheduleInfo?.kind).toBe('timer');
+      expect(go2Res!.goalProgress?.scheduleInfo?.intervalText).toBe('每 3 小时');
+
+      const g1Res = enricher.enrich(g1CronId, nowMs);
+      expect(g1Res).not.toBeNull();
+      expect(g1Res!.isRunning).toBe(false);
+      expect(g1Res!.isMonitoring).toBe(true);
+      expect(g1Res!.goalProgress?.active).toBe(true);
+      expect(g1Res!.goalProgress?.mode).toBe('schedule');
+      expect(g1Res!.goalProgress?.scheduleInfo?.kind).toBe('cron');
+      expect(g1Res!.goalProgress?.scheduleInfo?.intervalText).toBe('Cron 0 * * * *');
+    } finally {
+      enricher.close();
+    }
+  });
+
+  it('keeps an active Swarm in monitoring across Conversation compacted, wake_mode=working, and >2m worker handoff gaps', () => {
+    const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'am-agy-swarm-handoff-'));
+    dirs.push(baseDir);
+
+    const dbPath = path.join(baseDir, 'conversation_summaries.db');
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        not_fully_idle INTEGER NOT NULL DEFAULT 0,
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time TEXT NOT NULL DEFAULT '',
+        last_user_input_time TEXT NOT NULL DEFAULT ''
+      );
+    `);
+
+    const coordId = '88fd75fe-4f05-461b-b326-5987903041bf';
+    const worker1Id = '012369e1-b583-40fe-9d73-909145e46764';
+    const worker2Id = '95de0288-1c6b-4560-b814-663cbbf2c2fd';
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const workerRecentIso = new Date(nowMs - 45 * 1000).toISOString();
+
+    const insert = db.prepare(`INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    // Coordinator finished replying to user (clean final reply), waiting on Swarm workers (not_fully_idle=1)
+    insert.run(coordId, 'Agent Monitor', '已派发 3 路修复', 'CASCADE_RUN_STATUS_IDLE', 1, 4711, nowIso, nowIso);
+    // Worker 1 momentarily IDLE between turns (45s ago), Worker 2 has zero timestamp in DB
+    insert.run(worker1Id, '', '', 'CASCADE_RUN_STATUS_IDLE', 0, 65, workerRecentIso, '');
+    insert.run(worker2Id, '', '', 'CASCADE_RUN_STATUS_IDLE', 0, 0, '0001-01-01 00:00:00+00:00', '');
+    db.close();
+
+    const swarmDir = path.join(baseDir, 'brain', coordId, '.system_generated', 'swarm');
+    fs.mkdirSync(swarmDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(swarmDir, 'members.json'),
+      JSON.stringify({
+        title: 'Fix Alt-Screen Scroll Overlays & Monitoring State Leaks',
+        members: {
+          coordinator: { conversation_id: coordId, role: 'coordinator', phase: 'RUNNING', wake_mode: 'mentions', killed: false },
+          'wheel-sync-auditor': { conversation_id: worker1Id, role: 'worker', phase: 'RUNNING', wake_mode: 'anything', killed: false },
+          'monitoring-state-fixer': { conversation_id: worker2Id, role: 'worker', phase: 'RUNNING', wake_mode: 'working', killed: false },
+        },
+      })
+    );
+    const boardPath = path.join(swarmDir, 'board.jsonl');
+    fs.writeFileSync(
+      boardPath,
+      [
+        JSON.stringify({ seq: 159, agent: 'coordinator', text: '[done] Previous round done' }),
+        JSON.stringify({ seq: 163, agent: 'coordinator', kind: 'brief', text: '@monitoring-state-fixer Fix state leaks' }),
+      ].join('\n') + '\n'
+    );
+    // Set board.jsonl mtime to 5 minutes ago (> old 2m limit, within new 10m handoff window)
+    const fiveMinAgo = new Date(nowMs - 5 * 60 * 1000);
+    fs.utimesSync(boardPath, fiveMinAgo, fiveMinAgo);
+
+    const logsDir = path.join(baseDir, 'brain', coordId, '.system_generated', 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(logsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ step_index: 4700, type: 'USER_INPUT', status: 'DONE', created_at: nowIso, content: '<USER_REQUEST>修复最近完成泄露</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 4701, type: 'CHECKPOINT', status: 'DONE', created_at: nowIso, content: '# Resuming from a compaction' }),
+        JSON.stringify({ step_index: 4710, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: nowIso, content: '已新增 monitoring-state-fixer 并行修复。' }),
+      ].join('\n') + '\n'
+    );
+
+    const enricher = new AgyEnricher(baseDir);
+    try {
+      const res = enricher.enrich(coordId, nowMs);
+      expect(res).not.toBeNull();
+      expect(res!.isRunning).toBe(false);
+      expect(res!.isMonitoring).toBe(true);
+      expect(res!.goalProgress?.active).toBe(true);
+      expect(res!.goalProgress?.mode).toBe('swarm');
+      expect(res!.goalProgress?.swarmInfo?.activeWorkers).toBeGreaterThanOrEqual(1);
+    } finally {
+      enricher.close();
+    }
+  });
 });
 
 describe('Agent Detector remote patterns', () => {

@@ -3126,4 +3126,268 @@ describe('State machine & priority queue', () => {
     expect(hydratedDispatched.pane.monitoringReplyUnread).toBeUndefined();
     expect(hydratedDispatched.shouldPersist).toBe(true);
   });
+
+  it('keeps go2 skill moe (Swarm Done + 3h timer running) and g1 getup smp e2e (Swarm Done + cron running) in monitoring across follow-up Q&A completion, never idle or completed', () => {
+    const go2Raw = makeRawPane({ paneId: '%32', sessionName: 'go2', windowIndex: 1, paneIndex: 2 });
+    const go2ConvId = '85f1004a-dac2-415c-8336-9a23ca9a949c';
+    const go2Screen = [
+      '  已完成数据包解压与 5 模型对比分析。',
+      '────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────',
+      '  ● Swarm(Implement, verify & launch v0.3.post13 climb …)  Done · 60 posts · alt+s board · alt+x dismiss',
+      '  ● [15:06:54] 3h timer running',
+      '────────────────────────────────────────────────────────────────────────',
+      '-- INSERT -- ? for shortcuts                 Gemini Neon · high · 1 task(s) · /tasks',
+    ].join('\n');
+
+    // Poll 1: initial hydration even when native missed the timer (scrolled out of transcript tail)
+    const p1 = evaluatePaneTransition({
+      hostId: '4090_133',
+      hostName: '4090_133',
+      raw: go2Raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: go2ConvId,
+      plainCapture: go2Screen,
+      native: {
+        conversationTitle: 'go2 skill moe',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 6434,
+        isRunning: false,
+        isMonitoring: false,
+        latestPrompt: '/goal 全程监督 post18 训练',
+        lastPromptAtMs: 10_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: true,
+        latestReply: { format: 'markdown', preview: '已设置 3h 定时巡检', fullText: '已设置 3h 定时巡检', capturedAt: 11_000 },
+        goalProgress: null,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 20_000,
+    });
+    expect(p1.pane.status).toBe('monitoring');
+    expect(p1.pane.goalProgress?.active).toBe(true);
+    expect(p1.pane.goalProgress?.mode).toBe('schedule');
+    expect(p1.pane.goalProgress?.scheduleInfo?.kind).toBe('timer');
+
+    // Poll 2: user sends follow-up Q&A while 3h timer keeps running
+    const p2 = evaluatePaneTransition({
+      hostId: '4090_133',
+      hostName: '4090_133',
+      raw: go2Raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: go2ConvId,
+      plainCapture: go2Screen,
+      native: {
+        conversationTitle: 'go2 skill moe',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        stepCount: 6480,
+        isRunning: true,
+        isMonitoring: false,
+        latestPrompt: '分析这次 MuJoCo 仿真测试表现',
+        lastPromptAtMs: 30_000,
+        hasReplyForLatestPrompt: false,
+        dispatchedWorkInCurrentTurn: false,
+        latestReply: p1.pane.latestReply,
+        goalProgress: null,
+        source: 'hybrid',
+      },
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 31_000,
+    });
+    expect(p2.pane.status).toBe('running');
+
+    // Poll 3: follow-up Q&A finishes cleanly while 3h timer is STILL running on screen
+    // Must become monitoring + monitoringReplyUnread=true (dual green+purple), NEVER idle/completed!
+    const p3 = evaluatePaneTransition({
+      hostId: '4090_133',
+      hostName: '4090_133',
+      raw: go2Raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: go2ConvId,
+      plainCapture: go2Screen,
+      native: {
+        conversationTitle: 'go2 skill moe',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 6516,
+        isRunning: false,
+        isMonitoring: false,
+        latestPrompt: '分析这次 MuJoCo 仿真测试表现',
+        lastPromptAtMs: 30_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: false,
+        latestReply: { format: 'markdown', preview: '已完成数据包解压与 5 模型对比分析', fullText: '已完成数据包解压与 5 模型对比分析', capturedAt: 40_000 },
+        goalProgress: null,
+        source: 'hybrid',
+      },
+      prev: p2.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 41_000,
+    });
+    expect(p3.pane.status).toBe('monitoring');
+    expect(p3.pane.unread).toBe(true);
+    expect(p3.pane.monitoringReplyUnread).toBe(true);
+    expect(p3.pane.goalProgress?.active).toBe(true);
+    expect(p3.pane.goalProgress?.mode).toBe('schedule');
+    expect(p3.emittedEvent).toBe('completed');
+
+    // g1 getup smp e2e: Swarm(...) Done + `[16:02:19] cron (every 2 hours) running`
+    const g1Raw = makeRawPane({ paneId: '%419', sessionName: 'g1', windowIndex: 1, paneIndex: 4 });
+    const g1Screen = [
+      '  v0.2.5.post28 巡检正常。继续后台看护。',
+      '────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────',
+      '  ● Swarm(Implement v0.2.5.post27 5-skill getup fix, com…)  Done · 144 posts · alt+s board · alt+x dismiss',
+      '  ● [16:02:19] cron (every 2 hours) running',
+      '────────────────────────────────────────────────────────────────────────',
+      '-- INSERT -- ? for shortcuts                 Gemini Neon · xhigh · 1 task(s) · /tasks',
+    ].join('\n');
+
+    const g1Res = evaluatePaneTransition({
+      hostId: '4090_133',
+      hostName: '4090_133',
+      raw: g1Raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: '8d3464a2-f538-4347-a4a5-b9d7526aa4ee',
+      plainCapture: g1Screen,
+      native: {
+        conversationTitle: 'g1 getup smp e2e',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 1775,
+        isRunning: false,
+        isMonitoring: false,
+        latestPrompt: '目前的训练表现是否有提升',
+        lastPromptAtMs: 15_000,
+        hasReplyForLatestPrompt: true,
+        latestReply: { format: 'markdown', preview: '巡检正常', fullText: '巡检正常', capturedAt: 42_000 },
+        goalProgress: null,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 45_000,
+    });
+    expect(g1Res.pane.status).toBe('monitoring');
+    expect(g1Res.pane.goalProgress?.active).toBe(true);
+    expect(g1Res.pane.goalProgress?.mode).toBe('schedule');
+    expect(g1Res.pane.goalProgress?.scheduleInfo?.kind).toBe('cron');
+  });
+
+  it('keeps active Swarm (host:7.2) in monitoring across Conversation compacted and transient native monitoring drops while live Agent workers are on screen', () => {
+    const raw = makeRawPane({ paneId: '%158', sessionName: 'host', windowIndex: 7, paneIndex: 2 });
+    const convId = '88fd75fe-4f05-461b-b326-5987903041bf';
+    const activeSwarmGoal = {
+      mode: 'swarm' as const,
+      active: true,
+      goalTitle: 'Fix Alt-Screen Scroll Overlays & Monitoring State Leaks',
+      phaseLabel: 'Swarm 协作中 · 2/4 成员',
+      steps: [],
+      doneSteps: 0,
+      totalSteps: 0,
+      percent: null,
+      currentStep: null,
+      scheduleInfo: null,
+      swarmInfo: {
+        title: 'Fix Alt-Screen Scroll Overlays & Monitoring State Leaks',
+        activeWorkers: 2,
+        totalWorkers: 4,
+        postCount: 163,
+      },
+      updatedAt: 10_000,
+    };
+    const swarmScreen = [
+      '  Conversation compacted',
+      '  已经新增第 3 位 Swarm 成员 monitoring-state-fixer 与前两路并行排查修复。',
+      '────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────',
+      '  ● Swarm(Fix Alt-Screen Overlay Lines & Sticky Prompt Sync)  coordinator: @monitoring-state-fixer … · 163 posts · alt+s board · alt+x dismiss',
+      '  ● Agent(worker: Swarm Worker (monitoring-state-fixer))  Inspecting state-machine · 1m12s',
+      '  ● Agent(worker: Swarm Worker (stitcher-overlay-fixer))  Editing files · 9m42s',
+      '────────────────────────────────────────────────────────────────────────',
+      '-- INSERT -- ? for shortcuts                 Gemini Neon · xhigh · 2 subagents · /agents',
+    ].join('\n');
+
+    // Poll 1: Swarm monitoring
+    const p1 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: swarmScreen,
+      native: {
+        conversationTitle: 'Agent monitor',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 4711,
+        isRunning: false,
+        isMonitoring: true,
+        latestPrompt: '修复最近完成泄露',
+        lastPromptAtMs: 10_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: true,
+        latestReply: { format: 'markdown', preview: '已派发 3 路并行修复', fullText: '已派发 3 路并行修复', capturedAt: 11_000 },
+        goalProgress: activeSwarmGoal,
+        source: 'hybrid',
+      },
+      prev: null,
+      persisted: null,
+      isInitialPoll: true,
+      silenceThresholdMs: 4000,
+      now: 12_000,
+    });
+    expect(p1.pane.status).toBe('monitoring');
+
+    // Poll 2: transient tick right after compaction / worker handoff where native momentarily reports
+    // isMonitoring=false while live footer still shows Agent(worker: ...) and 2 subagents
+    const p2 = evaluatePaneTransition({
+      hostId: 'local',
+      hostName: '本机',
+      raw,
+      isAgent: true,
+      agentKind: 'agy',
+      conversationId: convId,
+      plainCapture: swarmScreen,
+      native: {
+        conversationTitle: 'Agent monitor',
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        stepCount: 4711,
+        isRunning: false,
+        isMonitoring: false,
+        latestPrompt: '修复最近完成泄露',
+        lastPromptAtMs: 10_000,
+        hasReplyForLatestPrompt: true,
+        dispatchedWorkInCurrentTurn: true,
+        latestReply: p1.pane.latestReply,
+        goalProgress: null,
+        source: 'hybrid',
+      },
+      prev: p1.runtime,
+      persisted: null,
+      isInitialPoll: false,
+      silenceThresholdMs: 4000,
+      now: 14_000,
+    });
+    expect(p2.pane.status).toBe('monitoring');
+    expect(p2.pane.goalProgress?.active).toBe(true);
+    expect(p2.pane.goalProgress?.mode).toBe('swarm');
+    expect(p2.emittedEvent).toBeNull();
+  });
 });

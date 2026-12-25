@@ -287,6 +287,288 @@ export function detectNeedsAttention(plain: string): AttentionDetectionResult {
   return { waiting: false, hint: null };
 }
 
+interface ParsedLiveFooter {
+  swarmBanner: {
+    title: string;
+    postCount: number;
+    isDone: boolean;
+  } | null;
+  scheduleInfo: GoalProgress['scheduleInfo'];
+  bgTaskHint: string | null;
+  agentLineCount: number;
+  hasSwarmWorkerAgent: boolean;
+  firstAgentHint: string | null;
+  footerTaskCount: number;
+  footerSubagentCount: number;
+}
+
+const FOOTER_STATUS_BAR_LINE_REGEX =
+  /^(?:--\s*(?:INSERT|NORMAL|VISUAL|REPLACE)\s*--|\?\s+for\s+shortcuts|esc(?:ape)?\s+to\s+(?:cancel|interrupt|dismiss)|press\s+esc\s+again\b|(?:gemini|claude|gpt-|o[134]-)\b)/i;
+
+const FOOTER_WIDGET_LINE_REGEX =
+  /^(?:●\s*(?:Swarm\(|Agent\(|\[\d{2}:\d{2}:\d{2}\])|↓\s*\d+\s+more\b)/i;
+
+function extractLiveFooterLines(plain: string): string[] {
+  if (!plain) return [];
+  const normalized = stripAnsi(plain);
+  const nonEmptyLines = normalized
+    .split('\n')
+    .map((l) => stripSideBoxBorders(l).trim())
+    .filter((l) => l.length > 0);
+
+  if (nonEmptyLines.length === 0) return [];
+
+  const tail = nonEmptyLines.slice(-18);
+
+  // Prefer the bottom input prompt line (`>` / `❯` / `›`) framed by horizontal box dividers.
+  let promptIdx = -1;
+  for (let i = tail.length - 1; i >= 0; i--) {
+    if (!/^[>❯›](?:\s|$)/.test(tail[i])) continue;
+    const prevIsBox = i > 0 && PURE_BOX_LINE_REGEX.test(tail[i - 1]);
+    const nextIsBox = i + 1 < tail.length && PURE_BOX_LINE_REGEX.test(tail[i + 1]);
+    if (prevIsBox || nextIsBox) {
+      promptIdx = i;
+      break;
+    }
+    if (promptIdx === -1 && /^[>❯›]\s*$/.test(tail[i]) && i >= tail.length - 10) {
+      promptIdx = i;
+    }
+  }
+
+  if (promptIdx >= 0) {
+    let startIdx = promptIdx + 1;
+    // Skip any multiline user draft lines inside the input box up to its closing horizontal rule
+    for (let i = promptIdx + 1; i < tail.length; i++) {
+      if (PURE_BOX_LINE_REGEX.test(tail[i])) {
+        startIdx = i + 1;
+        break;
+      }
+      if (FOOTER_WIDGET_LINE_REGEX.test(tail[i]) || FOOTER_STATUS_BAR_LINE_REGEX.test(tail[i])) {
+        startIdx = i;
+        break;
+      }
+    }
+    return tail.slice(startIdx);
+  }
+
+  // Fallback when prompt line isn't in capture: walk strictly backward from the very bottom
+  // over contiguous TUI chrome/widget lines so conversation prose above can never match.
+  const footer: string[] = [];
+  for (let i = tail.length - 1; i >= 0; i--) {
+    const line = tail[i];
+    if (
+      PURE_BOX_LINE_REGEX.test(line) ||
+      FOOTER_WIDGET_LINE_REGEX.test(line) ||
+      FOOTER_STATUS_BAR_LINE_REGEX.test(line) ||
+      /\b[1-9]\d*\s+(?:task\(s\)\s*·\s*\/tasks|subagents?\s*·\s*\/agents)\b/i.test(line)
+    ) {
+      footer.unshift(line);
+    } else {
+      break;
+    }
+  }
+  return footer;
+}
+
+function parseLiveFooter(plain: string): ParsedLiveFooter {
+  const footerLines = extractLiveFooterLines(plain);
+  let swarmBanner: ParsedLiveFooter['swarmBanner'] = null;
+  let scheduleInfo: GoalProgress['scheduleInfo'] = null;
+  let bgTaskHint: string | null = null;
+  let agentLineCount = 0;
+  let hiddenMoreCount = 0;
+  let hasSwarmWorkerAgent = false;
+  let firstAgentHint: string | null = null;
+  let footerTaskCount = 0;
+  let footerSubagentCount = 0;
+
+  for (const line of footerLines) {
+    if (PURE_BOX_LINE_REGEX.test(line)) continue;
+
+    // 1. Swarm banner: `● Swarm(Title)  Done · 60 posts · ...` or `● Swarm(Title)  worker: ... · 163 posts · ...`
+    const swarmMatch =
+      line.match(/^●\s*Swarm\((.+?)\)\s{2,}(.+)$/) ??
+      line.match(/^●\s*Swarm\(([^)]+)\)\s+(.+)$/);
+    if (swarmMatch) {
+      const title = swarmMatch[1].trim();
+      const rest = swarmMatch[2];
+      const isDone = /\bDone\s*·|\[done\]/i.test(rest);
+      const postsMatch = rest.match(/(\d+)\s+posts?/i);
+      const postCount = postsMatch ? Number.parseInt(postsMatch[1], 10) : 0;
+      swarmBanner = { title, postCount, isDone };
+      continue;
+    }
+
+    // 2. Active timer / cron / background task:
+    //    `● [15:06:54] 3h timer running`
+    //    `● [17:52:29] cron (every hour) running`
+    //    `● [16:02:19] cron (every 2 hours) running`
+    const taskMatch = line.match(/^●\s*\[\d{2}:\d{2}:\d{2}\]\s+(.+?)\s+running(?:\s*[….]*)?$/i);
+    if (taskMatch) {
+      const desc = taskMatch[1].trim();
+      const cronMatch = desc.match(/^cron\b(?:\s*\(([^)]+)\))?/i);
+      const timerMatch = desc.match(/^((?:\d+\s*[dhms])+)\s+timer\b/i);
+      if (cronMatch) {
+        const inner = cronMatch[1]?.trim();
+        scheduleInfo = {
+          kind: 'cron',
+          intervalText: inner ? `Cron (${inner})` : 'Cron 定时',
+          prompt: desc.slice(0, 120),
+          nextWakeAt: null,
+        };
+      } else if (timerMatch) {
+        const dur = timerMatch[1].replace(/\s+/g, '');
+        scheduleInfo = {
+          kind: 'timer',
+          intervalText: `${dur} 定时`,
+          prompt: desc.slice(0, 120),
+          nextWakeAt: null,
+        };
+      } else {
+        bgTaskHint = line.replace(/^●\s*/, '').slice(0, 90);
+      }
+      continue;
+    }
+
+    // 3. Active subagent / Swarm worker line:
+    //    `● Agent(worker: Swarm Worker (monitoring-state-fixer))  Inspect ... · 12s`
+    const agentMatch = line.match(/^●\s*Agent\((.+)/);
+    if (agentMatch) {
+      agentLineCount += 1;
+      if (/swarm\s+worker|worker:/i.test(agentMatch[1])) {
+        hasSwarmWorkerAgent = true;
+      }
+      if (!firstAgentHint) {
+        firstAgentHint = line.replace(/^●\s*/, '').slice(0, 90);
+      }
+      continue;
+    }
+
+    // Overflow counter below `● Agent(...)` lines (`↓ 1 more`)
+    const moreMatch = line.match(/^↓\s*(\d+)\s+more\b/i);
+    if (moreMatch && agentLineCount > 0) {
+      hiddenMoreCount += Number.parseInt(moreMatch[1], 10) || 0;
+      continue;
+    }
+
+    // 4. Bottom status bar task / subagent counters (`1 task(s) · /tasks`, `3 subagents · /agents`)
+    const tasksCountMatch = line.match(/\b([1-9]\d*)\s+task\(s\)\s*·\s*\/tasks\b/i);
+    if (tasksCountMatch) {
+      footerTaskCount = Math.max(footerTaskCount, Number.parseInt(tasksCountMatch[1], 10) || 0);
+    }
+    const subagentsCountMatch = line.match(/\b([1-9]\d*)\s+subagents?\s*·\s*\/agents\b/i);
+    if (subagentsCountMatch) {
+      footerSubagentCount = Math.max(
+        footerSubagentCount,
+        Number.parseInt(subagentsCountMatch[1], 10) || 0
+      );
+    }
+  }
+
+  if (agentLineCount > 0 && hiddenMoreCount > 0) {
+    agentLineCount += hiddenMoreCount;
+  }
+
+  return {
+    swarmBanner,
+    scheduleInfo,
+    bgTaskHint,
+    agentLineCount,
+    hasSwarmWorkerAgent,
+    firstAgentHint,
+    footerTaskCount,
+    footerSubagentCount,
+  };
+}
+
+/**
+ * Extracts strictly LIVE TUI footer activity (active timer/cron/background task rows,
+ * live `N task(s) · /tasks`, active `● Agent(...)` subagent rows, and `N subagents · /agents`)
+ * rendered below the bottom input prompt bar.
+ *
+ * Safe to merge alongside native enrichers: never matches stale scrollback prose above the
+ * prompt bar and never triggers on an idle Swarm banner alone (even without `Done ·`).
+ */
+export function extractTerminalLiveFooterActivity(
+  plain: string,
+  now: number = Date.now()
+): GoalProgress | null {
+  const parsed = parseLiveFooter(plain);
+  const hasActiveSubagent = parsed.agentLineCount > 0 || parsed.footerSubagentCount > 0;
+  const hasActiveTask =
+    parsed.scheduleInfo !== null || parsed.bgTaskHint !== null || parsed.footerTaskCount > 0;
+
+  if (!hasActiveSubagent && !hasActiveTask) {
+    return null;
+  }
+
+  if (hasActiveSubagent) {
+    const activeWorkers = Math.max(parsed.agentLineCount, parsed.footerSubagentCount, 1);
+    const isSwarm =
+      Boolean(parsed.swarmBanner && !parsed.swarmBanner.isDone) || parsed.hasSwarmWorkerAgent;
+    const title = parsed.swarmBanner && !parsed.swarmBanner.isDone ? parsed.swarmBanner.title : null;
+    const phaseLabel = isSwarm
+      ? `Swarm 协作中 · ${activeWorkers} 个活跃成员`
+      : `子代理运行中 · ${activeWorkers} 个`;
+
+    return {
+      mode: isSwarm ? 'swarm' : 'background',
+      active: true,
+      goalTitle: title,
+      phaseLabel: phaseLabel.slice(0, 120),
+      steps: [],
+      doneSteps: 0,
+      totalSteps: 0,
+      percent: null,
+      currentStep: parsed.firstAgentHint,
+      scheduleInfo: parsed.scheduleInfo,
+      swarmInfo: isSwarm
+        ? {
+            title: title || 'Swarm',
+            activeWorkers,
+            totalWorkers: activeWorkers,
+            postCount: parsed.swarmBanner?.postCount ?? 0,
+          }
+        : null,
+      updatedAt: now,
+    };
+  }
+
+  if (parsed.scheduleInfo) {
+    return {
+      mode: 'schedule',
+      active: true,
+      goalTitle: null,
+      phaseLabel: `定时监督中 · ${parsed.scheduleInfo.intervalText}`.slice(0, 120),
+      steps: [],
+      doneSteps: 0,
+      totalSteps: 0,
+      percent: null,
+      currentStep: null,
+      scheduleInfo: parsed.scheduleInfo,
+      swarmInfo: null,
+      updatedAt: now,
+    };
+  }
+
+  const hint =
+    parsed.bgTaskHint ?? `后台任务运行中 · ${parsed.footerTaskCount} 项`;
+  return {
+    mode: 'background',
+    active: true,
+    goalTitle: null,
+    phaseLabel: (parsed.bgTaskHint ? `后台运行 · ${parsed.bgTaskHint}` : hint).slice(0, 120),
+    steps: [],
+    doneSteps: 0,
+    totalSteps: 0,
+    percent: null,
+    currentStep: parsed.bgTaskHint,
+    scheduleInfo: null,
+    swarmInfo: null,
+    updatedAt: now,
+  };
+}
+
 /**
  * Universal tmux capture-based detector for /goal, scheduled monitoring, active swarms,
  * background commands, and checklist progress. Works identically on local and remote SSH hosts.
@@ -307,54 +589,84 @@ export function extractTerminalGoalProgress(
   const recentLines = lines.slice(-55);
   const bottomLines = lines.slice(-14);
   const joinedRecent = recentLines.join('\n');
+  const liveFooter = parseLiveFooter(plain);
 
   // 1. Active Swarm banner (e.g. "● Swarm(Title) worker-1: ... · 13 posts" without "Done ·")
+  //    or live `● Agent(...)` / `N subagents · /agents` footer indicators.
   let swarmInfo: GoalProgress['swarmInfo'] = null;
   let swarmActive = false;
-  for (let i = bottomLines.length - 1; i >= 0; i--) {
-    const line = bottomLines[i];
-    const m = line.match(/Swarm\(([^)]+)\)\s+(.+)/);
-    if (m) {
-      const title = m[1].trim();
-      const rest = m[2];
-      const isDone = /\bDone\s*·|\[done\]/i.test(rest);
-      const postsMatch = rest.match(/(\d+)\s+posts?/i);
-      const postCount = postsMatch ? Number.parseInt(postsMatch[1], 10) : 0;
-      if (!isDone) {
-        swarmActive = true;
-        swarmInfo = {
-          title,
-          activeWorkers: 1,
-          totalWorkers: 1,
-          postCount,
-        };
+  const liveSubagents = Math.max(liveFooter.agentLineCount, liveFooter.footerSubagentCount);
+  if (liveFooter.swarmBanner && !liveFooter.swarmBanner.isDone) {
+    swarmActive = true;
+    swarmInfo = {
+      title: liveFooter.swarmBanner.title,
+      activeWorkers: Math.max(liveSubagents, 1),
+      totalWorkers: Math.max(liveSubagents, 1),
+      postCount: liveFooter.swarmBanner.postCount,
+    };
+  } else if (liveSubagents > 0 && liveFooter.hasSwarmWorkerAgent) {
+    swarmActive = true;
+    swarmInfo = {
+      title: 'Swarm',
+      activeWorkers: liveSubagents,
+      totalWorkers: liveSubagents,
+      postCount: 0,
+    };
+  } else if (!liveFooter.swarmBanner) {
+    for (let i = bottomLines.length - 1; i >= 0; i--) {
+      const line = bottomLines[i];
+      const m = line.match(/Swarm\(([^)]+)\)\s+(.+)/);
+      if (m) {
+        const title = m[1].trim();
+        const rest = m[2];
+        const isDone = /\bDone\s*·|\[done\]/i.test(rest);
+        const postsMatch = rest.match(/(\d+)\s+posts?/i);
+        const postCount = postsMatch ? Number.parseInt(postsMatch[1], 10) : 0;
+        if (!isDone) {
+          swarmActive = true;
+          swarmInfo = {
+            title,
+            activeWorkers: 1,
+            totalWorkers: 1,
+            postCount,
+          };
+        }
+        break;
       }
-      break;
     }
   }
 
   // 2. Active background command / timer / scheduled monitor line near the bottom
-  let backgroundActive = false;
-  let scheduleInfo: GoalProgress['scheduleInfo'] = null;
-  let bgHint: string | null = null;
+  let backgroundActive =
+    liveFooter.scheduleInfo !== null ||
+    liveFooter.bgTaskHint !== null ||
+    liveFooter.footerTaskCount > 0 ||
+    liveSubagents > 0;
+  let scheduleInfo: GoalProgress['scheduleInfo'] = liveFooter.scheduleInfo;
+  let bgHint: string | null =
+    liveFooter.bgTaskHint ??
+    liveFooter.firstAgentHint ??
+    (liveFooter.footerTaskCount > 0 ? `后台任务 · ${liveFooter.footerTaskCount} 项` : null);
 
-  for (let i = bottomLines.length - 1; i >= 0; i--) {
-    const line = bottomLines[i];
-    if (/●\s*\[\d{2}:\d{2}:\d{2}\].*\brunning\b/i.test(line)) {
-      backgroundActive = true;
-      bgHint = line.replace(/^●\s*/, '').slice(0, 90);
-      break;
-    }
-    if (/\b(?:waiting for timer|scheduled|next check|polling every)\b|等待\s*\d+\s*(?:秒|分钟|分|小时).*?(?:检查|复查|轮询|巡检)/i.test(line)) {
-      const mInterval = line.match(/(\d+\s*(?:s|sec|min|m|h|秒|分钟|分|小时))/i);
-      scheduleInfo = {
-        kind: 'timer',
-        intervalText: mInterval ? `每 ${mInterval[1]}` : '定时巡检',
-        prompt: line.slice(0, 120),
-        nextWakeAt: null,
-      };
-      backgroundActive = true;
-      break;
+  if (!backgroundActive) {
+    for (let i = bottomLines.length - 1; i >= 0; i--) {
+      const line = bottomLines[i];
+      if (/●\s*\[\d{2}:\d{2}:\d{2}\].*\brunning\b/i.test(line)) {
+        backgroundActive = true;
+        bgHint = line.replace(/^●\s*/, '').slice(0, 90);
+        break;
+      }
+      if (/\b(?:waiting for timer|scheduled|next check|polling every)\b|等待\s*\d+\s*(?:秒|分钟|分|小时).*?(?:检查|复查|轮询|巡检)/i.test(line)) {
+        const mInterval = line.match(/(\d+\s*(?:s|sec|min|m|h|秒|分钟|分|小时))/i);
+        scheduleInfo = {
+          kind: 'timer',
+          intervalText: mInterval ? `每 ${mInterval[1]}` : '定时巡检',
+          prompt: line.slice(0, 120),
+          nextWakeAt: null,
+        };
+        backgroundActive = true;
+        break;
+      }
     }
   }
 

@@ -5,6 +5,7 @@ import {
   detectNeedsAttention,
   extractRealUserPrompt,
   extractTerminalGoalProgress,
+  extractTerminalLiveFooterActivity,
   extractTerminalPromptAndProgress,
   extractTerminalReply,
   formatToolCallProgress,
@@ -216,5 +217,84 @@ describe('Terminal ANSI cleaner & Approval detector', () => {
     expect(reply!.preview).not.toContain('Ask Codex');
     expect(reply!.preview).not.toContain('gpt-6.1-sol');
     expect(reply!.preview).not.toContain('Browsing transcript');
+  });
+
+  it('detects live timer/cron running below Swarm(...) Done and active Swarm subagents without matching prose or idle Swarm banners', () => {
+    // 1. go2 skill moe: Swarm(...) Done above `[15:06:54] 3h timer running` + `1 task(s) · /tasks`
+    const go2TimerCapture = [
+      '  (注：GPU 2 上的 v0.3.post18 五专家 Track B 仍在正常推进)',
+      '────────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────────',
+      '  ● Swarm(Implement, verify & launch v0.3.post13 climb …)  Done · 60 posts · alt+s board · alt+x dismiss',
+      '  ● [15:06:54] 3h timer running',
+      '────────────────────────────────────────────────────────────────────────────',
+      '-- INSERT -- ? for shortcuts                 Gemini Neon · high · 1 task(s) · /tasks',
+    ].join('\n');
+
+    const go2Footer = extractTerminalLiveFooterActivity(go2TimerCapture, 1000);
+    expect(go2Footer).not.toBeNull();
+    expect(go2Footer!.active).toBe(true);
+    expect(go2Footer!.mode).toBe('schedule');
+    expect(go2Footer!.scheduleInfo?.kind).toBe('timer');
+    expect(go2Footer!.scheduleInfo?.intervalText).toContain('3h');
+    expect(go2Footer!.swarmInfo).toBeNull();
+
+    // 2. g1 getup smp e2e: Swarm(...) Done above `[16:02:19] cron (every 2 hours) running`
+    const g1CronCapture = [
+      '  v0.2.5.post28 巡检正常。继续后台看护。',
+      '────────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────────',
+      '  ● Swarm(Implement v0.2.5.post27 5-skill getup fix, com…)  Done · 144 posts · alt+s board · alt+x dismiss',
+      '  ● [16:02:19] cron (every 2 hours) running',
+      '────────────────────────────────────────────────────────────────────────────',
+      '-- INSERT -- ? for shortcuts                 Gemini Neon · xhigh · 1 task(s) · /tasks',
+    ].join('\n');
+
+    const g1Footer = extractTerminalLiveFooterActivity(g1CronCapture, 2000);
+    expect(g1Footer).not.toBeNull();
+    expect(g1Footer!.active).toBe(true);
+    expect(g1Footer!.mode).toBe('schedule');
+    expect(g1Footer!.scheduleInfo?.kind).toBe('cron');
+    expect(g1Footer!.scheduleInfo?.intervalText).toContain('every 2 hours');
+    expect(g1Footer!.swarmInfo).toBeNull();
+
+    // 3. host:7.2 active Swarm with Agent(worker: ...) rows and `3 subagents · /agents`
+    const activeSwarmCapture = [
+      '  已经派发 3 位 Swarm 成员并行修复。',
+      '────────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────────',
+      '  ● Swarm(Fix Alt-Screen Overlay Lines & Sticky Prompt Sync)  coordinator: @monitoring-state-fixer … · 163 posts · alt+s board · alt+x dismiss',
+      '  ● Agent(worker: Swarm Worker (monitoring-state-fixer))  List server source files · 12s',
+      '  ● Agent(worker: Swarm Worker (wheel-sync-auditor))  Running command · 9m42s',
+      '  ● Agent(worker: Swarm Worker (stitcher-overlay-fixer))  Editing files · 9m42s',
+      '────────────────────────────────────────────────────────────────────────────',
+      '-- INSERT -- ? for shortcuts                 Gemini Neon · xhigh · 3 subagents · /agents',
+    ].join('\n');
+
+    const swarmFooter = extractTerminalLiveFooterActivity(activeSwarmCapture, 3000);
+    expect(swarmFooter).not.toBeNull();
+    expect(swarmFooter!.active).toBe(true);
+    expect(swarmFooter!.mode).toBe('swarm');
+    expect(swarmFooter!.swarmInfo).toMatchObject({
+      title: 'Fix Alt-Screen Overlay Lines & Sticky Prompt Sync',
+      activeWorkers: 3,
+      postCount: 163,
+    });
+
+    // 4. Negative: prose ABOVE `>` quoting `● [15:06:54] 3h timer running` + idle Swarm banner WITHOUT `Done ·`
+    const idleWithQuotedTimerProse = [
+      '  • 图 1 (go2 skill moe)：终端底部明显还有 ● [15:06:54] 3h timer running（以及 1 task(s) · /tasks）',
+      '────────────────────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────────────────────',
+      '  ● Swarm(Build feishu-agent (Feishu Bridge +…)  bridge-cli: @co… · 16 posts · alt+s board · alt+x dismiss',
+      '────────────────────────────────────────────────────────────────────────────',
+      '-- INSERT -- ? for shortcuts                                 Gemini Neon · xhigh',
+    ].join('\n');
+
+    expect(extractTerminalLiveFooterActivity(idleWithQuotedTimerProse, 4000)).toBeNull();
   });
 });

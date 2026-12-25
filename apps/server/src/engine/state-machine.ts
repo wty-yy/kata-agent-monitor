@@ -22,6 +22,7 @@ import {
   cleanTerminalLines,
   detectNeedsAttention,
   extractTerminalGoalProgress,
+  extractTerminalLiveFooterActivity,
   extractTerminalPromptAndProgress,
   extractTerminalReply,
   isTerminalTranscriptBrowsing,
@@ -301,6 +302,38 @@ function resolvePromptAndProgress(opts: {
   return { latestPrompt, hasReplyForLatestPrompt, currentProgress };
 }
 
+function mergeNativeAndLiveFooterGoal(
+  native: NativeEnrichmentSignal,
+  liveFooterGoal: GoalProgress | null
+): { goalProgress: GoalProgress | null; isMonitoring: boolean } {
+  const nativeMonitoring = Boolean(native.isMonitoring || native.goalProgress?.active);
+  const footerActive = Boolean(liveFooterGoal?.active);
+
+  if (native.isRunning) {
+    return {
+      goalProgress: native.goalProgress ?? liveFooterGoal ?? null,
+      isMonitoring: false,
+    };
+  }
+
+  if (nativeMonitoring) {
+    let goalProgress = native.goalProgress ?? liveFooterGoal ?? null;
+    if (goalProgress && !goalProgress.scheduleInfo && liveFooterGoal?.scheduleInfo) {
+      goalProgress = { ...goalProgress, scheduleInfo: liveFooterGoal.scheduleInfo };
+    }
+    return { goalProgress, isMonitoring: true };
+  }
+
+  if (footerActive && liveFooterGoal) {
+    return { goalProgress: liveFooterGoal, isMonitoring: true };
+  }
+
+  return {
+    goalProgress: native.goalProgress ?? null,
+    isMonitoring: false,
+  };
+}
+
 export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneResult {
   const {
     hostId,
@@ -338,19 +371,23 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
         ? detectNeedsAttention(plainCapture)
         : { waiting: false, hint: null };
     const attention = attentionFromNative.waiting ? attentionFromNative : attentionFromTmux;
-    // Trust native enricher as source of truth when available so stale tmux scrollback never causes false monitoring
+    // Trust native enricher for scrollback history, while still honoring strictly LIVE TUI footer
+    // widgets below the prompt bar (active timer/cron running, N task(s), live Agent subagents)
+    // so long-running schedules or Swarm workers outside transcript tails never drop to idle.
     const terminalGoal =
       native === null && plainCapture !== null && (isAgent || pinned)
         ? extractTerminalGoalProgress(plainCapture, now)
         : null;
-    const goalProgress: GoalProgress | null =
-      native !== null ? (native.goalProgress ?? null) : terminalGoal;
-    const isMonitoring = Boolean(
-      !native?.isRunning &&
-        (native !== null
-          ? Boolean(native.isMonitoring || native.goalProgress?.active)
-          : Boolean(terminalGoal?.active))
-    );
+    const liveFooterGoal =
+      native !== null && plainCapture !== null && (isAgent || pinned)
+        ? extractTerminalLiveFooterActivity(plainCapture, now)
+        : null;
+    const mergedInitialGoal =
+      native !== null
+        ? mergeNativeAndLiveFooterGoal(native, liveFooterGoal)
+        : { goalProgress: terminalGoal, isMonitoring: Boolean(terminalGoal?.active) };
+    const goalProgress: GoalProgress | null = mergedInitialGoal.goalProgress;
+    const isMonitoring = Boolean(!native?.isRunning && mergedInitialGoal.isMonitoring);
 
     let status: PaneActivityStatus = 'idle';
     let statusReason: string | null = null;
@@ -604,20 +641,26 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     native === null && !nativeTemporarilyUnavailable && plainCapture !== null && (isAgent || prev.pinned)
       ? extractTerminalGoalProgress(plainCapture, now)
       : null;
-  const goalProgress: GoalProgress | null =
+  const liveFooterGoal =
+    (native !== null || nativeTemporarilyUnavailable) && plainCapture !== null && (isAgent || prev.pinned)
+      ? extractTerminalLiveFooterActivity(plainCapture, now)
+      : null;
+  const mergedNextGoal =
     native !== null
-      ? (native.goalProgress ?? null)
+      ? mergeNativeAndLiveFooterGoal(native, liveFooterGoal)
       : nativeTemporarilyUnavailable
-        ? prev.goalProgress
-        : (terminalGoal ?? (prev.goalProgress && !prev.goalProgress.active ? prev.goalProgress : null));
-  const isMonitoring = Boolean(
-    !nativeRunning &&
-      (native !== null
-        ? Boolean(native.isMonitoring || native.goalProgress?.active)
-        : nativeTemporarilyUnavailable
-          ? prev.status === 'monitoring'
-          : Boolean(terminalGoal?.active))
-  );
+        ? {
+            goalProgress: prev.goalProgress ?? liveFooterGoal ?? null,
+            isMonitoring: prev.status === 'monitoring' || Boolean(liveFooterGoal?.active),
+          }
+        : {
+            goalProgress:
+              terminalGoal ??
+              (prev.goalProgress && !prev.goalProgress.active ? prev.goalProgress : null),
+            isMonitoring: Boolean(terminalGoal?.active),
+          };
+  const goalProgress: GoalProgress | null = mergedNextGoal.goalProgress;
+  const isMonitoring = Boolean(!nativeRunning && mergedNextGoal.isMonitoring);
 
   const nativeWasRunning = prevNativeStatus === 'CASCADE_RUN_STATUS_RUNNING';
   const nativeTransitionedToIdle = nativeHasStatus && !nativeRunning && nativeWasRunning;

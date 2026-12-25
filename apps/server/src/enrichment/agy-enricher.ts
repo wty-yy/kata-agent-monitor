@@ -713,6 +713,162 @@ function extractTranscriptProgress(entries: TranscriptEntry[], fromIdx: number):
   return null;
 }
 
+interface ParsedScheduleEntry {
+  kind: 'timer' | 'cron';
+  intervalText: string;
+  prompt: string | null;
+  createdAtMs: number;
+  durationSec: number | null;
+  isDaemon: boolean;
+  maxIterations: number | null;
+  fireCount: number;
+  taskId: string | null;
+  entryIdx: number;
+  activeByTranscript: boolean;
+}
+
+const BG_TASK_ID_RE = /Tool is running as a background task with task id:\s*([^\s\r\n]+)/i;
+const BG_TASK_SCHEDULE_DESC_RE = /Task Description:\s*(?:Timer|Cron)\b/i;
+const SYS_MSG_SENDER_RE = /\bsender=([^\s\]]+)/i;
+const SYS_MSG_TASK_FINISHED_RE = /\bcontent=Task id\s+"[^"]+"\s+finished with result:/i;
+
+function scanEntriesForSchedule(
+  entries: TranscriptEntry[],
+  fallbackTimeMs: number
+): ParsedScheduleEntry | null {
+  const tracked: ParsedScheduleEntry[] = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const entryTime = parseAgyTimestamp(entry.created_at) ?? fallbackTimeMs;
+
+    if (entry.type === 'PLANNER_RESPONSE' && Array.isArray(entry.tool_calls)) {
+      const hasOnlySchedule =
+        entry.tool_calls.length === 1 && entry.tool_calls[0]?.name === 'schedule';
+      for (const tc of entry.tool_calls) {
+        if (!tc?.name) continue;
+        if (tc.name === 'schedule') {
+          const args = parseToolArgs(tc);
+          if (!args) continue;
+          const cron = unquoteJsonString(args.CronExpression);
+          const durRaw = args.DurationSeconds;
+          const durNum =
+            typeof durRaw === 'number'
+              ? durRaw
+              : typeof durRaw === 'string'
+                ? Number.parseFloat(unquoteJsonString(durRaw) ?? durRaw)
+                : NaN;
+          const maxIterRaw = args.MaxIterations;
+          const maxIterNum =
+            typeof maxIterRaw === 'number'
+              ? maxIterRaw
+              : typeof maxIterRaw === 'string'
+                ? Number.parseInt(unquoteJsonString(maxIterRaw) ?? maxIterRaw, 10)
+                : NaN;
+          const maxIterations =
+            Number.isFinite(maxIterNum) && maxIterNum > 0 ? maxIterNum : null;
+          const prompt = unquoteJsonString(args.Prompt);
+          const isDaemon = args.IsDaemon === true || String(args.IsDaemon) === 'true';
+
+          // Look ahead at immediately following GENERIC tool outputs to capture the exact schedule taskId
+          let taskId: string | null = null;
+          for (let j = i + 1; j < Math.min(entries.length, i + 9); j++) {
+            const next = entries[j];
+            if (
+              next.type === 'PLANNER_RESPONSE' ||
+              next.type === 'USER_INPUT' ||
+              next.type === 'SYSTEM_MESSAGE'
+            ) {
+              break;
+            }
+            if (next.type === 'GENERIC' && typeof next.content === 'string') {
+              const idMatch = next.content.match(BG_TASK_ID_RE);
+              if (idMatch && (hasOnlySchedule || BG_TASK_SCHEDULE_DESC_RE.test(next.content))) {
+                taskId = idMatch[1].trim();
+                break;
+              }
+            }
+          }
+
+          if (cron) {
+            tracked.push({
+              kind: 'cron',
+              intervalText: `Cron ${cron}`,
+              prompt,
+              createdAtMs: entryTime,
+              durationSec: null,
+              isDaemon,
+              maxIterations,
+              fireCount: 0,
+              taskId,
+              entryIdx: i,
+              activeByTranscript: true,
+            });
+          } else if (Number.isFinite(durNum) && durNum > 0) {
+            tracked.push({
+              kind: 'timer',
+              intervalText: `每 ${formatDurationLabel(durNum)}`,
+              prompt,
+              createdAtMs: entryTime,
+              durationSec: durNum,
+              isDaemon,
+              maxIterations: null,
+              fireCount: 0,
+              taskId,
+              entryIdx: i,
+              activeByTranscript: true,
+            });
+          }
+        } else if (tc.name === 'manage_task') {
+          const args = parseToolArgs(tc);
+          const action = unquoteJsonString(args?.Action)?.toLowerCase();
+          if (action === 'kill') {
+            const killedTaskId = unquoteJsonString(args?.TaskId);
+            for (const sched of tracked) {
+              if (!sched.activeByTranscript || i <= sched.entryIdx) continue;
+              if (sched.taskId && killedTaskId) {
+                if (sched.taskId === killedTaskId) {
+                  sched.activeByTranscript = false;
+                }
+              } else {
+                sched.activeByTranscript = false;
+              }
+            }
+          }
+        }
+      }
+    } else if (entry.type === 'SYSTEM_MESSAGE') {
+      const content = typeof entry.content === 'string' ? entry.content : '';
+      // Ignore Swarm board notifications and unrelated run_command background task completions
+      if (content.includes('[board]') || SYS_MSG_TASK_FINISHED_RE.test(content)) {
+        continue;
+      }
+      const senderId = content.match(SYS_MSG_SENDER_RE)?.[1]?.trim() ?? null;
+      for (const sched of tracked) {
+        if (!sched.activeByTranscript || i <= sched.entryIdx) continue;
+        if (sched.taskId && senderId && sched.taskId !== senderId) {
+          continue;
+        }
+        if (sched.kind === 'timer') {
+          sched.activeByTranscript = false;
+        } else if (sched.kind === 'cron') {
+          sched.fireCount += 1;
+          if (sched.maxIterations !== null && sched.fireCount >= sched.maxIterations) {
+            sched.activeByTranscript = false;
+          }
+        }
+      }
+    }
+  }
+
+  for (let i = tracked.length - 1; i >= 0; i--) {
+    if (tracked[i].activeByTranscript) {
+      return tracked[i];
+    }
+  }
+  return tracked.length > 0 ? tracked[tracked.length - 1] : null;
+}
+
 interface SwarmSnapshotInfo {
   title: string;
   liveWorkers: number;
@@ -720,6 +876,8 @@ interface SwarmSnapshotInfo {
   totalWorkers: number;
   workingWorkers: number;
   workingNonMonitorWorkers: number;
+  workingByWakeModeNonMonitorWorkers: number;
+  latestNonMonitorWorkerModifiedMs: number | null;
   dbCheckedNonMonitorWorkers: number;
   postCount: number;
   boardMtimeMs: number | null;
@@ -807,6 +965,7 @@ function readSwarmInfo(
           killed?: boolean;
           phase?: string;
           desired_state?: string;
+          wake_mode?: string;
         }
       >;
     };
@@ -831,6 +990,8 @@ function readSwarmInfo(
     let liveNonMonitorWorkers = 0;
     let workingWorkers = 0;
     let workingNonMonitorWorkers = 0;
+    let workingByWakeModeNonMonitorWorkers = 0;
+    let latestNonMonitorWorkerModifiedMs: number | null = null;
     let dbCheckedNonMonitorWorkers = 0;
 
     for (const [memberName, m] of Object.entries(membersRaw.members ?? {})) {
@@ -843,6 +1004,9 @@ function readSwarmInfo(
       const isMonitor = memberName === 'monitor';
       if (!isMonitor) {
         liveNonMonitorWorkers++;
+        if (String(m.wake_mode ?? '').trim().toLowerCase() === 'working') {
+          workingByWakeModeNonMonitorWorkers++;
+        }
       }
 
       const workerCid = typeof m.conversation_id === 'string' ? m.conversation_id.trim() : '';
@@ -851,6 +1015,14 @@ function readSwarmInfo(
         if (workerSummary) {
           if (!isMonitor) {
             dbCheckedNonMonitorWorkers++;
+            const workerModMs = parseAgyTimestamp(workerSummary.last_modified_time);
+            if (
+              workerModMs !== null &&
+              (latestNonMonitorWorkerModifiedMs === null ||
+                workerModMs > latestNonMonitorWorkerModifiedMs)
+            ) {
+              latestNonMonitorWorkerModifiedMs = workerModMs;
+            }
           }
           const isWorking =
             workerSummary.status === 'CASCADE_RUN_STATUS_RUNNING' ||
@@ -875,6 +1047,8 @@ function readSwarmInfo(
       totalWorkers,
       workingWorkers,
       workingNonMonitorWorkers,
+      workingByWakeModeNonMonitorWorkers,
+      latestNonMonitorWorkerModifiedMs,
       dbCheckedNonMonitorWorkers,
       postCount: board.postCount,
       boardMtimeMs: board.boardMtimeMs,
@@ -992,18 +1166,35 @@ export class AgyEnricher {
                 ? 1
                 : 0;
 
+        // Freshly spawned running workers in primary DB can have last_modified_time='0001-01-01' (modMs=0)
+        // while another profile DB holds an older stale IDLE row (modMs>0). Never let a stale IDLE row
+        // overwrite a live RUNNING zero-timestamp row!
+        const rowIsLiveZeroTs = row.status === 'CASCADE_RUN_STATUS_RUNNING' && modMs === 0;
+        const bestIsLiveZeroTs =
+          bestRow !== null &&
+          bestRow.status === 'CASCADE_RUN_STATUS_RUNNING' &&
+          bestModifiedMs === 0;
+
         const sameStepPreferRicher =
           bestRow !== null &&
           row.step_count === bestRow.step_count &&
           activeBoost > bestScore &&
           Math.abs(modMs - bestModifiedMs) <= 5000;
 
-        if (
+        const shouldTakeRow =
           !bestRow ||
-          modMs > bestModifiedMs + 2000 ||
-          (Math.abs(modMs - bestModifiedMs) <= 2000 && activeBoost > bestScore) ||
-          sameStepPreferRicher
-        ) {
+          (rowIsLiveZeroTs &&
+            !bestIsLiveZeroTs &&
+            (bestRow.status !== 'CASCADE_RUN_STATUS_RUNNING' || row.step_count >= bestRow.step_count)) ||
+          (!bestIsLiveZeroTs &&
+            (modMs > bestModifiedMs + 2000 ||
+              (Math.abs(modMs - bestModifiedMs) <= 2000 && activeBoost > bestScore) ||
+              sameStepPreferRicher)) ||
+          (bestIsLiveZeroTs &&
+            row.status === 'CASCADE_RUN_STATUS_RUNNING' &&
+            (modMs > 0 || row.step_count > bestRow.step_count));
+
+        if (shouldTakeRow) {
           bestRow = row;
           bestModifiedMs = modMs;
           bestScore = activeBoost;
@@ -1245,14 +1436,59 @@ export class AgyEnricher {
 
       const scanStart = Math.max(0, latestUserIdx >= 0 ? latestUserIdx : entries.length - 80);
       let steps: GoalStepItem[] = [];
-      let schedule: ParsedTranscriptInfo['schedule'] = null;
-      let scheduleEntryIdx = -1;
       let hasRunningBackgroundTool = false;
       let dispatchedWorkInCurrentTurn = false;
 
+      // Scan the ENTIRE tail buffer for active schedule timers/crons (persists across follow-up
+      // USER_INPUT turns and long runs of cron wakeups), while keeping dispatchedWorkInCurrentTurn
+      // strictly scoped to after `lastRealUserIdx`.
+      let scannedSchedule = scanEntriesForSchedule(entries, Math.round(stat.mtimeMs));
+
+      // If `transcript_full.jsonl` tail had huge tool outputs pushing earlier schedule calls out of
+      // the 512KB window, scan compact `transcript.jsonl` to recover any still-active schedule.
+      if (
+        (!scannedSchedule || !scannedSchedule.activeByTranscript) &&
+        targetPath === fullPath &&
+        fs.existsSync(compactPath)
+      ) {
+        try {
+          const compactTail = readTailUtf8(compactPath, TAIL_BYTES);
+          const compactEntries: TranscriptEntry[] = [];
+          for (const line of compactTail.split('\n')) {
+            const trimmed = line.trim();
+            if (!trimmed || !trimmed.startsWith('{')) continue;
+            try {
+              compactEntries.push(JSON.parse(trimmed) as TranscriptEntry);
+            } catch {
+              // Ignore malformed compact line
+            }
+          }
+          const compactSchedule = scanEntriesForSchedule(compactEntries, Math.round(stat.mtimeMs));
+          if (compactSchedule?.activeByTranscript) {
+            scannedSchedule = compactSchedule;
+          } else if (!scannedSchedule && compactSchedule) {
+            scannedSchedule = compactSchedule;
+          }
+        } catch {
+          // Ignore compact schedule fallback errors
+        }
+      }
+
+      const schedule: ParsedTranscriptInfo['schedule'] = scannedSchedule
+        ? {
+            kind: scannedSchedule.kind,
+            intervalText: scannedSchedule.intervalText,
+            prompt: scannedSchedule.prompt,
+            createdAtMs: scannedSchedule.createdAtMs,
+            durationSec: scannedSchedule.durationSec,
+            isDaemon: scannedSchedule.isDaemon,
+            activeByTranscript: scannedSchedule.activeByTranscript,
+          }
+        : null;
+      const scheduleEntryIdx = scannedSchedule ? scannedSchedule.entryIdx : -1;
+
       for (let i = scanStart; i < entries.length; i++) {
         const entry = entries[i];
-        const entryTime = parseAgyTimestamp(entry.created_at) ?? Math.round(stat.mtimeMs);
 
         if (isAssistantEntry(entry) && Array.isArray(entry.tool_calls)) {
           for (const tc of entry.tool_calls) {
@@ -1272,61 +1508,13 @@ export class AgyEnricher {
                   steps = parsed;
                 }
               }
-            } else if (tc.name === 'schedule') {
-              const args = parseToolArgs(tc);
-              if (args) {
-                const cron = unquoteJsonString(args.CronExpression);
-                const durRaw = args.DurationSeconds;
-                const durNum =
-                  typeof durRaw === 'number'
-                    ? durRaw
-                    : typeof durRaw === 'string'
-                      ? Number.parseFloat(unquoteJsonString(durRaw) ?? durRaw)
-                      : NaN;
-                const prompt = unquoteJsonString(args.Prompt);
-                const isDaemon = args.IsDaemon === true || String(args.IsDaemon) === 'true';
-
-                if (cron) {
-                  schedule = {
-                    kind: 'cron',
-                    intervalText: `Cron ${cron}`,
-                    prompt,
-                    createdAtMs: entryTime,
-                    durationSec: null,
-                    isDaemon,
-                    activeByTranscript: true,
-                  };
-                  scheduleEntryIdx = i;
-                } else if (Number.isFinite(durNum) && durNum > 0) {
-                  schedule = {
-                    kind: 'timer',
-                    intervalText: `每 ${formatDurationLabel(durNum)}`,
-                    prompt,
-                    createdAtMs: entryTime,
-                    durationSec: durNum,
-                    isDaemon,
-                    activeByTranscript: true,
-                  };
-                  scheduleEntryIdx = i;
-                }
-              }
-            } else if (tc.name === 'manage_task') {
-              const args = parseToolArgs(tc);
-              const action = unquoteJsonString(args?.Action)?.toLowerCase();
-              if (action === 'kill' && schedule && i > scheduleEntryIdx) {
-                schedule.activeByTranscript = false;
-              }
             }
           }
         }
 
-        // If a SYSTEM_MESSAGE arrived after a one-shot timer, that timer already fired
         if (entry.type === 'SYSTEM_MESSAGE') {
           if (typeof entry.content === 'string' && entry.content.includes('[board]')) {
             hasSwarmActivityInCurrentTurn = true;
-          }
-          if (schedule && schedule.kind === 'timer' && i > scheduleEntryIdx) {
-            schedule.activeByTranscript = false;
           }
         }
       }
@@ -1460,14 +1648,22 @@ export class AgyEnricher {
       let scheduleInfo: GoalProgress['scheduleInfo'] = null;
       if (transcript.schedule) {
         const sched = transcript.schedule;
-        const timerNotExpired =
-          sched.kind === 'timer' &&
-          sched.durationSec !== null &&
-          sched.createdAtMs + sched.durationSec * 1000 + 45_000 > now;
-        const cronActive = sched.kind === 'cron' && sched.activeByTranscript && (notFullyIdle || sched.isDaemon);
-        scheduleActive =
-          (sched.activeByTranscript && (notFullyIdle || timerNotExpired || transcript.hasRunningBackgroundTool)) ||
-          cronActive;
+        if (sched.kind === 'timer') {
+          const timerNotExpired =
+            sched.durationSec !== null &&
+            sched.createdAtMs + sched.durationSec * 1000 + 45_000 > now;
+          const timerHardExpired =
+            sched.durationSec !== null &&
+            now > sched.createdAtMs + sched.durationSec * 1000 + 120_000;
+          scheduleActive =
+            sched.activeByTranscript &&
+            ((!timerHardExpired && (notFullyIdle || timerNotExpired)) ||
+              transcript.hasRunningBackgroundTool);
+        } else {
+          scheduleActive =
+            sched.activeByTranscript &&
+            (notFullyIdle || sched.isDaemon || transcript.hasRunningBackgroundTool);
+        }
 
         if (scheduleActive) {
           scheduleInfo = {
@@ -1490,27 +1686,39 @@ export class AgyEnricher {
       let swarmActive = false;
       if (swarm && swarm.liveNonMonitorWorkers > 0) {
         const boardRecentForHandoff =
-          swarm.boardMtimeMs !== null && now - swarm.boardMtimeMs <= 2 * 60 * 1000;
+          swarm.boardMtimeMs !== null && now - swarm.boardMtimeMs <= 10 * 60 * 1000;
+        const workerRecentForHandoff =
+          swarm.latestNonMonitorWorkerModifiedMs !== null &&
+          now - swarm.latestNonMonitorWorkerModifiedMs <= 3 * 60 * 1000;
         const boardFreshFallback =
           swarm.boardMtimeMs !== null && now - swarm.boardMtimeMs <= 15 * 60 * 1000;
         const coordinatorEngagedInSwarm =
           notFullyIdle || (isRunning && transcript.hasSwarmActivityInCurrentTurn);
+        const workingByWakeMode =
+          swarm.workingByWakeModeNonMonitorWorkers > 0 && coordinatorEngagedInSwarm;
 
         if (swarm.dbCheckedNonMonitorWorkers > 0) {
-          // Ground-truth check via worker rows in conversation_summaries.db
+          // Ground-truth check via worker rows in conversation_summaries.db + live wake_mode + handoff grace
           swarmActive =
             swarm.workingNonMonitorWorkers > 0 ||
-            (!swarm.concludedByCoordinator && boardRecentForHandoff && coordinatorEngagedInSwarm);
+            workingByWakeMode ||
+            (!swarm.concludedByCoordinator &&
+              coordinatorEngagedInSwarm &&
+              (boardRecentForHandoff || workerRecentForHandoff));
         } else {
-          // Fallback when worker rows are absent: require unconcluded fresh board.jsonl AND active coordinator
+          // Fallback when worker rows are absent: require unconcluded fresh board.jsonl (or wake_mode) AND active coordinator
           swarmActive =
-            !swarm.concludedByCoordinator && boardFreshFallback && coordinatorEngagedInSwarm;
+            workingByWakeMode ||
+            (!swarm.concludedByCoordinator && boardFreshFallback && coordinatorEngagedInSwarm);
         }
       }
 
+      const effectiveWorkingWorkers = swarm
+        ? Math.max(swarm.workingWorkers, swarm.workingByWakeModeNonMonitorWorkers)
+        : 0;
       const displaySwarmActiveWorkers = swarm
-        ? swarm.workingWorkers > 0
-          ? swarm.workingWorkers
+        ? effectiveWorkingWorkers > 0
+          ? effectiveWorkingWorkers
           : swarm.liveNonMonitorWorkers
         : 0;
       const displaySwarmTotalWorkers = swarm
