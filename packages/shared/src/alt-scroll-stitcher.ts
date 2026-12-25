@@ -18,8 +18,11 @@ const BOTTOM_BORDER_RE = /^\s*[╰└╚]?[─━═\-]{6,}[╯┘╝]?\s*$/;
 const COL0_WIDE_DIVIDER_RE = /^[─━═]{20,}$/;
 const PROMPT_LINE_RE = /^\s*(?:[│┃║|]\s*)?[❯›>➜λ](?:\s.*)?$/;
 const STICKY_PROMPT_START_RE = /^[❯›>]\s+\S/;
+const POPUP_TRIGGER_PROMPT_RE = /^\s*(?:[│┃║|]\s*)?[❯›>➜λ](?:\s+.*(?:^|\s)|\s*)[/@]\S*/;
+const POPUP_ITEM_LINE_RE =
+  /^\s*(?:[│┃║|╭┌╔]|[❯›>•▸▹→*]\s*[/@]|[/@][a-zA-Z0-9._:/-]+)/;
 const TUI_FOOTER_HINT_RE =
-  /(?:--\s*(?:INSERT(?:\s*\([^)]*\))?|NORMAL|VISUAL(?:\s+(?:LINE|BLOCK))?|V-LINE|V-BLOCK|(?:V-)?REPLACE|SELECT|COMMAND)\s*--|^\s*(?:INSERT|NORMAL|VISUAL|REPLACE)\s*[│|]|\?\s+for\s+shortcuts|esc(?:ape)?\s+to\s+(?:interrupt|cancel)|shift\+tab\s+to\s+cycle|ctrl\+[a-z]\s+to\b)/i;
+  /(?:--\s*(?:INSERT(?:\s*\([^)]*\))?|NORMAL|VISUAL(?:\s+(?:LINE|BLOCK))?|V-LINE|V-BLOCK|(?:V-)?REPLACE|SELECT|COMMAND)\s*--|^\s*(?:INSERT|NORMAL|VISUAL|REPLACE)\s*[│|]|\?\s+for\s+shortcuts|esc(?:ape)?\s+to\s+(?:interrupt|cancel|close|dismiss)|shift\+tab\s+to\s+cycle|ctrl\+[a-z]\s+to\b)/i;
 
 const SCROLL_DEPTH_OVERLAY_RE =
   /^\s*([↓↑▼▲])\s*(\d+)\s+lines?(?:\s*[·•,|]\s*\d+\s+turns?|\s*[·•,|]\s*[^·•\n]{1,24})?(?:\s*…)?\s*$/i;
@@ -333,6 +336,84 @@ function isCol0WideDivider(normLine: string, paneWidth?: number): boolean {
   return measurePlainDisplayWidth(normLine) >= minWidth;
 }
 
+function isWideComposerDivider(normLine: string, paneWidth?: number): boolean {
+  if (!isHorizontalDivider(normLine)) return false;
+  const trimmedWidth = measurePlainDisplayWidth(normLine.trim());
+  const minWidth =
+    typeof paneWidth === 'number' && paneWidth >= 30
+      ? Math.max(20, Math.floor(paneWidth * 0.65))
+      : 16;
+  return trimmedWidth >= minWidth;
+}
+
+function areMatchingComposerDividers(
+  topLine: string,
+  botLine: string,
+  paneWidth?: number
+): boolean {
+  if (!isWideComposerDivider(topLine, paneWidth) || !isWideComposerDivider(botLine, paneWidth)) {
+    return false;
+  }
+  const topW = measurePlainDisplayWidth(topLine.trim());
+  const botW = measurePlainDisplayWidth(botLine.trim());
+  return Math.abs(topW - botW) <= 4;
+}
+
+function looksLikePopupItemsRange(
+  normLines: readonly string[],
+  startRow: number,
+  endRowInclusive: number,
+  minHits = 1
+): boolean {
+  let inspected = 0;
+  let popupHits = 0;
+  let firstIndentedMarker = false;
+  let indentedRows = 0;
+  let twoColMarker = false;
+  for (let r = startRow; r <= endRowInclusive && inspected < 4; r++) {
+    const line = normLines[r];
+    if (line.trim().length === 0) continue;
+    if (isHorizontalDivider(line) || TUI_FOOTER_HINT_RE.test(line)) break;
+    if (inspected === 0) {
+      firstIndentedMarker = /^\s{2,}[❯›>•▸▹→]\s+\S/.test(line);
+      twoColMarker = /^\s*[❯›>]\s+\S.*\s{2,}\S/.test(line);
+    }
+    if (/^\s{2,}\S/.test(line)) {
+      indentedRows += 1;
+    }
+    inspected += 1;
+    if (POPUP_ITEM_LINE_RE.test(line)) {
+      popupHits += 1;
+    }
+  }
+  if (inspected === 0) return false;
+  if (popupHits >= Math.min(Math.max(minHits, 1), inspected) && popupHits >= minHits) {
+    return true;
+  }
+  // Also recognize indented menu selection lists (e.g. `/model` picker `  ❯ Gemini Neon   ...`)
+  if (firstIndentedMarker && (indentedRows >= 2 || twoColMarker)) {
+    return true;
+  }
+  if (twoColMarker && inspected >= 2 && indentedRows >= 1) {
+    return true;
+  }
+  return false;
+}
+
+function looksLikePopupBelow(
+  normLines: readonly string[],
+  topDiv: number,
+  botDiv: number,
+  lastVisible: number
+): boolean {
+  for (let r = topDiv + 1; r < botDiv; r++) {
+    if (POPUP_TRIGGER_PROMPT_RE.test(normLines[r])) {
+      return true;
+    }
+  }
+  return looksLikePopupItemsRange(normLines, botDiv + 1, lastVisible, 2);
+}
+
 /**
  * Inspects ANSI SGR state active at the first visible character of `rawLine` to distinguish
  * styled `agy` user prompt rows (bold + blue/accent, e.g. `\x1b[1m\x1b[34m> ...`) from
@@ -559,6 +640,11 @@ function detectAltScreenFrameRegions(
   const maxBottomRows = Math.min(14, Math.floor(H * 0.45));
   const searchMin = Math.max(2, H - maxBottomRows);
 
+  // Extended scan window for strongly confirmed enclosed composer boxes pushed upward by
+  // slash-command / @file autocomplete popups or tall multi-line composer input.
+  const extendedMaxBottomRows = Math.min(32, Math.floor(H * 0.7));
+  const extendedSearchMin = Math.max(3, H - extendedMaxBottomRows);
+
   // Ignore trailing purely empty rows when inspecting footer structure
   let lastVisible = H - 1;
   while (lastVisible > searchMin && normLines[lastVisible].trim().length === 0) {
@@ -567,17 +653,193 @@ function detectAltScreenFrameRegions(
 
   let bottomChromeStart = H;
 
-  // 1. Check for a TUI prompt/input box in the bottom region
+  // 0. Strongly confirmed enclosed composer box scan across `[extendedSearchMin .. lastVisible]`.
+  // Running this BEFORE the bottom-up `PROMPT_LINE_RE` scan handles:
+  // - tall composer + autocomplete popup menus (> 14 rows, e.g. `/swarm`, `/goal`, `/model`, `@file`)
+  // - autocomplete popups containing `❯` / `›` / `>` selection markers below the real composer
+  // - multi-line pasted prompts (including embedded `> quote` lines inside the composer box)
+  const dividerRows: number[] = [];
+  const divScanStart = Math.min(searchMin, extendedSearchMin);
+  for (let r = divScanStart; r <= lastVisible; r++) {
+    if (isHorizontalDivider(normLines[r])) {
+      dividerRows.push(r);
+    }
+  }
+
+  interface EnclosedComposerCandidate {
+    divIndex: number;
+    topDiv: number;
+    botDiv: number;
+    cursorInside: boolean;
+    hasPromptAtTop: boolean;
+    hasFooterBelow: boolean;
+    bothWideDividers: boolean;
+    inNormalZone: boolean;
+  }
+
+  const enclosedCandidates: EnclosedComposerCandidate[] = [];
+  for (let i = 0; i + 1 < dividerRows.length; i++) {
+    const topDiv = dividerRows[i];
+    const botDiv = dividerRows[i + 1];
+    const interiorHeight = botDiv - topDiv - 1;
+    if (interiorHeight < 1 || interiorHeight > 24) continue;
+
+    const cursorInside = cursorY > topDiv && cursorY < botDiv;
+    let firstNonEmpty = -1;
+    for (let r = topDiv + 1; r < botDiv; r++) {
+      if (normLines[r].trim().length > 0) {
+        firstNonEmpty = r;
+        break;
+      }
+    }
+    const hasPromptAtTop = firstNonEmpty >= 0 && PROMPT_LINE_RE.test(normLines[firstNonEmpty]);
+
+    let hasFooterBelow = false;
+    for (let r = botDiv + 1; r <= lastVisible; r++) {
+      if (TUI_FOOTER_HINT_RE.test(normLines[r])) {
+        hasFooterBelow = true;
+        break;
+      }
+    }
+
+    const inNormalZone = topDiv >= searchMin;
+    const bothWideDividers = areMatchingComposerDividers(
+      normLines[topDiv],
+      normLines[botDiv],
+      paneWidth
+    );
+
+    let valid = false;
+    if (inNormalZone) {
+      if (interiorHeight <= 12) {
+        valid =
+          (hasPromptAtTop && (cursorInside || hasFooterBelow || cursorY >= topDiv)) ||
+          (cursorInside && hasFooterBelow);
+      }
+    } else if (topDiv >= extendedSearchMin && bothWideDividers) {
+      if (cursorInside && (hasPromptAtTop || hasFooterBelow)) {
+        valid = true;
+      } else if (
+        !cursorInside &&
+        interiorHeight <= 12 &&
+        hasPromptAtTop &&
+        hasFooterBelow &&
+        cursorY >= botDiv &&
+        (lastVisible - botDiv <= 5 || looksLikePopupBelow(normLines, topDiv, botDiv, lastVisible))
+      ) {
+        valid = true;
+      }
+    }
+
+    if (valid) {
+      enclosedCandidates.push({
+        divIndex: i,
+        topDiv,
+        botDiv,
+        cursorInside,
+        hasPromptAtTop,
+        hasFooterBelow,
+        bothWideDividers,
+        inNormalZone,
+      });
+    }
+  }
+
+  if (enclosedCandidates.length > 0) {
+    // Prefer the enclosed box literally containing the live terminal cursor; otherwise pick
+    // the lowest valid candidate (closest to the bottom of the screen).
+    const chosen =
+      enclosedCandidates.find((c) => c.cursorInside) ??
+      enclosedCandidates[enclosedCandidates.length - 1];
+
+    bottomChromeStart = chosen.topDiv;
+
+    // Guard against a popup menu below the composer that itself uses `❯`/`>` selection arrows
+    // and sits directly below the composer's bottom divider: if `chosen` itself is a popup item
+    // list sitting directly beneath an equal-width composer prompt box, expand up to the composer.
+    if (chosen.divIndex > 0) {
+      const prevTopDiv = dividerRows[chosen.divIndex - 1];
+      const prevBotDiv = chosen.topDiv;
+      const prevInterior = prevBotDiv - prevTopDiv - 1;
+      if (
+        prevTopDiv >= extendedSearchMin &&
+        prevInterior >= 1 &&
+        prevInterior <= 12 &&
+        areMatchingComposerDividers(normLines[prevTopDiv], normLines[prevBotDiv], paneWidth)
+      ) {
+        let prevFirstNonEmpty = -1;
+        for (let r = prevTopDiv + 1; r < prevBotDiv; r++) {
+          if (normLines[r].trim().length > 0) {
+            prevFirstNonEmpty = r;
+            break;
+          }
+        }
+        const prevHasTriggerPrompt =
+          prevFirstNonEmpty >= 0 && POPUP_TRIGGER_PROMPT_RE.test(normLines[prevFirstNonEmpty]);
+        const chosenLooksLikePopup = looksLikePopupItemsRange(
+          normLines,
+          chosen.topDiv + 1,
+          chosen.botDiv - 1,
+          chosen.cursorInside ? 2 : 1
+        );
+        if (prevHasTriggerPrompt && chosenLooksLikePopup) {
+          bottomChromeStart = prevTopDiv;
+        }
+      }
+    }
+  }
+
+  // 0b. Open-bottom cursor-confirmed composer in extended zone (wide top divider + prompt + cursor
+  // inside composer + footer below, when an open popup below has no closing divider).
+  if (
+    bottomChromeStart === H &&
+    cursorY >= extendedSearchMin &&
+    cursorY < searchMin &&
+    cursorY <= lastVisible
+  ) {
+    let topDiv = -1;
+    for (let r = cursorY - 1; r >= Math.max(extendedSearchMin, cursorY - 12); r--) {
+      if (isWideComposerDivider(normLines[r], paneWidth)) {
+        topDiv = r;
+        break;
+      }
+      if (isHorizontalDivider(normLines[r])) break;
+    }
+    if (topDiv >= extendedSearchMin) {
+      let firstNonEmpty = -1;
+      for (let r = topDiv + 1; r <= cursorY; r++) {
+        if (normLines[r].trim().length > 0) {
+          firstNonEmpty = r;
+          break;
+        }
+      }
+      const hasPromptAtTop = firstNonEmpty >= 0 && PROMPT_LINE_RE.test(normLines[firstNonEmpty]);
+      let hasFooterBelow = false;
+      for (let r = cursorY + 1; r <= lastVisible; r++) {
+        if (TUI_FOOTER_HINT_RE.test(normLines[r])) {
+          hasFooterBelow = true;
+          break;
+        }
+      }
+      if (hasPromptAtTop && hasFooterBelow) {
+        bottomChromeStart = topDiv;
+      }
+    }
+  }
+
+  // 1. Check for a TUI prompt/input box in the normal bottom region (handles dividerless prompts)
   let promptRow = -1;
-  for (let r = lastVisible; r >= searchMin; r--) {
-    if (PROMPT_LINE_RE.test(normLines[r])) {
-      promptRow = r;
-      break;
+  if (bottomChromeStart === H) {
+    for (let r = lastVisible; r >= searchMin; r--) {
+      if (PROMPT_LINE_RE.test(normLines[r])) {
+        promptRow = r;
+        break;
+      }
     }
   }
 
   // Also check if cursor sits directly inside a bottom divider-enclosed input box
-  if (promptRow < 0 && cursorY >= searchMin && cursorY <= lastVisible) {
+  if (bottomChromeStart === H && promptRow < 0 && cursorY >= searchMin && cursorY <= lastVisible) {
     let hasDividerAbove = false;
     for (let r = cursorY - 1; r >= Math.max(1, searchMin - 2); r--) {
       if (isHorizontalDivider(normLines[r])) {
@@ -600,7 +862,7 @@ function detectAltScreenFrameRegions(
     }
   }
 
-  if (promptRow >= searchMin) {
+  if (bottomChromeStart === H && promptRow >= searchMin) {
     let dividerAbove = -1;
     for (let r = promptRow - 1; r >= Math.max(1, promptRow - 4); r--) {
       if (isHorizontalDivider(normLines[r])) {
@@ -957,7 +1219,7 @@ function findBestBodyShiftAlignment(
     }
   }
 
-  const maxShift = Math.max(1, minLen - 2);
+  const maxShift = Math.max(1, Math.max(prevLen, nextLen) - 2);
   const minRunRows = minLen >= 6 ? 3 : 2;
   const minRunScore = minLen >= 6 ? 4.0 : 2.5;
 
@@ -1372,6 +1634,12 @@ export class AltScrollStitcher {
   private remoteWindowStart = 0;
   /** Number of logical rows in the remote TUI's current body window. */
   private remoteBodyHeight = 0;
+  /**
+   * Tail body lines temporarily hidden behind expanded bottom chrome (e.g. slash-command popup or
+   * multi-line composer growing upward without shifting body rows). Preserved in `this.body` so
+   * closing the popup reconciles them in-place without falsely reporting `remoteScrolledUp`.
+   */
+  private bottomChromeCoveredCount = 0;
   /** Count of newer tail lines evicted when scrolling up past `maxBodyLines`. */
   private evictedNewerCount = 0;
 
@@ -1420,6 +1688,7 @@ export class AltScrollStitcher {
     this.bottomChrome = [];
     this.remoteWindowStart = 0;
     this.remoteBodyHeight = 0;
+    this.bottomChromeCoveredCount = 0;
     this.evictedNewerCount = 0;
     this.isPinnedToBottom = true;
     this.anchor = null;
@@ -1575,7 +1844,8 @@ export class AltScrollStitcher {
 
   public getLinesBelowRemoteWindow(): number {
     const remoteEnd = this.remoteWindowStart + this.remoteBodyHeight;
-    return Math.max(0, this.body.length - remoteEnd);
+    const rawBelow = Math.max(0, this.body.length - remoteEnd);
+    return Math.max(0, rawBelow - this.bottomChromeCoveredCount);
   }
 
   public isRemoteScrolledUp(): boolean {
@@ -1644,11 +1914,19 @@ export class AltScrollStitcher {
     this.evictedNewerCount = 0;
     this.remoteHasDownScrollBadge = false;
     this.liveBottomHadStickyOverlay = this.prevStickyTopCount > 0;
-    const remoteEnd = this.remoteWindowStart + this.remoteBodyHeight;
+    const remoteEnd =
+      this.remoteWindowStart + this.remoteBodyHeight + this.bottomChromeCoveredCount;
     if (remoteEnd < this.body.length) {
       const removed = this.body.splice(remoteEnd);
       for (const line of removed) this.evictLineCache(line.id);
     }
+    this.bottomChromeCoveredCount = Math.max(
+      0,
+      Math.min(
+        this.bottomChromeCoveredCount,
+        Math.max(0, this.body.length - (this.remoteWindowStart + this.remoteBodyHeight))
+      )
+    );
   }
 
   public getSnapshot(): AltScrollStitcherSnapshot {
@@ -1919,9 +2197,12 @@ export class AltScrollStitcher {
     const nextBodyHeight = Math.max(0, nextBodyBottom - nextBodyTop + 1);
     const nextBodyRaw = nextRaw.slice(nextBodyTop, nextBodyBottom + 1);
     const nextBodyNorm = nextNorm.slice(nextBodyTop, nextBodyBottom + 1);
+    const prevRemoteEnd = this.remoteWindowStart + this.remoteBodyHeight;
+    const prevBottomChromeStart = this.prevBottomChromeStart;
 
     let prependedLines = 0;
     let appendedLines = 0;
+    let headDrop = 0;
 
     // Unified body index alignment: screen row `nextBodyTop + i` came from `prev` row
     // `nextBodyTop + i - d`, mapping to `this.body[remoteWindowStart + topShiftAdj - d + i]`.
@@ -1992,9 +2273,30 @@ export class AltScrollStitcher {
         for (const l of removed) this.evictLineCache(l.id);
         this.updateHeadStickyOnEviction(removed);
         this.remoteWindowStart = Math.max(0, this.remoteWindowStart - drop);
+        headDrop = drop;
         this.clampAnchorAfterHeadDrop();
       }
     }
+
+    const bottomChromeDelta = prevBottomChromeStart - nextBottomChromeStart;
+    const prevRemoteEndInNewCoords = prevRemoteEnd + prependedLines - headDrop;
+    const nextRemoteEnd = this.remoteWindowStart + nextBodyHeight;
+    if (bottomChromeDelta > 0) {
+      const coveredByChromeGrowth = Math.max(
+        0,
+        Math.min(bottomChromeDelta, prevRemoteEndInNewCoords - nextRemoteEnd - Math.max(0, d))
+      );
+      this.bottomChromeCoveredCount += coveredByChromeGrowth;
+    } else if (bottomChromeDelta < 0) {
+      this.bottomChromeCoveredCount = Math.max(
+        0,
+        this.bottomChromeCoveredCount + bottomChromeDelta
+      );
+    }
+    this.bottomChromeCoveredCount = Math.max(
+      0,
+      Math.min(this.bottomChromeCoveredCount, Math.max(0, this.body.length - nextRemoteEnd))
+    );
 
     this.remoteBodyHeight = nextBodyHeight;
     this.topChrome = nextRegions.stickyTopCount > 0 ? [] : nextRaw.slice(0, nextBodyTop);
@@ -2145,7 +2447,8 @@ export class AltScrollStitcher {
       }
     }
 
-    // Handle remote body height adjustment (e.g. bottom input box grew/shrank or overlay appeared/vanished)
+    // Handle remote body height adjustment (e.g. bottom input box / popup grew/shrank or overlay appeared/vanished)
+    const bottomChromeDelta = this.prevBottomChromeStart - nextBottomChromeStart;
     let appendedLines = 0;
     if (nextBodyHeight > this.remoteBodyHeight) {
       const extraCount = nextBodyHeight - this.remoteBodyHeight;
@@ -2162,11 +2465,59 @@ export class AltScrollStitcher {
       }
       if (matchedCachedTail) {
         for (let i = 0; i < extraCount; i++) {
-          this.reconcileBodySlot(
-            insertAt + i,
-            nextBodyRaw[this.remoteBodyHeight + i],
-            nextBodyNorm[this.remoteBodyHeight + i]
-          );
+          if (
+            this.reconcileBodySlot(
+              insertAt + i,
+              nextBodyRaw[this.remoteBodyHeight + i],
+              nextBodyNorm[this.remoteBodyHeight + i]
+            )
+          ) {
+            bodyChanged = true;
+          }
+        }
+      } else if (
+        this.bottomChromeCoveredCount > 0 &&
+        bottomChromeDelta < 0 &&
+        insertAt < this.body.length
+      ) {
+        // Bottom chrome shrank and uncovered previously covered tail lines (which may have
+        // updated in-place while covered, e.g. a ticking spinner): reconcile covered slots
+        // in-place instead of splicing duplicates ahead of them.
+        const coveredToReconcile = Math.min(
+          extraCount,
+          this.bottomChromeCoveredCount,
+          this.body.length - insertAt
+        );
+        for (let i = 0; i < coveredToReconcile; i++) {
+          if (
+            this.reconcileBodySlot(
+              insertAt + i,
+              nextBodyRaw[this.remoteBodyHeight + i],
+              nextBodyNorm[this.remoteBodyHeight + i]
+            )
+          ) {
+            bodyChanged = true;
+          }
+        }
+        const remainingExtra = extraCount - coveredToReconcile;
+        if (remainingExtra > 0) {
+          const extraLines: AltScrollBodyLine[] = [];
+          for (let i = coveredToReconcile; i < extraCount; i++) {
+            extraLines.push(
+              this.allocBodyLine(
+                nextBodyRaw[this.remoteBodyHeight + i],
+                nextBodyNorm[this.remoteBodyHeight + i]
+              )
+            );
+          }
+          const spliceAt = insertAt + coveredToReconcile;
+          if (spliceAt >= this.body.length) {
+            this.body.push(...extraLines);
+            appendedLines = remainingExtra;
+          } else {
+            this.body.splice(spliceAt, 0, ...extraLines);
+          }
+          bodyChanged = true;
         }
       } else {
         const extraLines: AltScrollBodyLine[] = [];
@@ -2184,12 +2535,18 @@ export class AltScrollStitcher {
         } else {
           this.body.splice(insertAt, 0, ...extraLines);
         }
+        bodyChanged = true;
       }
-      bodyChanged = true;
+      if (bottomChromeDelta < 0) {
+        this.bottomChromeCoveredCount = Math.max(
+          0,
+          this.bottomChromeCoveredCount + bottomChromeDelta
+        );
+      }
     } else if (nextBodyHeight < this.remoteBodyHeight) {
       const shrinkCount = this.remoteBodyHeight - nextBodyHeight;
       const removeAt = this.remoteWindowStart + nextBodyHeight;
-      const hasCachedBelow = this.remoteWindowStart + this.remoteBodyHeight < this.body.length;
+      const hasRawCachedBelow = this.remoteWindowStart + this.remoteBodyHeight < this.body.length;
       const coveredByOverlay =
         nextRegions.ephemeralBottomCount > 0 ||
         nextRegions.stickyTopCount > this.prevStickyTopCount;
@@ -2199,16 +2556,31 @@ export class AltScrollStitcher {
         const looksLikeChrome =
           firstNewBottomChromeNorm !== null &&
           this.body[removeAt].norm === firstNewBottomChromeNorm;
-        if ((!hasCachedBelow && !coveredByOverlay) || looksLikeChrome) {
+        let allCoveredBlank = true;
+        for (let i = 0; i < shrinkCount && removeAt + i < this.body.length; i++) {
+          if (this.body[removeAt + i].norm.trim().length > 0) {
+            allCoveredBlank = false;
+            break;
+          }
+        }
+        if (looksLikeChrome) {
           const removed = this.body.splice(removeAt, shrinkCount);
           for (const l of removed) this.evictLineCache(l.id);
+          bodyChanged = true;
+        } else if (bottomChromeDelta > 0 && !allCoveredBlank) {
+          // Real body lines temporarily covered by an expanding bottom chrome (e.g. slash-command
+          // popup or multi-line composer): preserve them in `this.body` and track them as
+          // chrome-covered so `isRemoteScrolledUp()` stays false and closing the popup reconciles
+          // cleanly with zero lost lines or duplicates.
+          this.bottomChromeCoveredCount += Math.min(shrinkCount, bottomChromeDelta);
+        } else if (!hasRawCachedBelow && !coveredByOverlay) {
+          const removed = this.body.splice(removeAt, shrinkCount);
+          for (const l of removed) this.evictLineCache(l.id);
+          bodyChanged = true;
+        } else if (bottomChromeDelta > 0) {
+          this.bottomChromeCoveredCount += Math.min(shrinkCount, bottomChromeDelta);
         }
-        bodyChanged = true;
       }
-    }
-
-    if (bodyChanged && !this.isRemoteScrolledUp() && !this.isPinnedToBottom) {
-      this.unseenOutput = true;
     }
 
     if (this.body.length > this.maxBodyLines) {
@@ -2221,6 +2593,18 @@ export class AltScrollStitcher {
     }
 
     this.remoteBodyHeight = nextBodyHeight;
+    this.bottomChromeCoveredCount = Math.max(
+      0,
+      Math.min(
+        this.bottomChromeCoveredCount,
+        Math.max(0, this.body.length - (this.remoteWindowStart + this.remoteBodyHeight))
+      )
+    );
+
+    if (bodyChanged && !this.isRemoteScrolledUp() && !this.isPinnedToBottom) {
+      this.unseenOutput = true;
+    }
+
     this.topChrome = nextRegions.stickyTopCount > 0 ? [] : nextRaw.slice(0, nextBodyTop);
     this.bottomChrome = nextRaw.slice(nextBottomChromeStart);
     this.prevRawLines = nextRaw;

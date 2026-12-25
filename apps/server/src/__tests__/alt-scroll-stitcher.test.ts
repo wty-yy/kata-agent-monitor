@@ -1708,6 +1708,640 @@ describe('AltScrollStitcher', () => {
     expect(vpBackLive.isAtLiveBottom).toBe(true);
     expect(vpBackLive.topChromeRows).toBe(0);
   });
+
+  it('Scenario A: keeps zero leaked composer rows and stays at live bottom when /swarm autocomplete popup expands bottomChrome (6 -> 16 -> 6) covering bottom body rows', () => {
+    const WIDTH = 213;
+    const HEIGHT = 56;
+    const WRAP_COLS = 174;
+    const FULL_DIV = `\x1b[90m${'─'.repeat(WIDTH)}\x1b[39m`;
+    const SWARM_BAR =
+      '  ● Swarm(Fix Map Canvas Vertical Gap & Sync to go2_mt3…)  Done · 119 posts · alt+s board · alt+x dismiss';
+    const FOOTER =
+      '\x1b[1m-- INSERT --\x1b[0m \x1b[90mesc to cancel\x1b[39m                                                            \x1b[2mGemini Neon · xhigh\x1b[0m';
+    const strip = (s: string) => s.replace(/\x1b\[[0-9:;<=>?]*[ -/]*[@-~]/g, '');
+
+    const makeNormalBottom = (promptText: string) => [
+      FULL_DIV,
+      `\x1b[94m>\x1b[39m ${promptText}`,
+      FULL_DIV,
+      SWARM_BAR,
+      FULL_DIV,
+      FOOTER,
+    ]; // 6 rows
+
+    const makePopupBottom = (promptText: string, itemCount: number, withSelectionArrow = false) => {
+      const items = [
+        `${withSelectionArrow ? '  ❯ ' : '    '}/swarm            Start or manage an agent swarm`,
+        '    /swarm board      Open the swarm message board',
+        '    /swarm status     Show swarm member status',
+        '    /swarm add        Add a worker to the swarm',
+        '    /swarm model      Switch a worker model',
+        '    /swarm title      Set swarm title',
+        '    /swarm kill       Kill a swarm worker',
+        '    /swarm stop       Stop the active swarm',
+        '    /swarm help       Show swarm help',
+      ].slice(0, itemCount);
+      return [
+        FULL_DIV,
+        `\x1b[94m>\x1b[39m ${promptText}`,
+        FULL_DIV,
+        ...items,
+        FULL_DIV,
+        SWARM_BAR,
+        FULL_DIV,
+        FOOTER,
+      ];
+    }; // 7 + itemCount rows (itemCount=9 => 16 rows!)
+
+    const body50 = Array.from({ length: 50 }, (_, i) =>
+      i === 49
+        ? '⣻ Structuring the binary layout with a fixed 64-byte header... 8s'
+        : `  RA 循迹 transcript row ${String(i).padStart(2, '0')}: point cloud analysis output #${i}`
+    );
+
+    const stitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+
+    // Frame 0: Live bottom with 6-row bottomChrome (rows 50..55)
+    const r0 = stitcher.ingestFrame({
+      paneKey: 'local::%105-scenA',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...body50, ...makeNormalBottom('')],
+      cursorX: 2,
+      cursorY: 51,
+      alternateOn: true,
+    });
+    expect(r0.outcome).toBe('init');
+    expect(stitcher.getSnapshot().bottomChrome).toHaveLength(6);
+    expect(stitcher.isAtLiveBottom()).toBe(true);
+    const initialBodyIds = stitcher.getSnapshot().bodyLines.map((b) => b.id);
+
+    // Frame 1: User types `/swarm` -> 16-row bottomChrome (rows 40..55) covers bottom 10 body rows
+    const popup16 = makePopupBottom('/swarm\x1b[2m board\x1b[0m', 9, true);
+    expect(popup16).toHaveLength(16);
+    const regionsOpen = detectAltScreenOverlayRegions(
+      [...body50.slice(0, 40), ...popup16],
+      41,
+      WIDTH
+    );
+    expect(regionsOpen.bottomChromeStart).toBe(40);
+    expect(regionsOpen.bodyEndExclusive).toBe(40);
+
+    const r1 = stitcher.ingestFrame({
+      paneKey: 'local::%105-scenA',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...body50.slice(0, 40), ...popup16],
+      cursorX: 8,
+      cursorY: 41,
+      alternateOn: true,
+    });
+    expect(r1.outcome).toBe('updated');
+    expect(r1.remoteScrolledUp).toBe(false);
+    expect(stitcher.getLinesBelowRemoteWindow()).toBe(0);
+    expect(stitcher.isAtLiveBottom()).toBe(true);
+    // All 50 body lines preserved with zero leaked composer rows!
+    expect(stitcher.getBodyLineCount()).toBe(50);
+    expect(stitcher.getSnapshot().bodyLines.map((b) => b.id)).toEqual(initialBodyIds);
+    expect(stitcher.getSnapshot().bodyLines.some((b) => strip(b.raw).includes('/swarm board'))).toBe(false);
+    expect(stitcher.getSnapshot().bottomChrome).toHaveLength(16);
+
+    const vpOpen = stitcher.renderViewport({
+      viewportRows: HEIGHT,
+      wrapCols: WRAP_COLS,
+      chromeMode: 'pinned',
+    });
+    expect(vpOpen.isAtLiveBottom).toBe(true);
+    expect(vpOpen.remoteScrolledUp).toBe(false);
+    expect(vpOpen.bottomChromeRows).toBe(16);
+    expect(vpOpen.cursorInViewport).toBe(true);
+
+    // Frame 2: Intermediate popup shrink (16 -> 10 rows) while typing
+    const popup10 = makePopupBottom('/swarm b\x1b[2moard\x1b[0m', 3, true);
+    expect(popup10).toHaveLength(10);
+    const r2 = stitcher.ingestFrame({
+      paneKey: 'local::%105-scenA',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...body50.slice(0, 46), ...popup10],
+      cursorX: 10,
+      cursorY: 47,
+      alternateOn: true,
+    });
+    expect(r2.remoteScrolledUp).toBe(false);
+    expect(stitcher.getBodyLineCount()).toBe(50);
+    expect(stitcher.getLinesBelowRemoteWindow()).toBe(0);
+
+    // Frame 3: User types `/swarm 可以的` -> popup closes (bottomChrome shrinks back to 6 rows),
+    // AND the covered bottom spinner line ticked 8s -> 10s while covered!
+    const body50Updated = [...body50];
+    body50Updated[49] = '⢿ Structuring the binary layout with a fixed 64-byte header... 10s';
+    const r3 = stitcher.ingestFrame({
+      paneKey: 'local::%105-scenA',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...body50Updated, ...makeNormalBottom('/swarm 可以的')],
+      cursorX: 15,
+      cursorY: 51,
+      alternateOn: true,
+    });
+    expect(r3.outcome).toBe('updated');
+    expect(r3.remoteScrolledUp).toBe(false);
+    expect(stitcher.getLinesBelowRemoteWindow()).toBe(0);
+    expect(stitcher.isAtLiveBottom()).toBe(true);
+
+    const snapClosed = stitcher.getSnapshot();
+    expect(snapClosed.bottomChrome).toHaveLength(6);
+    expect(snapClosed.bodyLines).toHaveLength(50);
+    expect(snapClosed.bodyLines.map((b) => b.id)).toEqual(initialBodyIds);
+    expect(snapClosed.bodyLines[49].raw).toContain('10s');
+    // ZERO leaked `/swarm board` or full-width divider lines in body!
+    expect(snapClosed.bodyLines.some((b) => strip(b.raw).includes('/swarm board'))).toBe(false);
+    expect(snapClosed.bodyLines.some((b) => strip(b.raw).includes('─'.repeat(WIDTH)))).toBe(false);
+
+    const vpClosed = stitcher.renderViewport({
+      viewportRows: HEIGHT,
+      wrapCols: WRAP_COLS,
+      chromeMode: 'pinned',
+    });
+    expect(vpClosed.isAtLiveBottom).toBe(true);
+    expect(vpClosed.remoteScrolledUp).toBe(false);
+    expect(vpClosed.bottomChromeRows).toBe(6);
+    expect(vpClosed.lines.some((l) => strip(l).includes('/swarm board'))).toBe(false);
+    expect(vpClosed.lines.filter((l) => strip(l).includes('/swarm 可以的'))).toHaveLength(1);
+    // Exactly 3 full-width dividers in the 6-row bottom chrome, zero duplicates in body
+    expect(vpClosed.lines.filter((l) => /^─{100,}$/.test(strip(l).trim()))).toHaveLength(3);
+
+    // Sub-check: short conversation with trailing blank padding keeps top content visible while popup is open
+    const shortStitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+    const shortBody = [
+      '  Welcome line 0',
+      '  Welcome line 1',
+      '  Welcome line 2',
+      ...Array.from({ length: 47 }, () => ''),
+    ];
+    shortStitcher.ingestFrame({
+      paneKey: 'local::%short-popup',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...shortBody, ...makeNormalBottom('')],
+      cursorX: 2,
+      cursorY: 51,
+      alternateOn: true,
+    });
+    shortStitcher.ingestFrame({
+      paneKey: 'local::%short-popup',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...shortBody.slice(0, 40), ...popup16],
+      cursorX: 8,
+      cursorY: 41,
+      alternateOn: true,
+    });
+    const vpShortOpen = shortStitcher.renderViewport({ viewportRows: HEIGHT, chromeMode: 'pinned' });
+    expect(vpShortOpen.isAtLiveBottom).toBe(true);
+    expect(vpShortOpen.lines[0]).toContain('Welcome line 0');
+  });
+
+  it('Scenario B: keeps zero leaked composer rows and stays at live bottom when /swarm popup shifts body UP (d=-10) then DOWN (d=+10), including narrow split panes and parked cursors', () => {
+    const WIDTH = 213;
+    const HEIGHT = 56;
+    const WRAP_COLS = 174;
+    const FULL_DIV = `\x1b[90m${'─'.repeat(WIDTH)}\x1b[39m`;
+    const SWARM_BAR =
+      '  ● Swarm(Fix Map Canvas Vertical Gap & Sync to go2_mt3…)  Done · 119 posts · alt+s board · alt+x dismiss';
+    const FOOTER =
+      '\x1b[1m-- INSERT --\x1b[0m \x1b[90mesc to cancel\x1b[39m                                                            \x1b[2mGemini Neon · xhigh\x1b[0m';
+    const strip = (s: string) => s.replace(/\x1b\[[0-9:;<=>?]*[ -/]*[@-~]/g, '');
+
+    const makeNormalBottom = (promptText: string) => [
+      FULL_DIV,
+      `\x1b[94m>\x1b[39m ${promptText}`,
+      FULL_DIV,
+      SWARM_BAR,
+      FULL_DIV,
+      FOOTER,
+    ]; // 6 rows
+
+    const popup16 = [
+      FULL_DIV,
+      '\x1b[94m>\x1b[39m /swarm\x1b[2m board\x1b[0m',
+      FULL_DIV,
+      '  ❯ /swarm            Start or manage an agent swarm',
+      '    /swarm board      Open the swarm message board',
+      '    /swarm status     Show swarm member status',
+      '    /swarm add        Add a worker to the swarm',
+      '    /swarm model      Switch a worker model',
+      '    /swarm title      Set swarm title',
+      '    /swarm kill       Kill a swarm worker',
+      '    /swarm stop       Stop the active swarm',
+      '    /swarm help       Show swarm help',
+      FULL_DIV,
+      SWARM_BAR,
+      FULL_DIV,
+      FOOTER,
+    ]; // 16 rows
+
+    const body50 = Array.from(
+      { length: 50 },
+      (_, i) => `  RA 循迹 output row ${String(i).padStart(2, '0')}: lidar map chunk #${i}`
+    );
+
+    const stitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+
+    // Frame 0: Live bottom (rows 0..49 = body50, rows 50..55 = 6-row bottomChrome)
+    stitcher.ingestFrame({
+      paneKey: 'local::%105-scenB',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...body50, ...makeNormalBottom('')],
+      cursorX: 2,
+      cursorY: 51,
+      alternateOn: true,
+    });
+    const ids0 = stitcher.getSnapshot().bodyLines.map((b) => b.id);
+
+    // Frame 1: Popup opens (16-row bottomChrome), Ink flex-column pushes body UP by d = -10 (showing body50[10..49]!)
+    const rOpen = stitcher.ingestFrame({
+      paneKey: 'local::%105-scenB',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...body50.slice(10, 50), ...popup16],
+      cursorX: 8,
+      cursorY: 41,
+      alternateOn: true,
+    });
+    expect(rOpen.outcome).toBe('scrolled_down');
+    expect(rOpen.shift).toBe(-10);
+    expect(rOpen.appendedLines).toBe(0);
+    expect(rOpen.remoteScrolledUp).toBe(false);
+    expect(stitcher.getBodyLineCount()).toBe(50);
+    expect(stitcher.getLinesBelowRemoteWindow()).toBe(0);
+    expect(stitcher.isAtLiveBottom()).toBe(true);
+    expect(stitcher.getSnapshot().bottomChrome).toHaveLength(16);
+    expect(stitcher.getSnapshot().bodyLines.some((b) => strip(b.raw).includes('/swarm board'))).toBe(false);
+
+    // Frame 2: User types `/swarm 可以的` -> popup closes (6-row bottomChrome), body shifts back DOWN by d = +10 (body50[0..49]!)
+    const rClose = stitcher.ingestFrame({
+      paneKey: 'local::%105-scenB',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...body50, ...makeNormalBottom('/swarm 可以的')],
+      cursorX: 15,
+      cursorY: 51,
+      alternateOn: true,
+    });
+    expect(rClose.outcome).toBe('scrolled_up');
+    expect(rClose.shift).toBe(10);
+    expect(rClose.prependedLines).toBe(0);
+    expect(rClose.remoteScrolledUp).toBe(false);
+    expect(stitcher.getLinesBelowRemoteWindow()).toBe(0);
+    expect(stitcher.isAtLiveBottom()).toBe(true);
+    expect(stitcher.getBodyLineCount()).toBe(50);
+    expect(stitcher.getSnapshot().bodyLines.map((b) => b.id)).toEqual(ids0);
+    expect(stitcher.getSnapshot().bodyLines.some((b) => strip(b.raw).includes('/swarm board'))).toBe(false);
+
+    const vp = stitcher.renderViewport({
+      viewportRows: HEIGHT,
+      wrapCols: WRAP_COLS,
+      chromeMode: 'pinned',
+    });
+    expect(vp.isAtLiveBottom).toBe(true);
+    expect(vp.remoteScrolledUp).toBe(false);
+    expect(vp.bottomChromeRows).toBe(6);
+    expect(vp.lines.some((l) => strip(l).includes('/swarm board'))).toBe(false);
+    expect(vp.lines.filter((l) => strip(l).includes('/swarm 可以的'))).toHaveLength(1);
+    expect(vp.lines.filter((l) => /^─{100,}$/.test(strip(l).trim()))).toHaveLength(3);
+
+    // Also verify `/model` popup with `❯` marker when cursor is parked on popup item OR footer (NOT inside composer)
+    const modelPopupFrame = [
+      ...body50.slice(10, 50),
+      FULL_DIV,
+      '\x1b[94m>\x1b[39m /model',
+      FULL_DIV,
+      '  ❯ Gemini Neon       Default reasoning model',
+      '    Gemini Flash      Fast lightweight model',
+      '    Claude Sonnet     Anthropic Sonnet',
+      '    GPT-5             OpenAI flagship',
+      '    o4-mini           Fast reasoning',
+      '    DeepSeek R1       Open weights',
+      '    Qwen3 Coder       Code specialist',
+      '    Llama 4           Meta open model',
+      '    Mistral Large     Mistral model',
+      FULL_DIV,
+      SWARM_BAR,
+      FULL_DIV,
+      FOOTER,
+    ];
+    expect(detectAltScreenOverlayRegions(modelPopupFrame, 43, WIDTH).bottomChromeStart).toBe(40);
+    expect(detectAltScreenOverlayRegions(modelPopupFrame, 55, WIDTH).bottomChromeStart).toBe(40);
+
+    // Compact split pane (105x26): popup pushes body UP by d=-11 (> minLen-2 = 7) then DOWN by d=+11
+    const smallW = 105;
+    const smallH = 26;
+    const sDiv = '─'.repeat(smallW);
+    const smallBody20 = Array.from({ length: 20 }, (_, i) => `Split line ${String(i).padStart(2, '0')}: payload`);
+    const smallNormalBottom = [sDiv, '> ', sDiv, '  ● Swarm(demo) Done', sDiv, '-- INSERT --']; // 6 rows -> 20 body rows
+    const smallPopupBottom = [
+      sDiv,
+      '> /swarm board',
+      sDiv,
+      ...Array.from({ length: 10 }, (_, k) => `  /swarm cmd-${k}   desc ${k}`),
+      sDiv,
+      '  ● Swarm(demo) Done',
+      sDiv,
+      '-- INSERT --',
+    ]; // 17 rows -> 9 body rows
+    const smallStitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+    smallStitcher.ingestFrame({
+      paneKey: 'local::%small-split',
+      width: smallW,
+      height: smallH,
+      lines: [...smallBody20, ...smallNormalBottom],
+      cursorX: 2,
+      cursorY: 21,
+      alternateOn: true,
+    });
+    const rSmallOpen = smallStitcher.ingestFrame({
+      paneKey: 'local::%small-split',
+      width: smallW,
+      height: smallH,
+      lines: [...smallBody20.slice(11, 20), ...smallPopupBottom],
+      cursorX: 8,
+      cursorY: 10,
+      alternateOn: true,
+    });
+    expect(rSmallOpen.outcome).toBe('scrolled_down');
+    expect(rSmallOpen.shift).toBe(-11);
+    expect(smallStitcher.getBodyLineCount()).toBe(20);
+    expect(smallStitcher.isAtLiveBottom()).toBe(true);
+
+    const rSmallClose = smallStitcher.ingestFrame({
+      paneKey: 'local::%small-split',
+      width: smallW,
+      height: smallH,
+      lines: [...smallBody20, sDiv, '> /swarm 可以的', sDiv, '  ● Swarm(demo) Done', sDiv, '-- INSERT --'],
+      cursorX: 15,
+      cursorY: 21,
+      alternateOn: true,
+    });
+    expect(rSmallClose.outcome).toBe('scrolled_up');
+    expect(rSmallClose.shift).toBe(11);
+    expect(smallStitcher.getBodyLineCount()).toBe(20);
+    expect(smallStitcher.isAtLiveBottom()).toBe(true);
+    expect(smallStitcher.getSnapshot().bodyLines.some((b) => b.raw.includes('/swarm board'))).toBe(false);
+  });
+
+  it('Scenario C: handles multi-line composer growing 1 -> 5 lines (including embedded `> quote`) and shrinking back to 1 line with zero leaks in both cover and shift modes', () => {
+    const WIDTH = 160;
+    const HEIGHT = 36;
+    const DIV = '─'.repeat(WIDTH);
+    const FOOTER = '-- INSERT --   ? for shortcuts';
+    const baseBody = Array.from({ length: 30 }, (_, i) => `Body line ${String(i).padStart(2, '0')}: multi-line composer check`);
+
+    const makeMultiBottom = (draftLines: string[]) => [
+      DIV,
+      ...draftLines,
+      DIV,
+      '  ● Swarm(demo) Done · 4 posts',
+      DIV,
+      FOOTER,
+    ];
+
+    const drafts: string[][] = [
+      ['> line 1'],
+      ['> line 1', '  line 2'],
+      ['> line 1', '  line 2', '  > quoted line inside paste'],
+      ['> line 1', '  line 2', '  > quoted line inside paste', '  line 4'],
+      ['> line 1', '  line 2', '  > quoted line inside paste', '  line 4', '  line 5'],
+      ['> line 1', '  line 2', '  > quoted line inside paste'],
+      ['> final single line'],
+    ];
+
+    // Mode 1: Composer growth covers bottom body rows without shifting
+    const coverStitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+    for (const draft of drafts) {
+      const bottom = makeMultiBottom(draft);
+      const visBodyCount = HEIGHT - bottom.length;
+      const cursorY = visBodyCount + draft.length; // cursor on last draft line inside box
+      coverStitcher.ingestFrame({
+        paneKey: 'local::%multiline-cover',
+        width: WIDTH,
+        height: HEIGHT,
+        lines: [...baseBody.slice(0, visBodyCount), ...bottom],
+        cursorX: 10,
+        cursorY,
+        alternateOn: true,
+      });
+      expect(coverStitcher.getSnapshot().bottomChrome).toHaveLength(bottom.length);
+      expect(coverStitcher.getBodyLineCount()).toBe(30);
+      expect(coverStitcher.getLinesBelowRemoteWindow()).toBe(0);
+      expect(coverStitcher.isAtLiveBottom()).toBe(true);
+      expect(coverStitcher.getSnapshot().bodyLines.some((b) => b.raw.includes('quoted line inside paste'))).toBe(false);
+    }
+
+    // Mode 2: Composer growth pushes body UP then shrinks pushing body DOWN
+    const shiftStitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+    for (const draft of drafts) {
+      const bottom = makeMultiBottom(draft);
+      const visBodyCount = HEIGHT - bottom.length;
+      const start = baseBody.length - visBodyCount;
+      const cursorY = visBodyCount + draft.length;
+      shiftStitcher.ingestFrame({
+        paneKey: 'local::%multiline-shift',
+        width: WIDTH,
+        height: HEIGHT,
+        lines: [...baseBody.slice(start, baseBody.length), ...bottom],
+        cursorX: 10,
+        cursorY,
+        alternateOn: true,
+      });
+      expect(shiftStitcher.getSnapshot().bottomChrome).toHaveLength(bottom.length);
+      expect(shiftStitcher.getBodyLineCount()).toBe(30);
+      expect(shiftStitcher.getLinesBelowRemoteWindow()).toBe(0);
+      expect(shiftStitcher.isAtLiveBottom()).toBe(true);
+      expect(shiftStitcher.getSnapshot().bodyLines.some((b) => b.raw.includes('quoted line inside paste'))).toBe(false);
+    }
+  });
+
+  it('Scenario D: preserves scroll history and accurate scrolled-up depth when a scrolled-up pane opens and closes /swarm popup', () => {
+    const WIDTH = 213;
+    const HEIGHT = 56;
+    const FULL_DIV = `\x1b[90m${'─'.repeat(WIDTH)}\x1b[39m`;
+    const STICKY_PROMPT = '\x1b[1m\x1b[34m> Turn 1: 排查 WebGL 点云渲染与滚动历史\x1b[0m';
+    const SWARM_BAR = '  ● Swarm(WebGL Map)  Done · 119 posts · alt+s board · alt+x dismiss';
+    const FOOTER = '\x1b[1m-- INSERT --\x1b[0m \x1b[90mesc to cancel\x1b[39m';
+    const strip = (s: string) => s.replace(/\x1b\[[0-9:;<=>?]*[ -/]*[@-~]/g, '');
+
+    const normalBottom = [FULL_DIV, '\x1b[94m>\x1b[39m ', FULL_DIV, SWARM_BAR, FULL_DIV, FOOTER]; // 6 rows
+    const closedBottom = [FULL_DIV, '\x1b[94m>\x1b[39m /swarm 可以的', FULL_DIV, SWARM_BAR, FULL_DIV, FOOTER];
+    const popup16 = [
+      FULL_DIV,
+      '\x1b[94m>\x1b[39m /swarm\x1b[2m board\x1b[0m',
+      FULL_DIV,
+      '  ❯ /swarm            Start or manage an agent swarm',
+      '    /swarm board      Open the swarm message board',
+      '    /swarm status     Show swarm member status',
+      '    /swarm add        Add a worker to the swarm',
+      '    /swarm model      Switch a worker model',
+      '    /swarm title      Set swarm title',
+      '    /swarm kill       Kill a swarm worker',
+      '    /swarm stop       Stop the active swarm',
+      '    /swarm help       Show swarm help',
+      FULL_DIV,
+      SWARM_BAR,
+      FULL_DIV,
+      FOOTER,
+    ]; // 16 rows
+
+    const makeBadge = (n: number) =>
+      `${' '.repeat(WIDTH - 24)}\x1b[94m↓\x1b[90m ${n} lines · 2 turns\x1b[39m`;
+    const fullHistory = Array.from(
+      { length: 90 },
+      (_, i) => `  Scrolled history row ${String(i).padStart(2, '0')}: point cloud pipeline #${i}`
+    );
+
+    // Run both cover (d=0) and shift (d=-10 / d=+10) while scrolled up 20 lines from live bottom
+    for (const mode of ['cover', 'shift'] as const) {
+      const stitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+      // Frame 0: live bottom (rows 40..89, 50 lines)
+      stitcher.ingestFrame({
+        paneKey: `local::%scrolled-popup-${mode}`,
+        width: WIDTH,
+        height: HEIGHT,
+        lines: [...fullHistory.slice(40, 90), ...normalBottom],
+        cursorX: 2,
+        cursorY: 51,
+        alternateOn: true,
+      });
+      // Scroll UP to start=20 (47 visible body rows 20..66 + 2 sticky + 1 badge + 6 bottom = 56)
+      stitcher.ingestFrame({
+        paneKey: `local::%scrolled-popup-${mode}`,
+        width: WIDTH,
+        height: HEIGHT,
+        lines: [STICKY_PROMPT, FULL_DIV, ...fullHistory.slice(30, 77), makeBadge(13), ...normalBottom],
+        cursorX: 2,
+        cursorY: 51,
+        alternateOn: true,
+      });
+      stitcher.ingestFrame({
+        paneKey: `local::%scrolled-popup-${mode}`,
+        width: WIDTH,
+        height: HEIGHT,
+        lines: [STICKY_PROMPT, FULL_DIV, ...fullHistory.slice(20, 67), makeBadge(23), ...normalBottom],
+        cursorX: 2,
+        cursorY: 51,
+        alternateOn: true,
+      });
+      expect(stitcher.getBodyLineCount()).toBe(70); // 20..89
+      expect(stitcher.getLinesBelowRemoteWindow()).toBe(23);
+      expect(stitcher.isRemoteScrolledUp()).toBe(true);
+
+      // Open 16-row /swarm popup while scrolled up (37 visible body rows + 2 sticky + 1 badge + 16 bottom = 56)
+      const popupBodySlice =
+        mode === 'cover' ? fullHistory.slice(20, 57) : fullHistory.slice(30, 67);
+      stitcher.ingestFrame({
+        paneKey: `local::%scrolled-popup-${mode}`,
+        width: WIDTH,
+        height: HEIGHT,
+        lines: [STICKY_PROMPT, FULL_DIV, ...popupBodySlice, makeBadge(23), ...popup16],
+        cursorX: 8,
+        cursorY: 41,
+        alternateOn: true,
+      });
+      expect(stitcher.getBodyLineCount()).toBe(70);
+      expect(stitcher.getLinesBelowRemoteWindow()).toBe(23);
+      expect(stitcher.isRemoteScrolledUp()).toBe(true);
+      expect(stitcher.getSnapshot().bottomChrome).toHaveLength(16);
+      expect(stitcher.getSnapshot().bodyLines.some((b) => strip(b.raw).includes('/swarm board'))).toBe(false);
+
+      // Close /swarm popup while still scrolled up -> back to 47 visible body rows (20..66)
+      stitcher.ingestFrame({
+        paneKey: `local::%scrolled-popup-${mode}`,
+        width: WIDTH,
+        height: HEIGHT,
+        lines: [STICKY_PROMPT, FULL_DIV, ...fullHistory.slice(20, 67), makeBadge(23), ...closedBottom],
+        cursorX: 15,
+        cursorY: 51,
+        alternateOn: true,
+      });
+      const snap = stitcher.getSnapshot();
+      expect(snap.bottomChrome).toHaveLength(6);
+      expect(snap.bodyLines).toHaveLength(70); // exact contiguous 20..89 intact!
+      expect(snap.bodyLines[0].raw).toContain('row 20:');
+      expect(snap.bodyLines[69].raw).toContain('row 89:');
+      expect(snap.bodyLines.some((b) => strip(b.raw).includes('/swarm board'))).toBe(false);
+      expect(stitcher.getLinesBelowRemoteWindow()).toBe(23);
+      expect(stitcher.isRemoteScrolledUp()).toBe(true);
+    }
+  });
+
+  it('Negative guard: never misclassifies ordinary in-body `> user prompt` lines mid-screen as bottom composer chrome', () => {
+    const WIDTH = 213;
+    const HEIGHT = 56;
+    const FULL_DIV = '─'.repeat(WIDTH);
+    const TURN_DIV = '─'.repeat(60);
+
+    // Case 1: 213x56 desktop screen with mid-screen in-body `> user prompt` at row 28 + live 6-row composer at rows 50..55
+    const linesWithComposer: string[] = [];
+    for (let i = 0; i < 50; i++) {
+      if (i === 27) linesWithComposer.push(TURN_DIV);
+      else if (i === 28) linesWithComposer.push('> /swarm 可以的开始实现');
+      else if (i === 29) linesWithComposer.push(TURN_DIV); // even if another 60-col turn divider sits below!
+      else linesWithComposer.push(`  Transcript line ${String(i).padStart(2, '0')}: analysis output`);
+    }
+    linesWithComposer.push(
+      FULL_DIV,
+      '> ',
+      FULL_DIV,
+      '  ● Swarm(demo) Done · 5 posts',
+      FULL_DIV,
+      '-- INSERT --   ? for shortcuts'
+    );
+    expect(linesWithComposer).toHaveLength(HEIGHT);
+    const rWithComposer = detectAltScreenOverlayRegions(linesWithComposer, 51, WIDTH);
+    expect(rWithComposer.bottomChromeStart).toBe(50);
+    expect(rWithComposer.bodyEndExclusive).toBe(50);
+
+    // Case 2: 213x56 screen with mid-screen in-body `> user prompt` (row 28) and NO bottom composer (footer-only at row 55)
+    const linesFooterOnly: string[] = [];
+    for (let i = 0; i < 55; i++) {
+      if (i === 27) linesFooterOnly.push(TURN_DIV);
+      else if (i === 28) linesFooterOnly.push('> ordinary mid-screen user prompt');
+      else if (i === 29) linesFooterOnly.push(TURN_DIV);
+      else linesFooterOnly.push(`  Assistant prose line ${String(i).padStart(2, '0')}`);
+    }
+    linesFooterOnly.push('-- NORMAL --   ? for shortcuts');
+    expect(linesFooterOnly).toHaveLength(HEIGHT);
+    const rFooterOnly = detectAltScreenOverlayRegions(linesFooterOnly, 55, WIDTH);
+    expect(rFooterOnly.bottomChromeStart).toBe(55);
+
+    // Case 3: Narrow 80x56 screen where a mid-screen quoted block (rows 27..29) is enclosed by 60-col dividers
+    // followed by 25 lines of assistant prose + footer at row 55 (NO popup, cursor at row 55) -> MUST NOT swallow rows 27..54!
+    const lines80: string[] = [];
+    for (let i = 0; i < 55; i++) {
+      if (i === 27 || i === 29) lines80.push('─'.repeat(60));
+      else if (i === 28) lines80.push('> Tell me a joke about distributed systems');
+      else lines80.push(`  Assistant prose paragraph line ${String(i).padStart(2, '0')}`);
+    }
+    lines80.push('-- NORMAL --   ? for shortcuts');
+    const r80 = detectAltScreenOverlayRegions(lines80, 55, 80);
+    expect(r80.bottomChromeStart).toBe(55);
+
+    // Case 4: Full-width in-body `> /swarm help` turn directly above an empty live composer (`> `) on 80-col pane
+    // MUST pick the live composer [51..53] (cursorY=52), NOT swallow the in-body turn [49..51]!
+    const linesAdjacentTurn: string[] = Array.from({ length: 49 }, (_, i) => `Body row ${i}`);
+    linesAdjacentTurn.push(
+      '─'.repeat(80), // row 49: turn divider
+      '> /swarm help', // row 50: in-body user prompt
+      '─'.repeat(80), // row 51: live composer top divider
+      '> ',           // row 52: live composer (cursorY = 52!)
+      '─'.repeat(80), // row 53: live composer bottom divider
+      '-- INSERT --   ? for shortcuts' // row 54
+    );
+    const rAdj = detectAltScreenOverlayRegions(linesAdjacentTurn, 52, 80);
+    expect(rAdj.bottomChromeStart).toBe(51);
+  });
 });
 
 describe('pane-term-delta signed screenShift (-12..+12)', () => {
