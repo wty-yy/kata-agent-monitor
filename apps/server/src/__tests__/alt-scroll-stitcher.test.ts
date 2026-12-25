@@ -484,6 +484,7 @@ describe('AltScrollStitcher', () => {
     // Input box shrinks back to 4 rows -> Line 025 re-exposes cleanly without duplication
     stitcher2.ingestFrame(makeTuiFrame({ height: 14, body: makeHistoryBody(TOTAL, 16, 10) }));
     expect(stitcher2.getBodyLineCount()).toBe(14);
+    expect(stitcher2.getSnapshot().bottomChrome).toHaveLength(4);
     expect(stitcher2.getSnapshot().bodyLines.map((b) => b.raw.slice(0, 8))).toEqual(
       Array.from({ length: 14 }, (_, i) => `Line ${String(16 + i).padStart(3, '0')}`)
     );
@@ -561,6 +562,282 @@ describe('AltScrollStitcher', () => {
     });
     expect(pinned.overscanRows).toBe(0);
     expect(pinned.lines).toHaveLength(16);
+  });
+
+  it('never freezes top prose lines or ratchets topChrome on desktop agy scroll-down with blank lines, top diffs, or rapid bursts (Screenshot 1 regression)', () => {
+    const stitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+    const WIDTH = 213;
+    const BODY_H = 52;
+    const BOTTOM = [
+      '─'.repeat(WIDTH),
+      '> ',
+      '─'.repeat(WIDTH),
+      '-- INSERT --   ? for shortcuts   Gemini 4 Neon',
+    ];
+    const makeAgyFrame = (body: string[]) =>
+      makeTuiFrame({
+        width: WIDTH,
+        height: BODY_H + BOTTOM.length, // 56 rows matching desktop 213x56
+        topChrome: [],
+        body,
+        bottomChrome: BOTTOM,
+      });
+
+    // Build realistic 120-line agy history containing prose bullets, blank lines, dividers, and code
+    const history: string[] = [];
+    for (let i = 0; i < 120; i++) {
+      if (i === 20) history.push('#2563eb 亮色主题高亮强调色与悬浮态统一规范说明');
+      else if (i === 21) history.push('• 图表与热力图同步使用相同时间粒度与配色映射');
+      else if (i === 22) history.push('• 总览左侧卡片边框与阴影层级保持一致');
+      else if (i === 23) history.push('• 深色/浅色模式切换时无需刷新即可平滑生效');
+      else if (i === 24 || i === 27 || i === 30 || i === 33) history.push('');
+      else if (i === 36 || i === 39) history.push('─'.repeat(40));
+      else if (i === 85) history.push('tz = datetime.timezone(datetime.timedelta(hours=8))');
+      else history.push(`agy body line ${String(i).padStart(3, '0')}: detailed analysis output segment #${i}`);
+    }
+
+    // Start at live bottom (lines 68..119)
+    stitcher.ingestFrame(makeAgyFrame(history.slice(68, 68 + BODY_H)));
+    expect(stitcher.getSnapshot().topChrome).toEqual([]);
+
+    // Scroll UP into the prose region (down to start=20), including an upward shift where top 3 rows differ
+    for (const start of [60, 52, 44, 36, 28, 20]) {
+      const body = history.slice(start, start + BODY_H);
+      if (start === 36) {
+        // Simulate transient diff near top during upward shift (d > 0)
+        body[8] = `${body[8]} (re-wrapped)`;
+        body[9] = `${body[9]} (re-wrapped)`;
+      }
+      const res = stitcher.ingestFrame(makeAgyFrame(body));
+      expect(res.outcome).toBe('scrolled_up');
+      expect(stitcher.getSnapshot().topChrome).toEqual([]);
+    }
+
+    // Now scroll DOWN repeatedly across blank lines (24, 27, 30, 33), dividers (36, 39),
+    // AND frames where top 3-4 rows differ during downward shift (d < 0) so absMStart > 0!
+    const downStarts = [24, 27, 30, 33, 36, 39, 44, 52, 60, 68];
+    for (const start of downStarts) {
+      const body = history.slice(start, start + BODY_H);
+      if (start === 24) {
+        // Blank line at row 0 AND top 3 rows changed in-place during d = -4
+        body[1] = '• 图表与热力图同步 (updated)';
+        body[2] = '• 总览左侧卡片 (updated)';
+        body[3] = '• 深色/浅色模式 (updated)';
+      }
+      if (start === 44) {
+        // 4 top prose rows fail to match during d = -5
+        body[0] = '#2563eb transient top diff 0';
+        body[1] = '• 图表与热力图同步 transient top diff 1';
+        body[2] = '• 总览左侧 transient top diff 2';
+        body[3] = '• 总览右侧 transient top diff 3';
+      }
+      const res = stitcher.ingestFrame(makeAgyFrame(body));
+      expect(res.outcome).toBe('scrolled_down');
+      expect(stitcher.getSnapshot().topChrome).toEqual([]);
+      expect(stitcher.getSnapshot().bottomChrome).toHaveLength(4);
+    }
+
+    // Rapid wheel-down bursts at/near live bottom (identical frames + footer spinner ticks)
+    for (let tick = 0; tick < 5; tick++) {
+      const body = history.slice(68, 68 + BODY_H);
+      const res = stitcher.ingestFrame(
+        makeTuiFrame({
+          width: WIDTH,
+          height: BODY_H + BOTTOM.length,
+          topChrome: [],
+          body,
+          bottomChrome: [
+            '─'.repeat(WIDTH),
+            '> ',
+            '─'.repeat(WIDTH),
+            `-- INSERT --   tick ${tick}   ? for shortcuts`,
+          ],
+        })
+      );
+      expect(res.shift).toBe(0);
+      expect(stitcher.getSnapshot().topChrome).toEqual([]);
+    }
+
+    // Render desktop 213->171 cols pinned viewport at live bottom:
+    // ZERO frozen top prose lines (`#2563eb`, `• 图表与热力图同步`) above `timedelta(hours=8)`!
+    const vp = stitcher.renderViewport({
+      viewportRows: 56,
+      wrapCols: 171,
+      chromeMode: 'pinned',
+    });
+    expect(vp.effectiveChromeMode).toBe('pinned');
+    expect(vp.topChromeRows).toBe(0);
+    expect(vp.bottomChromeRows).toBe(4);
+    expect(vp.lines[0]).toContain('agy body line 068:');
+    expect(vp.lines.some((l) => l.includes('timedelta(hours=8)'))).toBe(true);
+    expect(vp.lines.some((l) => l.includes('#2563eb'))).toBe(false);
+    expect(vp.lines.some((l) => l.includes('图表与热力图同步'))).toBe(false);
+  });
+
+  it('never pins or duplicates collapsed/expanded action summary lines at top during downward shift (Screenshot 2 regression)', () => {
+    const stitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+    const WIDTH = 213;
+    const BODY_H = 24;
+    const BOTTOM = [
+      '─'.repeat(WIDTH),
+      '> ',
+      '─'.repeat(WIDTH),
+      '-- INSERT --   ? for shortcuts',
+    ];
+    const makeFrame = (body: string[]) =>
+      makeTuiFrame({
+        width: WIDTH,
+        height: BODY_H + BOTTOM.length,
+        topChrome: [],
+        body,
+        bottomChrome: BOTTOM,
+      });
+
+    const history: string[] = [
+      'Prompt: inspect TopBar and scroll behavior',
+      '… 6 more actions',
+      '● Explored 1 file',
+      '● Used 8 tools',
+      ...Array.from({ length: 40 }, (_, i) => `Detail line ${String(i).padStart(2, '0')}: implementation analysis`),
+    ];
+
+    // Frame 0: start scrolled up at index 10..33, then scroll UP to index 0..23
+    stitcher.ingestFrame(makeFrame(history.slice(10, 10 + BODY_H)));
+    stitcher.ingestFrame(makeFrame(history.slice(5, 5 + BODY_H)));
+    stitcher.ingestFrame(makeFrame(history.slice(0, BODY_H)));
+    expect(stitcher.getSnapshot().topChrome).toEqual([]);
+
+    // Frame 3: scroll DOWN by 1 (d = -1), AND top 3 action lines re-render with expanded details
+    // so absMStart = 3 > 0 while d = -1 < 0 (exact Screenshot 2 trigger!).
+    const downBody = history.slice(1, 1 + BODY_H);
+    downBody[0] = '… 6 more actions (expanded)';
+    downBody[1] = '● Explored 1 file (TopBar.tsx)';
+    downBody[2] = '● Used 8 tools (read_file, edit_file, run_command)';
+    const resDown = stitcher.ingestFrame(makeFrame(downBody));
+    expect(resDown.outcome).toBe('scrolled_down');
+    expect(resDown.shift).toBe(-1);
+
+    const snap = stitcher.getSnapshot();
+    expect(snap.topChrome).toEqual([]);
+    expect(snap.remoteWindowStart).toBe(1);
+
+    // Every action line appears ONCE in bodyLines — ZERO duplication!
+    expect(snap.bodyLines.filter((l) => l.raw.includes('Explored 1 file'))).toHaveLength(1);
+    expect(snap.bodyLines.filter((l) => l.raw.includes('Used 8 tools'))).toHaveLength(1);
+    expect(snap.bodyLines[1].raw).toBe('… 6 more actions (expanded)');
+    expect(snap.bodyLines[2].raw).toBe('● Explored 1 file (TopBar.tsx)');
+    expect(snap.bodyLines[3].raw).toBe('● Used 8 tools (read_file, edit_file, run_command)');
+
+    // Even if row 0 coincidentally repeats (`● Used 8 tools`) while rows 1..2 differ during d < 0,
+    // topChrome STILL stays empty (dirty top-edge protection)!
+    const downBody2 = history.slice(4, 4 + BODY_H);
+    downBody2[0] = '… 6 more actions (expanded)'; // matches prev[0]!
+    downBody2[1] = 'transient diff A';
+    downBody2[2] = 'transient diff B';
+    const resDown2 = stitcher.ingestFrame(makeFrame(downBody2));
+    expect(resDown2.outcome).toBe('scrolled_down');
+    expect(stitcher.getSnapshot().topChrome).toEqual([]);
+
+    // Scroll to the very top locally in desktop pinned mode: ZERO frozen topChrome, ZERO duplicates!
+    const topStep = stitcher.scrollByVisualRows(200, {
+      viewportRows: BODY_H + BOTTOM.length,
+      wrapCols: 171,
+      chromeMode: 'pinned',
+    });
+    expect(topStep.viewport.topChromeRows).toBe(0);
+    expect(topStep.viewport.lines.filter((l) => l.includes('Explored 1 file'))).toHaveLength(1);
+    expect(topStep.viewport.lines.filter((l) => l.includes('Used 8 tools'))).toHaveLength(1);
+  });
+
+  it('preserves genuine stationary fixed top status bar (htop header) and automatically un-pins it when it starts scrolling or changing', () => {
+    const stitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+    const header = '  PID USER      PRI  NI  VIRT   RES  CPU% MEM%   Command';
+    const procs = Array.from(
+      { length: 40 },
+      (_, i) => `${String(1000 + i).padStart(5)} yy         20   0  120M   24M   1.2  0.4   worker-${i}`
+    );
+    const makeHtopFrame = (lines: string[]): AltScrollFrameInput => ({
+      paneKey: 'local::%htop',
+      width: 90,
+      height: lines.length,
+      lines,
+      cursorX: 0,
+      cursorY: lines.length - 1,
+      cursorVisible: false,
+      alternateOn: true,
+    });
+
+    // Frame 0: initial view with fixed top header + procs[20..33]
+    stitcher.ingestFrame(makeHtopFrame([header, ...procs.slice(20, 34)]));
+    // Frame 1: scroll UP by 4 with header strictly stationary -> detects 1-row topChrome
+    const r1 = stitcher.ingestFrame(makeHtopFrame([header, ...procs.slice(16, 30)]));
+    expect(r1.outcome).toBe('scrolled_up');
+    expect(r1.shift).toBe(4);
+    expect(stitcher.getSnapshot().topChrome).toEqual([header]);
+    expect(stitcher.getSnapshot().bodyLines.some((l) => l.raw === header)).toBe(false);
+
+    const vpPinned = stitcher.renderViewport({ viewportRows: 15, chromeMode: 'pinned' });
+    expect(vpPinned.topChromeRows).toBe(1);
+    expect(vpPinned.lines[0]).toBe(header);
+
+    // Frame 2: scroll DOWN by 3 with header STILL stationary -> topChrome remains pinned cleanly
+    const r2 = stitcher.ingestFrame(makeHtopFrame([header, ...procs.slice(19, 33)]));
+    expect(r2.outcome).toBe('scrolled_down');
+    expect(r2.shift).toBe(-3);
+    expect(stitcher.getSnapshot().topChrome).toEqual([header]);
+
+    // Frame 3: header disappears and top row starts scrolling WITH body (d = -2, procs[20..34])!
+    // Must immediately un-pin topChrome back to [] and align remoteWindowStart with zero duplication.
+    const r3 = stitcher.ingestFrame(makeHtopFrame(procs.slice(20, 35)));
+    expect(r3.outcome).toBe('scrolled_down');
+    expect(stitcher.getSnapshot().topChrome).toEqual([]);
+    const vpAfterScrollUnpin = stitcher.renderViewport({ viewportRows: 15, chromeMode: 'pinned' });
+    expect(vpAfterScrollUnpin.topChromeRows).toBe(0);
+    expect(vpAfterScrollUnpin.lines[0]).toBe(procs[20]);
+    expect(stitcher.getSnapshot().bodyLines.filter((l) => l.raw === procs[20])).toHaveLength(1);
+
+    // Also test in-place change (d === 0) un-pinning an active stationary top bar cleanly!
+    const stitcher2 = new AltScrollStitcher({ maxBodyLines: 400 });
+    stitcher2.ingestFrame(makeHtopFrame([header, ...procs.slice(20, 34)]));
+    stitcher2.ingestFrame(makeHtopFrame([header, ...procs.slice(16, 30)]));
+    expect(stitcher2.getSnapshot().topChrome).toEqual([header]);
+
+    // Row 0 changes in-place to procs[15] (body rows 1..14 unchanged -> d === 0)
+    const rInPlace = stitcher2.ingestFrame(makeHtopFrame([procs[15], ...procs.slice(16, 30)]));
+    expect(rInPlace.outcome).toBe('updated');
+    expect(stitcher2.getSnapshot().topChrome).toEqual([]);
+    expect(stitcher2.getSnapshot().bodyLines[0].raw).toBe(procs[15]);
+    expect(stitcher2.getSnapshot().bodyLines[1].raw).toBe(procs[16]);
+    expect(stitcher2.renderViewport({ viewportRows: 15, chromeMode: 'pinned' }).topChromeRows).toBe(0);
+  });
+
+  it('never promotes changing or blank bottom body rows into bottomChrome during shifts', () => {
+    const stitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+    const TOTAL = 50;
+    const BODY_H = 12;
+
+    // Frame 0: live bottom lines 38..49 + 4-row bottomChrome
+    stitcher.ingestFrame(makeTuiFrame({ body: makeHistoryBody(TOTAL, 38, BODY_H) }));
+    expect(stitcher.getSnapshot().bottomChrome).toHaveLength(4);
+
+    // Frame 1: scroll UP by 4 (lines 34..45), but bottom 2 body rows have a transient spinner/blank diff
+    const upBody = makeHistoryBody(TOTAL, 34, BODY_H);
+    upBody[BODY_H - 2] = '⠋ Working on streaming chunk...';
+    upBody[BODY_H - 1] = '';
+    const rUp = stitcher.ingestFrame(makeTuiFrame({ body: upBody }));
+    expect(rUp.outcome).toBe('scrolled_up');
+    expect(rUp.shift).toBe(4);
+    expect(stitcher.getSnapshot().topChrome).toEqual([]);
+    // Bottom chrome MUST remain strictly 4 rows — never swallowing the bottom 2 body rows!
+    expect(stitcher.getSnapshot().bottomChrome).toHaveLength(4);
+
+    // Frame 2: scroll DOWN by 4 (lines 38..49), with bottom matched rows differing before new lines
+    const downBody = makeHistoryBody(TOTAL, 38, BODY_H);
+    downBody[BODY_H - 5] = 'transient bottom diff near fold';
+    const rDown = stitcher.ingestFrame(makeTuiFrame({ body: downBody }));
+    expect(rDown.outcome).toBe('scrolled_down');
+    expect(stitcher.getSnapshot().topChrome).toEqual([]);
+    expect(stitcher.getSnapshot().bottomChrome).toHaveLength(4);
   });
 });
 

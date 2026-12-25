@@ -431,6 +431,82 @@ function scoreMatchedLine(
   return pf === 1 && nf === 1 ? 2.0 : 1.0;
 }
 
+function hasSubstantiveChromeLine(
+  normLines: readonly string[],
+  start: number,
+  endExclusive: number
+): boolean {
+  for (let r = start; r < endExclusive; r++) {
+    const trimmed = normLines[r]?.trim() ?? '';
+    if (trimmed.length > 0 && !isPureRuleOrBorder(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Computes the length of the strictly stationary top chrome prefix `[0..k-1]` where every row
+ * is unchanged across `normPrev` and `normNext`, bounded to a small header region, stripped of
+ * trailing blank lines, and containing at least one substantive (non-blank, non-pure-rule) row.
+ */
+function computeStationaryTopPrefix(
+  normPrev: readonly string[],
+  normNext: readonly string[],
+  candidateLimit: number,
+  screenHeight: number
+): number {
+  const maxTopChrome = Math.min(8, Math.floor(screenHeight * 0.25));
+  const limit = Math.max(
+    0,
+    Math.min(candidateLimit, maxTopChrome, normPrev.length, normNext.length)
+  );
+  let stationary = 0;
+  while (stationary < limit && normPrev[stationary] === normNext[stationary]) {
+    stationary += 1;
+  }
+  while (stationary > 0 && normNext[stationary - 1].trim().length === 0) {
+    stationary -= 1;
+  }
+  if (stationary === 0 || !hasSubstantiveChromeLine(normNext, 0, stationary)) {
+    return 0;
+  }
+  return stationary;
+}
+
+/**
+ * Computes the start row of a strictly stationary bottom chrome suffix `[start..upperLimit-1]`
+ * where every row is unchanged across `normPrev` and `normNext`, bounded to a reasonable footer
+ * region, stripped of leading blank lines, and containing at least one substantive row.
+ * Returns `upperLimit` when no valid stationary suffix exists.
+ */
+function computeStationaryBottomSuffixStart(
+  normPrev: readonly string[],
+  normNext: readonly string[],
+  candidateFloor: number,
+  upperLimit: number,
+  screenHeight: number
+): number {
+  const safeUpper = Math.max(0, Math.min(upperLimit, normPrev.length, normNext.length));
+  const maxTotalBottom = Math.min(12, Math.floor(screenHeight * 0.4));
+  const minAllowedStart = Math.max(4, screenHeight - maxTotalBottom, candidateFloor);
+  if (minAllowedStart >= safeUpper) {
+    return safeUpper;
+  }
+
+  let start = safeUpper;
+  while (start > minAllowedStart && normPrev[start - 1] === normNext[start - 1]) {
+    start -= 1;
+  }
+  while (start < safeUpper && normNext[start].trim().length === 0) {
+    start += 1;
+  }
+  if (start >= safeUpper || !hasSubstantiveChromeLine(normNext, start, safeUpper)) {
+    return safeUpper;
+  }
+  return start;
+}
+
 function findBestBodyShiftAlignment(
   normPrev: readonly string[],
   normNext: readonly string[],
@@ -547,8 +623,9 @@ function findBestBodyShiftAlignment(
           continue;
         }
 
-        // Trim leading/trailing rows that are stationary (unchanged at same absolute row)
-        // AND pure blank/rule/chrome lines so fixed headers/footers never leak into the shifted run.
+        // Trim leading stationary blank/rule rows ONLY when they sit directly beneath an already
+        // strictly stationary substantive header (so ordinary blank/rule body lines at the top of
+        // the scrolling region are never ratcheted into topChrome).
         let rStart = run.start;
         let rEnd = run.end;
         let rScore = run.score;
@@ -563,7 +640,12 @@ function findBestBodyShiftAlignment(
             absNext < normNext.length &&
             normPrev[absPrev] === normNext[absNext];
           const text = nextSlice[rStart].trim();
-          if (isStationary && (text.length === 0 || isPureRuleOrBorder(text))) {
+          if (
+            isStationary &&
+            (text.length === 0 || isPureRuleOrBorder(text)) &&
+            absNext > 0 &&
+            computeStationaryTopPrefix(normPrev, normNext, absNext, normNext.length) === absNext
+          ) {
             rScore -= scoreMatchedLine(nextSlice[rStart], prevFreq, nextFreq);
             rCount -= 1;
             if (text.length > 0) rNonBlank -= 1;
@@ -573,6 +655,9 @@ function findBestBodyShiftAlignment(
           }
         }
 
+        // Trim trailing stationary pure-rule rows ONLY when they sit directly above an already
+        // strictly stationary substantive footer within the search window (never trim blank lines
+        // or rows sitting above heuristic bottom chrome).
         while (rEnd >= rStart) {
           const absNext = nextSearchStart + rEnd;
           const absPrev = prevSearchStart + rEnd;
@@ -581,10 +666,23 @@ function findBestBodyShiftAlignment(
             absNext < normNext.length &&
             normPrev[absPrev] === normNext[absNext];
           const text = nextSlice[rEnd].trim();
-          if (isStationary && (text.length === 0 || isPureRuleOrBorder(text))) {
+          if (
+            isStationary &&
+            text.length > 0 &&
+            isPureRuleOrBorder(text) &&
+            absNext + 1 < nextSearchEnd &&
+            computeStationaryBottomSuffixStart(
+              normPrev,
+              normNext,
+              absNext + 1,
+              nextSearchEnd,
+              normNext.length
+            ) ===
+              absNext + 1
+          ) {
             rScore -= scoreMatchedLine(nextSlice[rEnd], prevFreq, nextFreq);
             rCount -= 1;
-            if (text.length > 0) rNonBlank -= 1;
+            rNonBlank -= 1;
             rEnd -= 1;
           } else {
             break;
@@ -600,14 +698,114 @@ function findBestBodyShiftAlignment(
           continue;
         }
 
+        const absShift = d + (nextSearchStart - prevSearchStart);
+        if (absShift === 0) {
+          continue;
+        }
         const absMStart = nextSearchStart + rStart;
         const absMEnd = nextSearchStart + rEnd;
-        const bodyTop = d > 0 ? Math.max(nextSearchStart, absMStart - d) : absMStart;
-        const bodyBottom =
-          d > 0 ? absMEnd : Math.min(nextSearchEnd - 1, absMEnd + -d);
+        const rawBodyTop =
+          absShift > 0 ? Math.max(nextSearchStart, absMStart - absShift) : absMStart;
+        const rawBodyBottom =
+          absShift > 0 ? absMEnd : Math.min(nextSearchEnd - 1, absMEnd + -absShift);
+
+        // Validate topChrome strictly: rows `0..k-1` may ONLY be classified as fixed topChrome
+        // when EVERY row in `0..k-1` is strictly stationary across the shift, contains substantive
+        // non-rule text, stays bounded, and is not merely scrolling body content with a dirty top edge.
+        let bodyTop = 0;
+        if (rawBodyTop > 0) {
+          const maxTopByBody = Math.max(0, nextSearchEnd - 4);
+          const candidateTop = computeStationaryTopPrefix(
+            normPrev,
+            normNext,
+            Math.min(rawBodyTop, maxTopByBody),
+            normNext.length
+          );
+          if (candidateTop > 0) {
+            if (candidateTop <= nextSearchStart) {
+              bodyTop = candidateTop;
+            } else {
+              let hasDirtyGap = false;
+              for (let r = candidateTop; r < rawBodyTop; r++) {
+                const nextTrim = normNext[r]?.trim() ?? '';
+                const prevTrim = normPrev[r]?.trim() ?? '';
+                if ((nextTrim.length > 0 || prevTrim.length > 0) && normPrev[r] !== normNext[r]) {
+                  hasDirtyGap = true;
+                  break;
+                }
+              }
+              let hasUnshiftedRow = false;
+              for (let r = 0; r < candidateTop; r++) {
+                const shiftedPrevIdx = r - absShift;
+                const shiftedNextIdx = r + absShift;
+                const rowMatchesShift =
+                  absShift < 0
+                    ? shiftedPrevIdx >= 0 &&
+                      shiftedPrevIdx < normPrev.length &&
+                      normPrev[shiftedPrevIdx] === normNext[r]
+                    : shiftedNextIdx >= 0 &&
+                      shiftedNextIdx < normNext.length &&
+                      normPrev[r] === normNext[shiftedNextIdx];
+                if (!rowMatchesShift) {
+                  hasUnshiftedRow = true;
+                  break;
+                }
+              }
+              if (!hasDirtyGap && hasUnshiftedRow) {
+                bodyTop = candidateTop;
+              } else {
+                bodyTop = Math.min(nextSearchStart, candidateTop);
+              }
+            }
+          }
+        }
+
+        // Validate bottomChrome symmetrically: never promote changing body rows or blank lines
+        // into fixed bottomChrome when bottom rows fail to match at shift `absShift`.
+        let bodyBottom = nextSearchEnd - 1;
+        if (rawBodyBottom < nextSearchEnd - 1) {
+          const candidateBottomStart = computeStationaryBottomSuffixStart(
+            normPrev,
+            normNext,
+            Math.max(rawBodyBottom + 1, bodyTop + 4),
+            nextSearchEnd,
+            normNext.length
+          );
+          if (candidateBottomStart < nextSearchEnd) {
+            let hasDirtyGap = false;
+            for (let r = rawBodyBottom + 1; r < candidateBottomStart; r++) {
+              const nextTrim = normNext[r]?.trim() ?? '';
+              const prevTrim = normPrev[r]?.trim() ?? '';
+              if ((nextTrim.length > 0 || prevTrim.length > 0) && normPrev[r] !== normNext[r]) {
+                hasDirtyGap = true;
+                break;
+              }
+            }
+            let hasUnshiftedRow = false;
+            for (let r = candidateBottomStart; r < nextSearchEnd; r++) {
+              const shiftedPrevIdx = r - absShift;
+              const shiftedNextIdx = r + absShift;
+              const rowMatchesShift =
+                absShift < 0
+                  ? shiftedPrevIdx >= 0 &&
+                    shiftedPrevIdx < normPrev.length &&
+                    normPrev[shiftedPrevIdx] === normNext[r]
+                  : shiftedNextIdx >= 0 &&
+                    shiftedNextIdx < normNext.length &&
+                    normPrev[r] === normNext[shiftedNextIdx];
+              if (!rowMatchesShift) {
+                hasUnshiftedRow = true;
+                break;
+              }
+            }
+            if (!hasDirtyGap && hasUnshiftedRow) {
+              bodyBottom = candidateBottomStart - 1;
+            }
+          }
+        }
 
         const candidate: ShiftAlignmentMatch = {
-          shift: d,
+          shift: absShift,
           score: rScore,
           matchedCount: rCount,
           matchedNonBlank: rNonBlank,
@@ -990,16 +1188,45 @@ export class AltScrollStitcher {
     }
 
     const nextHeuristic = detectAltScreenChromeBounds(nextRaw, nextCursorY, frame.width);
-    const prevHeuristicBottom = this.prevBodyBottom >= 0 ? this.prevBodyBottom + 1 : this.prevRawLines.length;
+
+    // Re-validate any previously detected topChrome on EVERY frame: if rows in `0..prevBodyTop-1`
+    // changed or scrolled, immediately shrink/clear topChrome so scrolling content can never stay
+    // frozen/pinned at the top of the viewport.
+    const confirmedTop =
+      this.hasEmpiricalChrome && this.prevBodyTop > 0
+        ? computeStationaryTopPrefix(
+            this.prevNormLines,
+            nextNorm,
+            Math.min(this.prevBodyTop, Math.max(0, nextHeuristic.bottomChromeStart - 4)),
+            nextRaw.length
+          )
+        : 0;
+
+    // Re-validate any empirical bottomChrome rows above the heuristic footer boundary on EVERY
+    // frame: if those rows changed (e.g. a taller input box shrank back or a footer scrolled),
+    // immediately release them back into the scrolling body.
+    const confirmedBottomStart =
+      this.hasEmpiricalChrome &&
+      this.prevBodyBottom >= 0 &&
+      this.prevBodyBottom + 1 < nextHeuristic.bottomChromeStart
+        ? computeStationaryBottomSuffixStart(
+            this.prevNormLines,
+            nextNorm,
+            Math.max(confirmedTop + 4, this.prevBodyBottom + 1),
+            nextHeuristic.bottomChromeStart,
+            nextRaw.length
+          )
+        : nextHeuristic.bottomChromeStart;
 
     // Determine the body search boundaries in `prev` and `next` so fixed input boxes
     // (including multi-line input boxes that grow/shrink by 1 row) never pollute shift detection.
-    const prevSearchStart = this.hasEmpiricalChrome ? this.prevBodyTop : 0;
-    const nextSearchStart = this.hasEmpiricalChrome
-      ? Math.min(this.prevBodyTop, Math.max(0, nextRaw.length - 3))
-      : 0;
-    const prevSearchEnd = Math.min(this.prevRawLines.length, prevHeuristicBottom);
-    const nextSearchEnd = Math.min(nextRaw.length, nextHeuristic.bottomChromeStart);
+    const prevSearchStart = confirmedTop;
+    const nextSearchStart = confirmedTop;
+    const prevSearchEnd = Math.min(
+      this.prevRawLines.length,
+      this.prevBodyBottom >= 0 ? this.prevBodyBottom + 1 : this.prevRawLines.length
+    );
+    const nextSearchEnd = Math.min(nextRaw.length, confirmedBottomStart);
 
     let alignment = findBestBodyShiftAlignment(
       this.prevNormLines,
@@ -1012,17 +1239,22 @@ export class AltScrollStitcher {
 
     // If constrained empirical chrome bounds failed (e.g., chrome changed significantly), retry
     // against heuristic bounds across the full top-to-bottom body region before giving up.
+    const fallbackPrevEnd = Math.min(this.prevRawLines.length, nextHeuristic.bottomChromeStart);
+    const fallbackNextEnd = Math.min(nextRaw.length, nextHeuristic.bottomChromeStart);
     if (
       !alignment.best &&
-      (prevSearchStart > 0 || prevSearchEnd < this.prevRawLines.length || nextSearchEnd < nextRaw.length)
+      (prevSearchStart !== 0 ||
+        nextSearchStart !== 0 ||
+        prevSearchEnd !== fallbackPrevEnd ||
+        nextSearchEnd !== fallbackNextEnd)
     ) {
       const fullFallback = findBestBodyShiftAlignment(
         this.prevNormLines,
         nextNorm,
         0,
-        Math.min(this.prevRawLines.length, nextHeuristic.bottomChromeStart),
+        fallbackPrevEnd,
         0,
-        nextHeuristic.bottomChromeStart
+        fallbackNextEnd
       );
       if (fullFallback.best) {
         alignment = fullFallback;
@@ -1038,7 +1270,7 @@ export class AltScrollStitcher {
     }
 
     // No reliable vertical shift detected (d === 0): either in-place update or disjoint screen reset
-    return this.applyUnshiftedFrame(nextRaw, nextNorm, nextHeuristic);
+    return this.applyUnshiftedFrame(nextRaw, nextNorm, confirmedTop, confirmedBottomStart);
   }
 
   private applyShiftedFrame(
@@ -1050,32 +1282,58 @@ export class AltScrollStitcher {
     const prevTop = this.prevBodyTop;
     const prevBottom = this.prevBodyBottom;
 
-    // Adopt empirical chrome bounds derived directly from what actually scrolled
-    let nextBodyTop = match.bodyTop;
-    let nextBodyBottom = match.bodyBottom;
-
-    // Keep previously confirmed chrome bounds tight if outer edges are stationary chrome
-    if (nextBodyTop < 0) nextBodyTop = 0;
-    if (nextBodyBottom >= nextRaw.length) nextBodyBottom = nextRaw.length - 1;
+    // Adopt strictly validated chrome bounds derived from what shifted vs remained stationary
+    const nextBodyTop = Math.max(0, Math.min(Math.max(0, nextRaw.length - 1), match.bodyTop));
+    const nextBodyBottom = Math.min(
+      nextRaw.length - 1,
+      Math.max(nextBodyTop, match.bodyBottom)
+    );
 
     // Reconcile any newly discovered fixed topChrome or bottomChrome that had previously
-    // been included inside `this.body` on initial cold-start frames.
+    // been included inside `this.body` on initial cold-start frames. Only splice rows from
+    // `this.body` when they actually match the newly discovered chrome so real scrolling body
+    // lines are never deleted or duplicated.
+    let topShiftAdj = nextBodyTop - prevTop;
     if (nextBodyTop > prevTop) {
       const trimTop = Math.min(nextBodyTop - prevTop, this.remoteBodyHeight);
       if (trimTop > 0 && this.remoteWindowStart + trimTop <= this.body.length) {
-        const removed = this.body.splice(this.remoteWindowStart, trimTop);
-        for (const l of removed) this.evictLineCache(l.id);
-        this.remoteBodyHeight = Math.max(0, this.remoteBodyHeight - trimTop);
+        let matchesNewTopChrome = true;
+        for (let j = 0; j < trimTop; j++) {
+          if (this.body[this.remoteWindowStart + j].norm !== nextNorm[prevTop + j]) {
+            matchesNewTopChrome = false;
+            break;
+          }
+        }
+        if (matchesNewTopChrome) {
+          const removed = this.body.splice(this.remoteWindowStart, trimTop);
+          for (const l of removed) this.evictLineCache(l.id);
+          this.remoteBodyHeight = Math.max(0, this.remoteBodyHeight - trimTop);
+          topShiftAdj -= trimTop;
+        }
       }
     }
+
     if (prevBottom >= 0 && nextBodyBottom < prevBottom) {
       const trimBottom = Math.min(prevBottom - nextBodyBottom, this.remoteBodyHeight);
       if (trimBottom > 0) {
         const removeStart = this.remoteWindowStart + this.remoteBodyHeight - trimBottom;
         if (removeStart >= 0 && removeStart + trimBottom <= this.body.length) {
-          const removed = this.body.splice(removeStart, trimBottom);
-          for (const l of removed) this.evictLineCache(l.id);
-          this.remoteBodyHeight = Math.max(0, this.remoteBodyHeight - trimBottom);
+          let matchesNewBottomChrome = true;
+          for (let j = 0; j < trimBottom; j++) {
+            const chromeIdx = nextBodyBottom + 1 + j;
+            if (
+              chromeIdx >= nextNorm.length ||
+              this.body[removeStart + j].norm !== nextNorm[chromeIdx]
+            ) {
+              matchesNewBottomChrome = false;
+              break;
+            }
+          }
+          if (matchesNewBottomChrome) {
+            const removed = this.body.splice(removeStart, trimBottom);
+            for (const l of removed) this.evictLineCache(l.id);
+            this.remoteBodyHeight = Math.max(0, this.remoteBodyHeight - trimBottom);
+          }
         }
       }
     }
@@ -1087,54 +1345,34 @@ export class AltScrollStitcher {
     let prependedLines = 0;
     let appendedLines = 0;
 
-    if (d > 0) {
-      // Scrolled UP into older history: `nextBody[0..d-1]` are older lines above previous window.
-      // `prevBody[0..nextBodyHeight-d-1]` moved to `nextBody[d..nextBodyHeight-1]`.
-      const targetStart = this.remoteWindowStart - d;
-      if (targetStart >= 0) {
-        // Older lines are already cached in `this.body[targetStart .. targetStart + d - 1]`
-        this.remoteWindowStart = targetStart;
-        for (let i = 0; i < nextBodyHeight; i++) {
-          const bIdx = this.remoteWindowStart + i;
-          if (bIdx < this.body.length) {
-            this.reconcileBodySlot(bIdx, nextBodyRaw[i], nextBodyNorm[i]);
-          } else {
-            this.body.push(this.allocBodyLine(nextBodyRaw[i], nextBodyNorm[i]));
-          }
-        }
-      } else {
-        // Need to prepend `-targetStart` brand-new older lines before `this.body[0]`
-        const needPrepend = -targetStart;
-        const newOlder: AltScrollBodyLine[] = [];
-        for (let i = 0; i < needPrepend; i++) {
-          newOlder.push(this.allocBodyLine(nextBodyRaw[i], nextBodyNorm[i]));
-        }
-        this.body.unshift(...newOlder);
-        prependedLines = needPrepend;
-        this.remoteWindowStart = 0;
+    // Unified body index alignment: screen row `nextBodyTop + i` came from `prev` row
+    // `nextBodyTop + i - d`, mapping to `this.body[remoteWindowStart + topShiftAdj - d + i]`.
+    // Handles both normal shifts (`topShiftAdj === 0`) and shrinking/un-pinning topChrome (`topShiftAdj < 0`).
+    const wasAtLiveBottom = !this.isRemoteScrolledUp();
+    const rawTargetStart = this.remoteWindowStart + topShiftAdj - d;
 
-        // Reconcile the overlapping portion cleanly (preserving existing `lineId`s!)
-        for (let i = needPrepend; i < nextBodyHeight; i++) {
-          if (i < this.body.length) {
-            this.reconcileBodySlot(i, nextBodyRaw[i], nextBodyNorm[i]);
-          } else {
-            this.body.push(this.allocBodyLine(nextBodyRaw[i], nextBodyNorm[i]));
-          }
-        }
+    if (rawTargetStart < 0) {
+      // Need to prepend `-rawTargetStart` brand-new older lines before `this.body[0]`
+      const needPrepend = Math.min(-rawTargetStart, nextBodyHeight);
+      const newOlder: AltScrollBodyLine[] = [];
+      for (let i = 0; i < needPrepend; i++) {
+        newOlder.push(this.allocBodyLine(nextBodyRaw[i], nextBodyNorm[i]));
+      }
+      this.body.unshift(...newOlder);
+      prependedLines = needPrepend;
+      this.remoteWindowStart = 0;
 
-        // Enforce bounded ring buffer by trimming oldest-below-window tail lines
-        if (this.body.length > this.maxBodyLines) {
-          const excess = this.body.length - this.maxBodyLines;
-          const evicted = this.body.splice(this.maxBodyLines, excess);
-          for (const l of evicted) this.evictLineCache(l.id);
-          this.evictedNewerCount += evicted.length;
+      // Reconcile the overlapping portion cleanly (preserving existing `lineId`s!)
+      for (let i = needPrepend; i < nextBodyHeight; i++) {
+        if (i < this.body.length) {
+          this.reconcileBodySlot(i, nextBodyRaw[i], nextBodyNorm[i]);
+        } else {
+          this.body.push(this.allocBodyLine(nextBodyRaw[i], nextBodyNorm[i]));
+          appendedLines += 1;
         }
       }
     } else {
-      // d < 0: Scrolled DOWN toward newer history OR new live lines streamed at bottom.
-      const k = -d;
-      const wasAtLiveBottom = !this.isRemoteScrolledUp();
-      const targetStart = this.remoteWindowStart + k;
+      const targetStart = Math.min(rawTargetStart, this.body.length);
       this.remoteWindowStart = targetStart;
 
       // Ensure `this.body` covers `[targetStart .. targetStart + nextBodyHeight - 1]`
@@ -1147,7 +1385,17 @@ export class AltScrollStitcher {
           appendedLines += 1;
         }
       }
+    }
 
+    if (d > 0) {
+      // Enforce bounded ring buffer by trimming oldest-below-window tail lines
+      if (this.body.length > this.maxBodyLines) {
+        const excess = this.body.length - this.maxBodyLines;
+        const evicted = this.body.splice(this.maxBodyLines, excess);
+        for (const l of evicted) this.evictLineCache(l.id);
+        this.evictedNewerCount += evicted.length;
+      }
+    } else {
       if (appendedLines > 0 && this.evictedNewerCount > 0) {
         this.evictedNewerCount = Math.max(0, this.evictedNewerCount - appendedLines);
       }
@@ -1194,28 +1442,26 @@ export class AltScrollStitcher {
   private applyUnshiftedFrame(
     nextRaw: string[],
     nextNorm: string[],
-    nextHeuristic: { topChromeCount: number; bottomChromeStart: number }
+    confirmedTop: number,
+    confirmedBottomStart: number
   ): AltScrollIngestResult {
-    const nextBodyTop = this.hasEmpiricalChrome
-      ? Math.min(this.prevBodyTop, Math.max(0, nextRaw.length - 1))
-      : nextHeuristic.topChromeCount;
+    const nextBodyTop = Math.min(confirmedTop, Math.max(0, nextRaw.length - 1));
     const nextBodyBottom = Math.min(
       nextRaw.length - 1,
-      Math.max(
-        nextBodyTop,
-        this.hasEmpiricalChrome
-          ? Math.min(this.prevBodyBottom, nextHeuristic.bottomChromeStart - 1)
-          : nextHeuristic.bottomChromeStart - 1
-      )
+      Math.max(nextBodyTop, confirmedBottomStart - 1)
     );
 
     const nextBodyRaw = nextRaw.slice(nextBodyTop, nextBodyBottom + 1);
     const nextBodyNorm = nextNorm.slice(nextBodyTop, nextBodyBottom + 1);
     const nextBodyHeight = nextBodyRaw.length;
+    const expandTop = Math.max(0, this.prevBodyTop - nextBodyTop);
 
     // Check overlap ratio against the currently live remote window to detect disjoint screens
     // (e.g. opening `/help`, `/model`, `htop`, clearing screen, or switching TUI views).
-    const compareLen = Math.min(this.remoteBodyHeight, nextBodyHeight);
+    const compareLen = Math.min(
+      this.remoteBodyHeight,
+      Math.max(0, nextBodyHeight - expandTop)
+    );
     let prevNonBlank = 0;
     let nextNonBlank = 0;
     let matchedNonBlank = 0;
@@ -1223,7 +1469,7 @@ export class AltScrollStitcher {
     for (let i = 0; i < compareLen; i++) {
       const bIdx = this.remoteWindowStart + i;
       const pNorm = bIdx < this.body.length ? this.body[bIdx].norm : '';
-      const nNorm = nextBodyNorm[i];
+      const nNorm = nextBodyNorm[expandTop + i];
       const pHas = pNorm.trim().length > 0;
       const nHas = nNorm.trim().length > 0;
       if (pHas) prevNonBlank += 1;
@@ -1254,8 +1500,42 @@ export class AltScrollStitcher {
       );
     }
 
-    // In-place update inside the active remote window (preserves `lineId` for every unchanged line!)
+    // If previously pinned topChrome shrank/un-pinned, re-absorb the newly revealed top rows into
+    // `this.body` (reusing matching cached rows right above `remoteWindowStart` when available).
     let bodyChanged = false;
+    if (expandTop > 0) {
+      const absorbCount = Math.min(expandTop, nextBodyHeight);
+      if (absorbCount > 0) {
+        let matchedCachedAbove = false;
+        if (this.remoteWindowStart >= absorbCount) {
+          matchedCachedAbove = true;
+          for (let i = 0; i < absorbCount; i++) {
+            if (this.body[this.remoteWindowStart - absorbCount + i].norm !== nextBodyNorm[i]) {
+              matchedCachedAbove = false;
+              break;
+            }
+          }
+        }
+        if (matchedCachedAbove) {
+          this.remoteWindowStart -= absorbCount;
+          this.remoteBodyHeight += absorbCount;
+        } else {
+          const newTopLines: AltScrollBodyLine[] = [];
+          for (let i = 0; i < absorbCount; i++) {
+            newTopLines.push(this.allocBodyLine(nextBodyRaw[i], nextBodyNorm[i]));
+          }
+          if (this.remoteWindowStart === 0) {
+            this.body.unshift(...newTopLines);
+          } else {
+            this.body.splice(this.remoteWindowStart, 0, ...newTopLines);
+          }
+          this.remoteBodyHeight += absorbCount;
+        }
+        bodyChanged = true;
+      }
+    }
+
+    // In-place update inside the active remote window (preserves `lineId` for every unchanged line!)
     const commonLen = Math.min(this.remoteBodyHeight, nextBodyHeight);
     for (let i = 0; i < commonLen; i++) {
       const bIdx = this.remoteWindowStart + i;

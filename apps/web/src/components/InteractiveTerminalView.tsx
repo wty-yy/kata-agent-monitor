@@ -493,8 +493,17 @@ export function InteractiveTerminalView({
     let imeBridge: TerminalImePunctuationBridge | null = null;
     let clipboardCtrl: TerminalClipboardController | null = null;
 
-    // Terminal-only font zoom (Ctrl +/-/0) + Kitty copy-on-select + Cut/Copy/Paste shortcuts
+    // Allow browser native Alt+1..9 tab switching + font zoom (Ctrl +/-/0) + Kitty copy-on-select + Cut/Copy/Paste
     term.attachCustomKeyEventHandler((ev) => {
+      if (
+        ev.altKey &&
+        !ev.ctrlKey &&
+        !ev.metaKey &&
+        !ev.shiftKey &&
+        (/^[1-9]$/.test(ev.key) || /^Digit[1-9]$/.test(ev.code))
+      ) {
+        return false;
+      }
       if (
         handleTerminalZoomKeyEvent(ev, onChangeFontSizeRef.current, defaultFontSizeRef.current, {
           onReset: () => {
