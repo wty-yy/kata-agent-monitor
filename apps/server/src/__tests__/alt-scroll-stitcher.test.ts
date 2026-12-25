@@ -1755,7 +1755,7 @@ describe('AltScrollStitcher', () => {
 
     const body50 = Array.from({ length: 50 }, (_, i) =>
       i === 49
-        ? '⣻ Structuring the binary layout with a fixed 64-byte header... 8s'
+        ? '● Structuring the binary layout with a fixed 64-byte header... 8s'
         : `  RA 循迹 transcript row ${String(i).padStart(2, '0')}: point cloud analysis output #${i}`
     );
 
@@ -1833,9 +1833,9 @@ describe('AltScrollStitcher', () => {
     expect(stitcher.getLinesBelowRemoteWindow()).toBe(0);
 
     // Frame 3: User types `/swarm 可以的` -> popup closes (bottomChrome shrinks back to 6 rows),
-    // AND the covered bottom spinner line ticked 8s -> 10s while covered!
+    // AND the covered bottom body status line ticked 8s -> 10s while covered!
     const body50Updated = [...body50];
-    body50Updated[49] = '⢿ Structuring the binary layout with a fixed 64-byte header... 10s';
+    body50Updated[49] = '● Structuring the binary layout with a fixed 64-byte header... 10s';
     const r3 = stitcher.ingestFrame({
       paneKey: 'local::%105-scenA',
       width: WIDTH,
@@ -3123,6 +3123,444 @@ describe('AltScrollStitcher', () => {
       chromeMode: 'pinned',
     });
     expect(back174.lines).toEqual(pastPrompt.lines);
+  });
+
+  it('classifies live agy Goal checklist + Braille spinner (with inline or standalone ↓ N lines) as bottomChrome with zero duplication on scroll (%160 regression)', () => {
+    const strip = (s: string) => s.replace(/\x1b\[[0-9:;<=>?]*[ -/]*[@-~]/g, '');
+    const WIDTH = 213;
+    const HEIGHT = 56;
+    const WRAP_COLS = 170;
+    const DIV = `\x1b[90m${'─'.repeat(WIDTH)}\x1b[39m`;
+    const BASE_BOTTOM = [
+      DIV,
+      '\x1b[94m>\x1b[39m',
+      DIV,
+      '  \x1b[33m●\x1b[39m Swarm(Shadow 5-cluster reproduction & Plan B co-evolution)  \x1b[37mshadow-verifier: @coordinator [done]\x1b[90m · 697 posts · \x1b[94malt+s\x1b[90m board',
+      '  \x1b[38;5;220m●\x1b[39m Agent(worker: Swarm Worker (shadow-trainer-2))  \x1b[37mGenerating\x1b[90m · 398h43m1s\x1b[39m',
+      DIV,
+      `esc to cancel\x1b[39m${' '.repeat(162)}\x1b[2mGemini Neon · xhigh · 1 subagent(s)\x1b[0m`,
+    ]; // 7 rows
+
+    const makeGoalBlock = (opts: {
+      spinner: string;
+      branchChar: '⎿' | '└';
+      stepLabel: string;
+      elapsed: string;
+      inlineBadge?: string;
+    }) => {
+      const left = `\x1b[36m${opts.spinner}\x1b[0m  \x1b[90m${opts.stepLabel} · Running command... ${opts.elapsed}\x1b[39m`;
+      const header = opts.inlineBadge
+        ? `${left}${' '.repeat(78)}\x1b[94m↓\x1b[90m ${opts.inlineBadge}\x1b[39m`
+        : left;
+      return [
+        header,
+        `\x1b[37m  ${opts.branchChar}  \x1b[33m●\x1b[39m \x1b[33mInspect holomotion 1.2 and check tilt limits\x1b[39m`,
+        '     \x1b[90m○\x1b[39m Write and dispatch gen2 v4 Colab brief',
+        '     \x1b[90m○\x1b[39m Monitor holomotion 1.2 implementation and probe',
+        '     \x1b[90m○\x1b[39m Audit Stage 0 seed and Stage 1 launch',
+        '     \x1b[90m○\x1b[39m Verify binary-searched L4 training health',
+      ];
+    }; // 6 rows
+
+    const history = Array.from({ length: 80 }, (_, i) =>
+      i === 12
+        ? '\x1b[1m\x1b[34m> /goal 目前只有L4你直接将这个任务发送给holomotion:1.2的ai让他开始实现\x1b[0m'
+        : `  HBot Training log line ${String(i).padStart(2, '0')}: holomotion gen2 v4 stage metric #${i}`
+    );
+    const STICKY_TOP = [history[12], DIV];
+
+    // Test both `⎿` (live tmux %160) and `└` branch glyphs
+    for (const branchChar of ['⎿', '└'] as const) {
+      const stitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+      const liveGoal = makeGoalBlock({
+        spinner: '⢿',
+        branchChar,
+        stepLabel: '0/5 steps',
+        elapsed: '18s',
+      });
+      const BODY_H = HEIGHT - BASE_BOTTOM.length - liveGoal.length; // 43 rows
+      const SCROLLED_BODY_H = BODY_H - 2; // 41 rows when 2-row sticky top active
+
+      // Frame 0: live bottom with 6-row live Goal checklist + 7-row base composer/Swarm = 13 bottomChrome rows
+      const frame0Lines = [...history.slice(80 - BODY_H, 80), ...liveGoal, ...BASE_BOTTOM];
+      expect(frame0Lines).toHaveLength(HEIGHT);
+      const r0 = stitcher.ingestFrame({
+        paneKey: `hongjun::%160-${branchChar}`,
+        width: WIDTH,
+        height: HEIGHT,
+        lines: frame0Lines,
+        cursorX: 2,
+        cursorY: HEIGHT - 6,
+        alternateOn: true,
+      });
+      expect(r0.outcome).toBe('init');
+      expect(r0.remoteScrolledUp).toBe(false);
+      expect(stitcher.getSnapshot().bottomChrome).toHaveLength(13);
+      expect(stitcher.getSnapshot().bodyLines.some((b) => strip(b.raw).includes('0/5 steps'))).toBe(false);
+
+      // Scroll UP & DOWN repeatedly while spinner (`⡇`/`⣾`/`⠋`/`⢿`) AND inline `↓ 9 -> 6 -> 3 -> 0` animate every tick!
+      const ticks = [
+        { start: 28, spinner: '⡇', elapsed: '19s', badge: '9 lines · 1 turn', scrolledUp: true },
+        { start: 31, spinner: '⣾', elapsed: '20s', badge: '6 lines · 1 turn', scrolledUp: true },
+        { start: 34, spinner: '⠋', elapsed: '21s', badge: '3 lines', scrolledUp: true },
+        { start: 28, spinner: '⠇', elapsed: '22s', badge: '9 lines · 1 turn', scrolledUp: true },
+        { start: 31, spinner: '⠙', elapsed: '23s', badge: '6 lines · 1 turn', scrolledUp: true },
+        { start: 34, spinner: '⠸', elapsed: '24s', badge: '3 lines', scrolledUp: true },
+      ];
+
+      for (const tick of ticks) {
+        const goal = makeGoalBlock({
+          spinner: tick.spinner,
+          branchChar,
+          stepLabel: '0/5 steps',
+          elapsed: tick.elapsed,
+          inlineBadge: tick.badge,
+        });
+        const lines = [
+          ...STICKY_TOP,
+          ...history.slice(tick.start, tick.start + SCROLLED_BODY_H),
+          ...goal,
+          ...BASE_BOTTOM,
+        ];
+        expect(lines).toHaveLength(HEIGHT);
+        const regions = detectAltScreenOverlayRegions(lines, HEIGHT - 6, WIDTH);
+        expect(regions.liveStatusHeaderRow).toBe(43);
+        expect(regions.inlineBottomScrollRow).toBe(43);
+        expect(regions.bottomChromeStart).toBe(43);
+        expect(regions.bodyEndExclusive).toBe(43);
+        expect(regions.ephemeralBottomScrollDir).toBe('down');
+        expect(regions.ephemeralBottomScrollCount).toBeGreaterThan(0);
+
+        stitcher.ingestFrame({
+          paneKey: `hongjun::%160-${branchChar}`,
+          width: WIDTH,
+          height: HEIGHT,
+          lines,
+          cursorX: 2,
+          cursorY: HEIGHT - 6,
+          alternateOn: true,
+        });
+
+        const snap = stitcher.getSnapshot();
+        expect(snap.remoteScrolledUp).toBe(tick.scrolledUp);
+        expect(snap.bottomChrome).toHaveLength(13);
+        // Zero checklist / spinner / `↓ N lines` leaked into `this.body`!
+        expect(
+          snap.bodyLines.some((b) =>
+            /0\/5 steps|Inspect holomotion 1\.2|Write and dispatch|↓\s*\d+\s+lines/i.test(strip(b.raw))
+          )
+        ).toBe(false);
+        // Right-aligned `↓ ... lines` stripped cleanly from `bottomChrome[0]` while preserving left spinner + ANSI!
+        expect(strip(snap.bottomChrome[0])).not.toMatch(/↓\s*\d+\s+lines/i);
+        expect(strip(snap.bottomChrome[0])).toContain(`${tick.spinner}  0/5 steps · Running command... ${tick.elapsed}`);
+        expect(snap.bottomChrome[0]).toContain('\x1b[36m');
+        // Remote body row range stays strictly above the live Goal checklist
+        expect(stitcher.getRemoteBodyRowRange().endRow0).toBe(42);
+
+        // Render on 170-col desktop viewport (both 56-row pinned and 35-row auto mode -> MUST stay 'pinned'!)
+        const vp56 = stitcher.renderViewport({ viewportRows: 56, wrapCols: WRAP_COLS, chromeMode: 'pinned' });
+        const plains56 = vp56.lines.map(strip);
+        expect(plains56.filter((l) => l.includes('0/5 steps'))).toHaveLength(1);
+        expect(plains56.filter((l) => l.includes('Inspect holomotion 1.2'))).toHaveLength(1);
+        expect(plains56.filter((l) => l.includes('Verify binary-searched L4'))).toHaveLength(1);
+        expect(plains56.some((l) => /↓\s*\d+\s+lines/i.test(l))).toBe(false);
+
+        const vp35Auto = stitcher.renderViewport({ viewportRows: 35, wrapCols: WRAP_COLS, chromeMode: 'auto' });
+        expect(vp35Auto.effectiveChromeMode).toBe('pinned');
+        expect(vp35Auto.lines).toHaveLength(35);
+        expect(vp35Auto.lines.map(strip).filter((l) => l.includes('0/5 steps'))).toHaveLength(1);
+        expect(vp35Auto.lines.map(strip).some((l) => /↓\s*\d+\s+lines/i.test(l))).toBe(false);
+      }
+
+      // Return to live bottom (`↓ ...` disappears) -> isAtLiveBottom === true, strictly 1 checklist!
+      const liveAgain = makeGoalBlock({
+        spinner: '⣷',
+        branchChar,
+        stepLabel: '1/5 steps',
+        elapsed: '28s',
+      });
+      stitcher.ingestFrame({
+        paneKey: `hongjun::%160-${branchChar}`,
+        width: WIDTH,
+        height: HEIGHT,
+        lines: [...history.slice(80 - BODY_H, 80), ...liveAgain, ...BASE_BOTTOM],
+        cursorX: 2,
+        cursorY: HEIGHT - 6,
+        alternateOn: true,
+      });
+      stitcher.scrollToBottom();
+      const vpBack = stitcher.renderViewport({ viewportRows: 56, wrapCols: WRAP_COLS, chromeMode: 'pinned' });
+      expect(vpBack.isAtLiveBottom).toBe(true);
+      expect(vpBack.remoteScrolledUp).toBe(false);
+      expect(vpBack.lines.map(strip).filter((l) => l.includes('1/5 steps'))).toHaveLength(1);
+      expect(vpBack.lines.map(strip).filter((l) => l.includes('0/5 steps'))).toHaveLength(0);
+      expect(vpBack.lines.map(strip).some((l) => /↓\s*\d+\s+lines/i.test(l))).toBe(false);
+    }
+
+    // Also verify standalone `↓ 9 lines · 1 turn` row immediately ABOVE live Goal checklist + `▸ 📎` attachment pill BELOW it
+    const attachPill = '\x1b[37m▸ 📎 1 media attached (clipboard, 420 KB, image/png) (ctrl+o to expand)\x1b[39m';
+    const standaloneBadge = `${' '.repeat(WIDTH - 24)}\x1b[94m↓\x1b[90m 9 lines · 1 turn\x1b[39m`;
+    const stackedGoal = makeGoalBlock({ spinner: '⡇', branchChar: '⎿', stepLabel: '0/5 steps', elapsed: '12s' });
+    const stackedLines = [
+      ...history.slice(0, HEIGHT - BASE_BOTTOM.length - 1 - stackedGoal.length - 1),
+      standaloneBadge,
+      ...stackedGoal,
+      attachPill,
+      ...BASE_BOTTOM,
+    ];
+    expect(stackedLines).toHaveLength(HEIGHT);
+    const stackedRegions = detectAltScreenOverlayRegions(stackedLines, HEIGHT - 6, WIDTH);
+    expect(stackedRegions.ephemeralBottomCount).toBe(1);
+    expect(stackedRegions.ephemeralBottomScrollDir).toBe('down');
+    expect(stackedRegions.ephemeralBottomScrollCount).toBe(9);
+    expect(stackedRegions.liveStatusHeaderRow).toBe(42);
+    expect(stackedRegions.bottomChromeStart).toBe(42);
+    expect(stackedRegions.bodyEndExclusive).toBe(41);
+  });
+
+  it('expands (0 -> 6), scrolls, and collapses (6 -> 0) live Goal checklist cleanly across both shift and cover modes with zero leaked rows', () => {
+    const strip = (s: string) => s.replace(/\x1b\[[0-9:;<=>?]*[ -/]*[@-~]/g, '');
+    const WIDTH = 213;
+    const HEIGHT = 56;
+    const DIV = `\x1b[90m${'─'.repeat(WIDTH)}\x1b[39m`;
+    const BASE_BOTTOM = [
+      DIV,
+      '\x1b[94m>\x1b[39m',
+      DIV,
+      '  ● Swarm(HBot)  Running · 42 posts · alt+s board',
+      DIV,
+      `esc to cancel${' '.repeat(170)}Gemini Neon · xhigh`,
+    ]; // 6 rows
+    const GOAL6 = [
+      '\x1b[36m⣾\x1b[0m  0/5 steps · Running command... 14s',
+      '  ⎿  ● Inspect holomotion 1.2 and check tilt limits',
+      '     ○ Write and dispatch gen2 v4 Colab brief',
+      '     ○ Monitor holomotion 1.2 implementation and probe',
+      '     ○ Audit Stage 0 seed and Stage 1 launch',
+      '     ○ Verify binary-searched L4 training health',
+    ]; // 6 rows
+
+    const history = Array.from(
+      { length: 70 },
+      (_, i) => `  Turn lifecycle transcript line ${String(i).padStart(2, '0')}: telemetry ok`
+    );
+    const IDLE_BODY_H = HEIGHT - BASE_BOTTOM.length; // 50
+    const ACTIVE_BODY_H = IDLE_BODY_H - GOAL6.length; // 44
+
+    for (const mode of ['shift', 'cover'] as const) {
+      const stitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+
+      // 1) Idle at live bottom (0 checklist rows, 6 bottomChrome rows)
+      stitcher.ingestFrame({
+        paneKey: `local::%goal-lifecycle-${mode}`,
+        width: WIDTH,
+        height: HEIGHT,
+        lines: [...history.slice(20, 70), ...BASE_BOTTOM],
+        cursorX: 2,
+        cursorY: 51,
+        alternateOn: true,
+      });
+      expect(stitcher.getSnapshot().bottomChrome).toHaveLength(6);
+      expect(stitcher.isAtLiveBottom()).toBe(true);
+
+      // 2) Turn starts: 0 -> 6-row Goal checklist expands above composer
+      const expandedBody =
+        mode === 'shift'
+          ? history.slice(26, 70) // body pushed up 6 rows
+          : history.slice(20, 64); // bottom 6 rows covered behind Goal checklist
+      stitcher.ingestFrame({
+        paneKey: `local::%goal-lifecycle-${mode}`,
+        width: WIDTH,
+        height: HEIGHT,
+        lines: [...expandedBody, ...GOAL6, ...BASE_BOTTOM],
+        cursorX: 2,
+        cursorY: 51,
+        alternateOn: true,
+      });
+      expect(stitcher.getSnapshot().bottomChrome).toHaveLength(12);
+      expect(stitcher.isAtLiveBottom()).toBe(true);
+      expect(stitcher.getSnapshot().bodyLines.some((b) => strip(b.raw).includes('0/5 steps'))).toBe(false);
+
+      // 3) Scroll UP then back DOWN while Goal checklist is active with inline `↓ 10 lines`
+      const goalScrolled = [
+        `${GOAL6[0]}${' '.repeat(80)}\x1b[94m↓\x1b[90m 10 lines · 1 turn\x1b[39m`,
+        ...GOAL6.slice(1),
+      ];
+      stitcher.ingestFrame({
+        paneKey: `local::%goal-lifecycle-${mode}`,
+        width: WIDTH,
+        height: HEIGHT,
+        lines: [...history.slice(10, 10 + ACTIVE_BODY_H), ...goalScrolled, ...BASE_BOTTOM],
+        cursorX: 2,
+        cursorY: 51,
+        alternateOn: true,
+      });
+      expect(stitcher.isRemoteScrolledUp()).toBe(true);
+      expect(stitcher.getSnapshot().bodyLines.some((b) => strip(b.raw).includes('Inspect holomotion'))).toBe(false);
+
+      // Return to bottom while Goal still active
+      stitcher.ingestFrame({
+        paneKey: `local::%goal-lifecycle-${mode}`,
+        width: WIDTH,
+        height: HEIGHT,
+        lines: [...expandedBody, ...GOAL6, ...BASE_BOTTOM],
+        cursorX: 2,
+        cursorY: 51,
+        alternateOn: true,
+      });
+      expect(stitcher.isAtLiveBottom()).toBe(true);
+
+      // 4) Turn finishes: 6 -> 0-row Goal checklist collapses!
+      const finalBody = [
+        ...history.slice(20, 68),
+        '  ● Completed all 5 goal steps cleanly.',
+        '  Summary ready for review.',
+      ];
+      expect(finalBody).toHaveLength(IDLE_BODY_H);
+      stitcher.ingestFrame({
+        paneKey: `local::%goal-lifecycle-${mode}`,
+        width: WIDTH,
+        height: HEIGHT,
+        lines: [...finalBody, ...BASE_BOTTOM],
+        cursorX: 2,
+        cursorY: 51,
+        alternateOn: true,
+      });
+
+      const snapDone = stitcher.getSnapshot();
+      expect(snapDone.bottomChrome).toHaveLength(6);
+      expect(stitcher.isAtLiveBottom()).toBe(true);
+      expect(stitcher.isRemoteScrolledUp()).toBe(false);
+      // ZERO leftover checklist or spinner rows anywhere in `this.body` or viewport!
+      expect(
+        snapDone.bodyLines.some((b) =>
+          /0\/5 steps|Inspect holomotion|Write and dispatch|Verify binary-searched/i.test(strip(b.raw))
+        )
+      ).toBe(false);
+      const vpDone = stitcher.renderViewport({ viewportRows: HEIGHT, wrapCols: 170, chromeMode: 'pinned' });
+      expect(vpDone.isAtLiveBottom).toBe(true);
+      expect(
+        vpDone.lines.some((l) =>
+          /0\/5 steps|Inspect holomotion|Write and dispatch|Verify binary-searched/i.test(strip(l))
+        )
+      ).toBe(false);
+      expect(vpDone.lines.some((l) => strip(l).includes('Completed all 5 goal steps cleanly.'))).toBe(true);
+    }
+  });
+
+  it('classifies live spinner + wrapped └ Tip: block and standalone spinner as bottomChrome with zero duplication on scroll, while guarding non-spinner historical bullets', () => {
+    const strip = (s: string) => s.replace(/\x1b\[[0-9:;<=>?]*[ -/]*[@-~]/g, '');
+    const WIDTH = 120;
+    const HEIGHT = 28;
+    const DIV = '─'.repeat(WIDTH);
+    const BASE_BOTTOM = [DIV, '> ', DIV, '-- INSERT --   ? for shortcuts']; // 4 rows
+    const history = Array.from({ length: 50 }, (_, i) => `  Transcript row ${String(i).padStart(2, '0')}: analysis output`);
+
+    // 1) Live spinner + wrapped 2-line `└ Tip:` block with inline `↓ 3 lines`
+    const tipStitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+    const makeTipLines = (start: number, spinner: string, badge?: string) => {
+      const header = badge ? `${spinner} Running command...${' '.repeat(40)}↓ ${badge}` : `${spinner} Running command...`;
+      return [
+        ...history.slice(start, start + HEIGHT - BASE_BOTTOM.length - 3),
+        header,
+        ' └ Tip: Use /settings to configure your environment and',
+        '   customize model defaults across workspaces.',
+        ...BASE_BOTTOM,
+      ];
+    };
+
+    tipStitcher.ingestFrame({
+      paneKey: 'local::%tip-block',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: makeTipLines(29, '⣾'),
+      cursorX: 2,
+      cursorY: 25,
+      alternateOn: true,
+    });
+    expect(tipStitcher.getSnapshot().bottomChrome).toHaveLength(7); // 3-row spinner+tip + 4-row composer
+    expect(tipStitcher.getSnapshot().bodyLines.some((b) => b.raw.includes('Tip: Use /settings'))).toBe(false);
+
+    for (const step of [
+      { start: 23, spinner: '⠋', badge: '6 lines' },
+      { start: 26, spinner: '⠇', badge: '3 lines' },
+      { start: 23, spinner: '⠙', badge: '6 lines' },
+      { start: 29, spinner: '⠸', badge: undefined },
+    ]) {
+      tipStitcher.ingestFrame({
+        paneKey: 'local::%tip-block',
+        width: WIDTH,
+        height: HEIGHT,
+        lines: makeTipLines(step.start, step.spinner, step.badge),
+        cursorX: 2,
+        cursorY: 25,
+        alternateOn: true,
+      });
+      const snap = tipStitcher.getSnapshot();
+      expect(snap.bottomChrome).toHaveLength(7);
+      expect(snap.bodyLines.some((b) => /Running command|Tip: Use \/settings|↓\s*\d+\s+lines/.test(b.raw))).toBe(false);
+      expect(snap.bottomChrome[0]).not.toMatch(/↓\s*\d+\s+lines/);
+      expect(snap.bottomChrome[0]).toBe(`${step.spinner} Running command...`);
+    }
+    const vpTip = tipStitcher.renderViewport({ viewportRows: HEIGHT, wrapCols: 90, chromeMode: 'pinned' });
+    expect(vpTip.lines.map(strip).filter((l) => l.includes('Tip: Use /settings'))).toHaveLength(1);
+    expect(vpTip.lines.map(strip).some((l) => /↓\s*\d+\s+lines/.test(l))).toBe(false);
+
+    // 2) Standalone live spinner row (`⠋ Thinking...`) with inline `↓ 5 lines`
+    const standaloneLines = [
+      ...history.slice(10, 10 + HEIGHT - BASE_BOTTOM.length - 1),
+      `⠋ Thinking...${' '.repeat(50)}↓ 5 lines`,
+      ...BASE_BOTTOM,
+    ];
+    const standaloneRegions = detectAltScreenOverlayRegions(standaloneLines, 25, WIDTH);
+    expect(standaloneRegions.liveStatusHeaderRow).toBe(23);
+    expect(standaloneRegions.inlineBottomScrollRow).toBe(23);
+    expect(standaloneRegions.bottomChromeStart).toBe(23);
+    expect(standaloneRegions.bodyEndExclusive).toBe(23);
+    expect(standaloneRegions.ephemeralBottomScrollDir).toBe('down');
+    expect(standaloneRegions.ephemeralBottomScrollCount).toBe(5);
+
+    // 3) Negative guard A: Historical transcript ending in `○ Thought for ...` + indented bullets WITHOUT Braille spinner
+    const historicalLines = [
+      ...history.slice(0, HEIGHT - BASE_BOTTOM.length - 5),
+      '○ Thought for 9.0s (Evaluating memory allocation for L4 GPU...)',
+      '● Ran (grep -nE "GiB|VRAM" README.md)',
+      '  • Stage 1: 2048 envs / mb=8',
+      '  ○ Follow-up note item',
+      '    indented wrapped continuation',
+      ...BASE_BOTTOM,
+    ];
+    const histRegions = detectAltScreenOverlayRegions(historicalLines, 25, WIDTH);
+    expect(histRegions.liveStatusHeaderRow).toBeNull();
+    expect(histRegions.bottomChromeStart).toBe(24); // strictly at `────`, ZERO transcript rows absorbed!
+    expect(histRegions.bodyEndExclusive).toBe(24);
+
+    // 4) Negative guard B: Accidental Braille glyph followed by 5 plain indented code lines (no branch / checklist markers)
+    const codeLines = [
+      ...history.slice(0, HEIGHT - BASE_BOTTOM.length - 6),
+      '⠋ spinner_demo_example():',
+      '    line_a = 1',
+      '    line_b = 2',
+      '    line_c = 3',
+      '    line_d = 4',
+      '    return line_a + line_b',
+      ...BASE_BOTTOM,
+    ];
+    const codeRegions = detectAltScreenOverlayRegions(codeLines, 25, WIDTH);
+    expect(codeRegions.liveStatusHeaderRow).toBeNull();
+    expect(codeRegions.bottomChromeStart).toBe(24);
+
+    // 5) Negative guard C: `○ Thought for ...` directly above a live `⠋ Thinking...` absorbs ONLY `⠋ Thinking...`
+    const mixedLines = [
+      ...history.slice(0, HEIGHT - BASE_BOTTOM.length - 2),
+      '○ Thought for 12s (Done inspecting files)',
+      '⠋ Thinking...',
+      ...BASE_BOTTOM,
+    ];
+    const mixedRegions = detectAltScreenOverlayRegions(mixedLines, 25, WIDTH);
+    expect(mixedRegions.liveStatusHeaderRow).toBe(23);
+    expect(mixedRegions.bottomChromeStart).toBe(23);
+    expect(mixedRegions.bodyEndExclusive).toBe(23);
   });
 });
 

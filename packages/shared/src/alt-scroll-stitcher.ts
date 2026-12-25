@@ -32,6 +32,12 @@ const TUI_MODAL_FOOTER_RE =
 
 const SCROLL_DEPTH_OVERLAY_RE =
   /^\s*([↓↑▼▲])\s*(\d+)\s+lines?(?:\s*[·•,|]\s*\d+\s+turns?|\s*[·•,|]\s*[^·•\n]{1,24})?(?:\s*…)?\s*$/i;
+const INLINE_SCROLL_DEPTH_SUFFIX_RE =
+  /\s{2,}([↓↑▼▲])\s*(\d+)\s+lines?(?:\s*[·•,|]\s*\d+\s+turns?|\s*[·•,|]\s*[^·•\n]{1,24})?(?:\s*…)?\s*$/i;
+const MAX_LIVE_STATUS_BLOCK_ROWS = 20;
+const LIVE_SPINNER_HEADER_RE = /^\s{0,4}[\u2801-\u28ff]\s+\S/;
+const LIVE_STATUS_BRANCH_RE = /^\s{0,6}[⎿└╰┗├]\s+\S/;
+const LIVE_CHECKLIST_STEP_RE = /^\s{1,10}[●○✓✔✗✕✖⊘◉◎◌•☐☑☒▸▶]\s+\S/;
 const COMPOSER_MEDIA_ATTACHED_RE =
   /^\s*[▸▾►▼]\s*(?:📎\s*)?\d+\s+(?:media|files?|images?|attachments?)\s+attached\b/i;
 const COMPOSER_EXPANDED_ATTACHMENT_RE =
@@ -107,7 +113,7 @@ export interface AltScrollViewportOptions {
    * Chrome layout strategy:
    * - `'pinned'`: pins `topChrome` at top and `bottomChrome` at bottom; scrolls body in middle.
    * - `'inline'`: attaches `topChrome` before body and `bottomChrome` once at tail of body.
-   * - `'auto'` (default): uses `'pinned'` when `bottomChrome` fits cleanly (<= 45% of `viewportRows`
+   * - `'auto'` (default): uses `'pinned'` when `bottomChrome` fits cleanly (<= 52% of `viewportRows`
    *   with >= 6 body rows on tall desktop viewports `viewportRows >= 18`, or <= 30% with >= 4 body
    *   rows on shorter viewports); otherwise `'inline'`.
    */
@@ -227,6 +233,8 @@ export interface AltScrollFrameOverlayRegions {
   ephemeralBottomCount: number;
   ephemeralBottomScrollDir: 'down' | 'up' | null;
   ephemeralBottomScrollCount: number;
+  liveStatusHeaderRow: number | null;
+  inlineBottomScrollRow: number | null;
   bottomChromeStart: number;
 }
 
@@ -342,6 +350,180 @@ function parseScrollDepthOverlay(
     direction: arrow === '↓' || arrow === '▼' ? 'down' : 'up',
     count,
   };
+}
+
+function parseInlineScrollDepthSuffix(
+  normLine: string
+): { direction: 'down' | 'up'; count: number; matchIndex: number } | null {
+  const m = INLINE_SCROLL_DEPTH_SUFFIX_RE.exec(normLine);
+  if (!m || m.index === undefined) return null;
+  if (normLine.slice(0, m.index).trim().length === 0) return null;
+  const arrow = m[1];
+  const count = Number.parseInt(m[2], 10);
+  if (!Number.isFinite(count) || count < 0) return null;
+  return {
+    direction: arrow === '↓' || arrow === '▼' ? 'down' : 'up',
+    count,
+    matchIndex: m.index,
+  };
+}
+
+/**
+ * Strips a right-aligned `↓ N lines` / `↓ N lines · M turns` suffix from a live Braille spinner
+ * header row while preserving ANSI escapes on the left status text and preventing SGR color bleed.
+ */
+function stripInlineScrollDepthSuffixFromAnsi(rawLine: string): {
+  strippedRaw: string;
+  parsed: { direction: 'down' | 'up'; count: number } | null;
+} {
+  if (!rawLine) return { strippedRaw: rawLine, parsed: null };
+  interface AnsiPiece {
+    kind: 'esc' | 'char';
+    raw: string;
+  }
+  const tokens: AnsiPiece[] = [];
+  const plainChars: string[] = [];
+  const charTokenIndices: number[] = [];
+
+  ANSI_STRIP_RE.lastIndex = 0;
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = ANSI_STRIP_RE.exec(rawLine)) !== null) {
+    if (m.index > lastIdx) {
+      for (const ch of rawLine.slice(lastIdx, m.index)) {
+        charTokenIndices.push(tokens.length);
+        plainChars.push(ch);
+        tokens.push({ kind: 'char', raw: ch });
+      }
+    }
+    tokens.push({ kind: 'esc', raw: m[0] });
+    lastIdx = m.index + m[0].length;
+  }
+  if (lastIdx < rawLine.length) {
+    for (const ch of rawLine.slice(lastIdx)) {
+      charTokenIndices.push(tokens.length);
+      plainChars.push(ch);
+      tokens.push({ kind: 'char', raw: ch });
+    }
+  }
+
+  let plain = plainChars.join('').replace(/\r/g, '');
+  let parsed = parseInlineScrollDepthSuffix(plain);
+  if (!parsed) {
+    const sbMatch = plain.match(RIGHT_SCROLLBAR_RE);
+    if (sbMatch && sbMatch.index !== undefined && /\s{2,}$/.test(plain.slice(0, sbMatch.index))) {
+      plain = plain.slice(0, sbMatch.index);
+      parsed = parseInlineScrollDepthSuffix(plain);
+    }
+  }
+  if (!parsed) {
+    return { strippedRaw: rawLine, parsed: null };
+  }
+
+  let lastKeepPlainIdx = parsed.matchIndex - 1;
+  while (
+    lastKeepPlainIdx >= 0 &&
+    (plainChars[lastKeepPlainIdx] === ' ' || plainChars[lastKeepPlainIdx] === '\t')
+  ) {
+    lastKeepPlainIdx -= 1;
+  }
+  if (lastKeepPlainIdx < 0) {
+    return { strippedRaw: rawLine, parsed: null };
+  }
+
+  const lastKeepTokenIdx = charTokenIndices[lastKeepPlainIdx];
+  let out = '';
+  let hasOpenSgr = false;
+  for (let i = 0; i <= lastKeepTokenIdx; i++) {
+    const tok = tokens[i];
+    out += tok.raw;
+    if (tok.kind === 'esc' && tok.raw.startsWith('\x1b[') && tok.raw.endsWith('m')) {
+      hasOpenSgr = !(tok.raw === '\x1b[0m' || tok.raw === '\x1b[m' || tok.raw === '\x1b[00m');
+    }
+  }
+  // Retain any immediately trailing SGR reset escapes before the stripped gap
+  for (let i = lastKeepTokenIdx + 1; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.kind !== 'esc') break;
+    if (
+      tok.raw === '\x1b[0m' ||
+      tok.raw === '\x1b[m' ||
+      tok.raw === '\x1b[00m' ||
+      tok.raw === '\x1b[39m' ||
+      tok.raw === '\x1b[49m' ||
+      tok.raw === '\x1b[22m'
+    ) {
+      out += tok.raw;
+      if (tok.raw === '\x1b[0m' || tok.raw === '\x1b[m' || tok.raw === '\x1b[00m' || tok.raw === '\x1b[39m') {
+        hasOpenSgr = false;
+      }
+    } else {
+      break;
+    }
+  }
+  if (hasOpenSgr) {
+    out += '\x1b[0m';
+  }
+  return {
+    strippedRaw: out,
+    parsed: { direction: parsed.direction, count: parsed.count },
+  };
+}
+
+/**
+ * Validates that `[headerRow .. endExclusive - 1]` forms a contiguous `agy` live status block:
+ * a Braille spinner header row (`LIVE_SPINNER_HEADER_RE`) optionally followed by a `⎿`/`└` tree
+ * branch (`Tip:` or first Goal step), indented checklist step rows (`●○✓✔✗✕✖⊘...`), and their
+ * indented wrapped continuation lines (with zero blank lines).
+ */
+function isValidLiveStatusBlock(
+  normLines: readonly string[],
+  headerRow: number,
+  endExclusive: number
+): boolean {
+  const blockLen = endExclusive - headerRow;
+  if (blockLen < 1 || blockLen > MAX_LIVE_STATUS_BLOCK_ROWS) return false;
+  if (!LIVE_SPINNER_HEADER_RE.test(normLines[headerRow])) return false;
+  if (blockLen === 1) return true;
+
+  let sawBranchOrChecklist = false;
+  let headerContLines = 0;
+  let itemContLines = 0;
+
+  for (let r = headerRow + 1; r < endExclusive; r++) {
+    const nLine = normLines[r];
+    if (nLine.trim().length === 0) return false;
+    if (
+      isHorizontalDivider(nLine) ||
+      PROMPT_LINE_RE.test(nLine) ||
+      LIVE_SPINNER_HEADER_RE.test(nLine) ||
+      parseScrollDepthOverlay(nLine) !== null ||
+      COMPOSER_MEDIA_ATTACHED_RE.test(nLine) ||
+      GENERIC_ATTACHMENT_PILL_RE.test(nLine)
+    ) {
+      return false;
+    }
+
+    if (LIVE_STATUS_BRANCH_RE.test(nLine) || LIVE_CHECKLIST_STEP_RE.test(nLine)) {
+      sawBranchOrChecklist = true;
+      itemContLines = 0;
+      continue;
+    }
+
+    if (!/^\s{2,}\S/.test(nLine)) {
+      return false;
+    }
+
+    if (!sawBranchOrChecklist) {
+      headerContLines += 1;
+      if (headerContLines > 2) return false;
+    } else {
+      itemContLines += 1;
+      if (itemContLines > 3) return false;
+    }
+  }
+
+  return true;
 }
 
 function isCol0WideDivider(normLine: string, paneWidth?: number): boolean {
@@ -666,6 +848,8 @@ function detectAltScreenFrameRegions(
       ephemeralBottomCount: 0,
       ephemeralBottomScrollDir: null,
       ephemeralBottomScrollCount: 0,
+      liveStatusHeaderRow: null,
+      inlineBottomScrollRow: null,
       bottomChromeStart: H,
     };
   }
@@ -998,13 +1182,15 @@ function detectAltScreenFrameRegions(
     }
   }
 
-  // 3. Detect composer attachment bar(s) directly above the composer's top divider AND any
-  // ephemeral scroll-depth indicator row (`↓ N lines · M turns`, `↑ N lines ...`) sitting
-  // directly above the composer / attachment bar.
+  // 3. Detect composer attachment bar(s), `agy` live status / spinner / Goal checklist / Tip
+  // block directly above the composer's top divider, AND any ephemeral scroll-depth indicator
+  // (`↓ N lines · M turns`, standalone above the live block OR right-aligned on the spinner row).
   let bodyEndExclusive = bottomChromeStart;
   let ephemeralBottomCount = 0;
   let ephemeralBottomScrollDir: 'down' | 'up' | null = null;
   let ephemeralBottomScrollCount = 0;
+  let liveStatusHeaderRow: number | null = null;
+  let inlineBottomScrollRow: number | null = null;
 
   if (bottomChromeStart < H && bottomChromeStart >= 4) {
     const composerAnchor = bottomChromeStart;
@@ -1051,11 +1237,62 @@ function detectAltScreenFrameRegions(
       break;
     }
 
-    // 3b. Look directly above `bottomChromeStart` (and up to 2 rows further when a composer
-    // pill sits between `↓ N lines` and the composer's top divider) for an ephemeral
-    // scroll-depth badge (`↓ N lines · M turns` / `↑ N lines`).
+    // 3b. Absorb `agy`'s bottom-anchored live status / spinner / Goal checklist / `⎿`/`└ Tip:`
+    // block sitting strictly contiguous above `bottomChromeStart`.
+    let inlineScroll: { direction: 'down' | 'up'; count: number } | null = null;
+    if (bottomChromeStart >= 4) {
+      const minLiveHeaderRow = Math.max(
+        hasConfirmedEnclosedModal ? 0 : 3,
+        bottomChromeStart - MAX_LIVE_STATUS_BLOCK_ROWS
+      );
+      let candidateHeader = -1;
+      for (let r = bottomChromeStart - 1; r >= minLiveHeaderRow; r--) {
+        const nLine = normLines[r];
+        if (nLine.trim().length === 0) break;
+        if (LIVE_SPINNER_HEADER_RE.test(nLine)) {
+          candidateHeader = r;
+          break;
+        }
+        if (
+          isHorizontalDivider(nLine) ||
+          PROMPT_LINE_RE.test(nLine) ||
+          parseScrollDepthOverlay(nLine) !== null ||
+          COMPOSER_MEDIA_ATTACHED_RE.test(nLine) ||
+          GENERIC_ATTACHMENT_PILL_RE.test(nLine)
+        ) {
+          break;
+        }
+        const isPlausibleChild =
+          LIVE_STATUS_BRANCH_RE.test(nLine) ||
+          LIVE_CHECKLIST_STEP_RE.test(nLine) ||
+          /^\s{2,}\S/.test(nLine);
+        if (!isPlausibleChild) {
+          break;
+        }
+      }
+
+      if (
+        candidateHeader >= minLiveHeaderRow &&
+        isValidLiveStatusBlock(normLines, candidateHeader, bottomChromeStart)
+      ) {
+        bottomChromeStart = candidateHeader;
+        liveStatusHeaderRow = candidateHeader;
+        const parsedInline = parseInlineScrollDepthSuffix(normLines[candidateHeader]);
+        if (parsedInline) {
+          inlineScroll = { direction: parsedInline.direction, count: parsedInline.count };
+          inlineBottomScrollRow = candidateHeader;
+        }
+      }
+    }
+
+    // 3c. Look directly above `bottomChromeStart` (strictly 1 row above when a live spinner block
+    // was absorbed, or up to 3 rows above when a composer pill sits between `↓ N lines` and the
+    // composer's top divider) for an ephemeral standalone scroll-depth badge (`↓ N lines · M turns`).
     bodyEndExclusive = bottomChromeStart;
-    const minBadgeRow = Math.max(3, bottomChromeStart - 3);
+    const minBadgeRow = Math.max(
+      3,
+      bottomChromeStart - (liveStatusHeaderRow !== null ? 1 : 3)
+    );
     for (let k = bottomChromeStart - 1; k >= minBadgeRow; k--) {
       const parsed = parseScrollDepthOverlay(normLines[k]);
       if (parsed) {
@@ -1079,6 +1316,11 @@ function detectAltScreenFrameRegions(
         }
       }
     }
+
+    if (ephemeralBottomCount === 0 && inlineScroll !== null) {
+      ephemeralBottomScrollDir = inlineScroll.direction;
+      ephemeralBottomScrollCount = inlineScroll.count;
+    }
   }
 
   // Keep at least 3 body rows for heuristic fallback detectors, while permitting strongly
@@ -1090,6 +1332,8 @@ function detectAltScreenFrameRegions(
     ephemeralBottomCount = 0;
     ephemeralBottomScrollDir = null;
     ephemeralBottomScrollCount = 0;
+    liveStatusHeaderRow = null;
+    inlineBottomScrollRow = null;
   }
 
   // 4. Detect `agy` dynamic sticky top prompt overlay at rows `0..stickyEnd`:
@@ -1138,6 +1382,8 @@ function detectAltScreenFrameRegions(
     ephemeralBottomCount,
     ephemeralBottomScrollDir,
     ephemeralBottomScrollCount,
+    liveStatusHeaderRow,
+    inlineBottomScrollRow,
     bottomChromeStart,
   };
 }
@@ -1890,6 +2136,24 @@ export class AltScrollStitcher {
     }
   }
 
+  private extractBottomChromeLines(
+    rawLines: readonly string[],
+    bottomChromeStart: number,
+    regions: AltScrollFrameOverlayRegions
+  ): string[] {
+    const slice = rawLines.slice(bottomChromeStart);
+    if (
+      regions.inlineBottomScrollRow !== null &&
+      regions.inlineBottomScrollRow >= bottomChromeStart
+    ) {
+      const relIdx = regions.inlineBottomScrollRow - bottomChromeStart;
+      if (relIdx >= 0 && relIdx < slice.length) {
+        slice[relIdx] = stripInlineScrollDepthSuffixFromAnsi(slice[relIdx]).strippedRaw;
+      }
+    }
+    return slice;
+  }
+
   private initFromFrame(frame: AltScrollFrameInput, outcome: 'init' | 'reset'): AltScrollIngestResult {
     this.reset();
     this.initialized = true;
@@ -1906,7 +2170,7 @@ export class AltScrollStitcher {
 
     this.topChrome = [];
     const bodyRaw = rawLines.slice(regions.bodyStart, regions.bodyEndExclusive);
-    this.bottomChrome = rawLines.slice(regions.bottomChromeStart);
+    this.bottomChrome = this.extractBottomChromeLines(rawLines, regions.bottomChromeStart, regions);
 
     this.body = bodyRaw.map((raw, idx) =>
       this.allocBodyLine(raw, normLines[regions.bodyStart + idx])
@@ -2107,7 +2371,8 @@ export class AltScrollStitcher {
 
     const nextRegions = detectAltScreenFrameRegions(nextRaw, nextNorm, nextCursorY, frame.width);
     const allowStaticTopChrome = nextRegions.stickyTopCount === 0 && this.prevStickyTopCount === 0;
-    const allowStaticBottomChrome = nextRegions.ephemeralBottomCount === 0;
+    const allowStaticBottomChrome =
+      nextRegions.ephemeralBottomCount === 0 && nextRegions.liveStatusHeaderRow === null;
 
     // Re-validate any previously detected static topChrome on EVERY frame (only when neither
     // frame has an `agy` dynamic sticky top overlay): if rows in `0..topChrome.length-1` changed
@@ -2232,14 +2497,14 @@ export class AltScrollStitcher {
         ? nextRegions.stickyTopCount
         : Math.max(0, Math.min(Math.max(0, nextRaw.length - 1), match.bodyTop));
     const maxAllowedBodyBottom = Math.max(nextBodyTop, nextRegions.bodyEndExclusive - 1);
-    const nextBodyBottom =
-      nextRegions.ephemeralBottomCount > 0
-        ? maxAllowedBodyBottom
-        : Math.min(maxAllowedBodyBottom, Math.max(nextBodyTop, match.bodyBottom));
-    const nextBottomChromeStart =
-      nextRegions.ephemeralBottomCount > 0
-        ? nextRegions.bottomChromeStart
-        : Math.min(nextRegions.bottomChromeStart, nextBodyBottom + 1);
+    const hasExplicitBottomBoundary =
+      nextRegions.ephemeralBottomCount > 0 || nextRegions.liveStatusHeaderRow !== null;
+    const nextBodyBottom = hasExplicitBottomBoundary
+      ? maxAllowedBodyBottom
+      : Math.min(maxAllowedBodyBottom, Math.max(nextBodyTop, match.bodyBottom));
+    const nextBottomChromeStart = hasExplicitBottomBoundary
+      ? nextRegions.bottomChromeStart
+      : Math.min(nextRegions.bottomChromeStart, nextBodyBottom + 1);
 
     // Reconcile any newly discovered static fixed topChrome or bottomChrome that had previously
     // been included inside `this.body` on initial cold-start frames. Never splice when the top
@@ -2264,7 +2529,7 @@ export class AltScrollStitcher {
       }
     }
 
-    if (nextRegions.ephemeralBottomCount === 0 && prevBottom >= 0 && nextBodyBottom < prevBottom) {
+    if (!hasExplicitBottomBoundary && prevBottom >= 0 && nextBodyBottom < prevBottom) {
       const trimBottom = Math.min(prevBottom - nextBodyBottom, this.remoteBodyHeight);
       if (trimBottom > 0) {
         const removeStart = this.remoteWindowStart + this.remoteBodyHeight - trimBottom;
@@ -2382,6 +2647,7 @@ export class AltScrollStitcher {
       bottomChromeDelta >= 2 &&
       nextRegions.ephemeralBottomCount === 0 &&
       nextRegions.stickyTopCount === 0 &&
+      nextRegions.liveStatusHeaderRow === null &&
       (prevBottomChromeLen <= 2 || d >= 6) &&
       nextRemoteEnd < this.body.length
     ) {
@@ -2412,7 +2678,7 @@ export class AltScrollStitcher {
 
     this.remoteBodyHeight = nextBodyHeight;
     this.topChrome = nextRegions.stickyTopCount > 0 ? [] : nextRaw.slice(0, nextBodyTop);
-    this.bottomChrome = nextRaw.slice(nextBottomChromeStart);
+    this.bottomChrome = this.extractBottomChromeLines(nextRaw, nextBottomChromeStart, nextRegions);
     this.prevRawLines = nextRaw;
     this.prevNormLines = nextNorm;
     this.prevBodyTop = nextBodyTop;
@@ -2452,7 +2718,7 @@ export class AltScrollStitcher {
     const nextBodyBottom = hasEmptyBody ? nextBodyTop - 1 : effectiveBodyEndExclusive - 1;
     const nextBottomChromeStart = hasEmptyBody
       ? nextRegions.bottomChromeStart
-      : nextRegions.ephemeralBottomCount > 0
+      : nextRegions.ephemeralBottomCount > 0 || nextRegions.liveStatusHeaderRow !== null
         ? nextRegions.bottomChromeStart
         : Math.min(nextRegions.bottomChromeStart, nextBodyBottom + 1);
 
@@ -2476,7 +2742,7 @@ export class AltScrollStitcher {
         this.remoteWindowStart = prevRemoteEnd;
         this.remoteBodyHeight = 0;
         this.topChrome = nextRegions.stickyTopCount > 0 ? [] : nextRaw.slice(0, nextBodyTop);
-        this.bottomChrome = nextRaw.slice(nextBottomChromeStart);
+        this.bottomChrome = this.extractBottomChromeLines(nextRaw, nextBottomChromeStart, nextRegions);
         this.prevRawLines = nextRaw;
         this.prevNormLines = nextNorm;
         this.prevBodyTop = nextBodyTop;
@@ -2575,7 +2841,7 @@ export class AltScrollStitcher {
             )
           );
           this.topChrome = nextRegions.stickyTopCount > 0 ? [] : nextRaw.slice(0, nextBodyTop);
-          this.bottomChrome = nextRaw.slice(nextBottomChromeStart);
+          this.bottomChrome = this.extractBottomChromeLines(nextRaw, nextBottomChromeStart, nextRegions);
           this.prevRawLines = nextRaw;
           this.prevNormLines = nextNorm;
           this.prevBodyTop = nextBodyTop;
@@ -2692,7 +2958,7 @@ export class AltScrollStitcher {
         this.remoteBodyHeight = nextBodyHeight;
         this.bottomChromeCoveredCount = 0;
         this.topChrome = nextRegions.stickyTopCount > 0 ? [] : nextRaw.slice(0, nextBodyTop);
-        this.bottomChrome = nextRaw.slice(nextBottomChromeStart);
+        this.bottomChrome = this.extractBottomChromeLines(nextRaw, nextBottomChromeStart, nextRegions);
         this.prevRawLines = nextRaw;
         this.prevNormLines = nextNorm;
         this.prevBodyTop = nextBodyTop;
@@ -3006,7 +3272,7 @@ export class AltScrollStitcher {
     }
 
     this.topChrome = nextRegions.stickyTopCount > 0 ? [] : nextRaw.slice(0, nextBodyTop);
-    this.bottomChrome = nextRaw.slice(nextBottomChromeStart);
+    this.bottomChrome = this.extractBottomChromeLines(nextRaw, nextBottomChromeStart, nextRegions);
     this.prevRawLines = nextRaw;
     this.prevNormLines = nextNorm;
     this.prevBodyTop = nextBodyTop;
@@ -3350,11 +3616,12 @@ export class AltScrollStitcher {
     if (requested === 'pinned') {
       return middleRows >= 4 ? 'pinned' : 'inline';
     }
-    // 'auto': on tall desktop viewports (>= 18 rows), allow expanded bottomChrome (composer +
-    // Swarm/Agent status rows + footer, up to 45% of viewportRows) to stay pinned while requiring
-    // >= 6 body rows so temporary chrome growth never causes jarring pinned -> inline flips.
+    // 'auto': on tall desktop viewports (>= 18 rows), allow expanded bottomChrome (live Goal
+    // checklist + composer + Swarm/Agent status rows + footer, up to 52% of viewportRows) to
+    // stay pinned while requiring >= 6 body rows so temporary chrome growth never causes jarring
+    // pinned -> inline flips.
     if (viewportRows >= 18) {
-      if (middleRows >= 6 && bottomChromeRows <= Math.floor(viewportRows * 0.45)) {
+      if (middleRows >= 6 && bottomChromeRows <= Math.floor(viewportRows * 0.52)) {
         return 'pinned';
       }
       return 'inline';
