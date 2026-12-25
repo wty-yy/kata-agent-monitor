@@ -1079,5 +1079,158 @@ describe('ANSI-aware terminal viewport reflow', () => {
       expect(barAt100.lines).toHaveLength(1);
       expect(displayWidth(barAt100.lines[0])).toBe(100);
     });
+
+    it('unwraps exact soft-wrapped in-body agy user prompt (213 -> 174) into 2 continuous visual rows with ANSI, segments, and unbroken copy', () => {
+      const PANE_W = 213;
+      const WRAP_COLS = 174;
+      const plainPrompt0 =
+        '> 现在我们绝不能乐观gen2没有复现出来我觉得别人的很容易就把我们打败了可能，所以最终可能使用gen2才能是冠军模型，目前的你最新的gen2是否有视频生成，上传到我的drive上吧，你直接用holomotion:1.2的账户1的网盘，里面之前已';
+      const plainPrompt1 = '  经放过一些视频了，就是按照日期文件夹放的';
+      const rawPrompt0 = `\x1b[1m\x1b[34m${plainPrompt0}\x1b[0m`;
+      const rawPrompt1 = `\x1b[1m\x1b[34m${plainPrompt1}\x1b[0m`;
+
+      expect(displayWidth(rawPrompt0)).toBe(212);
+      expect(displayWidth(rawPrompt1)).toBe(42);
+
+      const adapted = adaptAnsiLinesToCols([rawPrompt0, rawPrompt1], WRAP_COLS, 0, 0, {
+        sourceWidth: PANE_W,
+      });
+
+      // Strictly 2 continuous visual rows (NOT 3 with a premature hard break between `已` and `经`!)
+      expect(adapted.lines).toHaveLength(2);
+      const row0 = stripAnsi(adapted.lines[0]);
+      const row1 = stripAnsi(adapted.lines[1]);
+      expect(displayWidth(row0)).toBeLessThanOrEqual(WRAP_COLS);
+      expect(displayWidth(row1)).toBeLessThanOrEqual(WRAP_COLS);
+      expect(row0 + row1).toBe(`${plainPrompt0}${plainPrompt1.slice(2)}`);
+      expect(row1).toContain('里面之前已经放过一些视频了，就是按照日期文件夹放的');
+      expect(row1).not.toContain('已 经');
+      // Exact bold blue ANSI preserved across both re-wrapped visual rows
+      expect(adapted.lines[0]).toContain('\x1b[1m\x1b[34m');
+      expect(adapted.lines[1]).toContain('\x1b[1m\x1b[34m');
+      expect(adapted.visualRowMap[0].softWrapped).toBeUndefined();
+      expect(adapted.visualRowMap[1].softWrapped).toBe(true);
+
+      // Fine-grained click segments map `已` -> raw line 0 col 210 and `经` -> raw line 1 col 2
+      const mapRow1 = adapted.visualRowMap[1];
+      expect(mapRow1.segments?.length).toBe(2);
+      const row1W = displayWidth(row1);
+      const jingOffsetFromEnd = displayWidth('经放过一些视频了，就是按照日期文件夹放的');
+      const jingVisualCol = row1W - jingOffsetFromEnd;
+      expect(resolveVisualCellToLogical(mapRow1, jingVisualCol - 2)).toEqual({
+        logicalLine: 0,
+        logicalCol: 210,
+      });
+      expect(resolveVisualCellToLogical(mapRow1, jingVisualCol)).toEqual({
+        logicalLine: 1,
+        logicalCol: 2,
+      });
+
+      // Reflow-aware copy across visual rows 0..1 produces a single unbroken string with zero spurious newline
+      const buf = createMockTerminalBuffer(
+        adapted.lines.map((text) => ({ text })),
+        WRAP_COLS,
+      );
+      const copied = extractReflowAwareSelection(
+        buf,
+        { start: { x: 0, y: 0 }, end: { x: row1W, y: 1 } },
+        adapted.visualRowMap,
+      );
+      expect(copied).toBe(`${plainPrompt0}${plainPrompt1.slice(2)}`);
+
+      // Also verify `\x1b[39m\x1b[22m` partial SGR resets, 1-cell bg-padded CJK wrap, `❯ `/`› `/indented/flat/ASCII word-wrap prompts
+      const bgPadded0 = `\x1b[1m\x1b[36m${plainPrompt0} \x1b[39m\x1b[22m`;
+      const bgPadded1 = `\x1b[1m\x1b[36m${plainPrompt1}\x1b[39m\x1b[22m`;
+      const bgAdapted = adaptAnsiLinesToCols([bgPadded0, bgPadded1], WRAP_COLS, 0, 0, {
+        sourceWidth: PANE_W,
+      });
+      expect(bgAdapted.lines).toHaveLength(2);
+      expect(stripAnsi(bgAdapted.lines[1])).toContain('里面之前已经放过一些视频了，就是按照日期文件夹放的');
+
+      const claude0 = `❯ 请帮我排查这个长提示词换行问题${'测'.repeat(90)}已`;
+      const claude1 = '  经复现并确认修复';
+      const codex0 = `› ${'word '.repeat(38)}update the`; // 2 + 190 + 10 = 202 cols
+      const codex1 = '  configuration_manager module cleanly';
+      const indented0 = `  > 缩进提示词内容${'甲'.repeat(96)}一`;
+      const indented1 = '    次性合并无空格';
+      const flat0 = `> 平齐换行提示词${'乙'.repeat(97)}一`;
+      const flat1 = '次性平齐合并';
+
+      const variants = adaptAnsiLinesToCols(
+        [claude0, claude1, '', codex0, codex1, '', indented0, indented1, '', flat0, flat1],
+        WRAP_COLS,
+        0,
+        0,
+        { sourceWidth: PANE_W },
+      );
+      const joinedVariants = variants.lines.map(stripAnsi).join('\n');
+      expect(joinedVariants).toContain('已经复现并确认修复');
+      expect(joinedVariants).toContain('update the configuration_manager module cleanly');
+      expect(joinedVariants).toContain('一次性合并无空格');
+      expect(joinedVariants).toContain('一次性平齐合并');
+    });
+
+    it('never merges explicit Shift+Enter prompts, attachment/status rows, consecutive prompts, prose-to-prompt, or shell prompts', () => {
+      const PANE_W = 213;
+      const WRAP_COLS = 120;
+      const longPrompt = `\x1b[1m\x1b[34m> ${'甲'.repeat(105)}\x1b[0m`; // 212 cols
+      const longProse = `  ${'乙'.repeat(105)}`; // 212 cols
+      const mediumPrompt = `> ${'中'.repeat(89)}`; // 180 cols (< right margin)
+      const lines = [
+        // 1) Short explicit Shift+Enter prompt
+        '> 第一行',
+        '  第二行',
+        '',
+        // 2) Medium explicit Shift+Enter prompt
+        mediumPrompt,
+        `  ${'文'.repeat(40)}`,
+        '',
+        // 3) Full-width prompt followed by attachment pill, Thought, Used, divider
+        longPrompt,
+        '  ▸ 📎 1 image(s)',
+        '  ▾ 📎 2 files attached',
+        longPrompt,
+        '○ Thought for 8s',
+        longPrompt,
+        '● Used 3 tools',
+        longPrompt,
+        '─'.repeat(PANE_W),
+        '',
+        // 4) Two consecutive full-width `> ` prompts / blockquotes
+        longPrompt,
+        '> 第二条独立提示词不应并入第一条',
+        '',
+        // 5) Full-width prose followed by `> ` / `❯ ` / `› ` prompts
+        longProse,
+        '> 下一轮用户提示词不应并入正文',
+        longProse,
+        '❯ Claude 下一轮提示词',
+        longProse,
+        '› Codex 下一轮提示词',
+        '',
+        // 6) Shell prompts (`$ `, `➜ `, `λ `) remain excluded
+        `$ echo ${'a'.repeat(205)}`,
+        '  continuation_not_merged',
+        `➜ git commit -m ${'b'.repeat(196)}`,
+        '  continuation_not_merged_2',
+      ];
+
+      const adapted = adaptAnsiLinesToCols(lines, WRAP_COLS, 0, 0, { sourceWidth: PANE_W });
+      // ZERO lines above should have been merged into multi-line segments!
+      expect(adapted.visualRowMap.every((m) => !m.segments)).toBe(true);
+      const plains = adapted.lines.map(stripAnsi);
+      expect(plains).toContain('> 第一行');
+      expect(plains).toContain('  第二行');
+      expect(plains).toContain('  ▸ 📎 1 image(s)');
+      expect(plains).toContain('  ▾ 📎 2 files attached');
+      expect(plains).toContain('○ Thought for 8s');
+      expect(plains).toContain('● Used 3 tools');
+      expect(plains.some((l) => l === '> 第二条独立提示词不应并入第一条')).toBe(true);
+      expect(plains.some((l) => l === '> 下一轮用户提示词不应并入正文')).toBe(true);
+      expect(plains.some((l) => l === '❯ Claude 下一轮提示词')).toBe(true);
+      expect(plains.some((l) => l === '› Codex 下一轮提示词')).toBe(true);
+      expect(plains).toContain('  continuation_not_merged');
+      expect(plains).toContain('  continuation_not_merged_2');
+    });
   });
 });

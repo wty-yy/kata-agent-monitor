@@ -2954,6 +2954,176 @@ describe('AltScrollStitcher', () => {
     const vpShortAuto = stitcher.renderViewport({ viewportRows: 14, wrapCols: WRAP_COLS });
     expect(vpShortAuto.effectiveChromeMode).toBe('inline');
   });
+
+  it('unwraps soft-wrapped in-body user prompts (213 -> 174), preserves negative guards, and keeps sticky top prompt & anchor accurate', () => {
+    const strip = (s: string) => s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+    const WIDTH = 213;
+    const WRAP_COLS = 174;
+    const DIV = `\x1b[90m${'─'.repeat(WIDTH)}\x1b[39m`;
+
+    const plainPrompt0 =
+      '> 现在我们绝不能乐观gen2没有复现出来我觉得别人的很容易就把我们打败了可能，所以最终可能使用gen2才能是冠军模型，目前的你最新的gen2是否有视频生成，上传到我的drive上吧，你直接用holomotion:1.2的账户1的网盘，里面之前已';
+    const plainPrompt1 = '  经放过一些视频了，就是按照日期文件夹放的';
+    const rawPrompt0 = `\x1b[1m\x1b[34m${plainPrompt0}\x1b[0m`;
+    const rawPrompt1 = `\x1b[1m\x1b[34m${plainPrompt1}\x1b[0m`;
+
+    const fullWidthPromptWithAttachment = `\x1b[1m\x1b[34m> ${'甲'.repeat(105)}\x1b[0m`;
+    const fullWidthProseBeforePrompt = `  ${'乙'.repeat(105)}`;
+
+    const bottomChrome = [
+      DIV,
+      '> ',
+      DIV,
+      `\x1b[1m-- INSERT --\x1b[0m \x1b[90m? for shortcuts\x1b[39m${' '.repeat(145)}\x1b[2mGemini Neon · xhigh\x1b[0m`,
+    ];
+
+    const history: string[] = [
+      '\x1b[1m\x1b[34m> Turn 1: 之前的排查记录\x1b[0m',
+      '',
+      ...Array.from({ length: 10 }, (_, k) => `  Turn 1 reply line ${String(k).padStart(2, '0')}`),
+      '',
+      rawPrompt0, // index 13
+      rawPrompt1, // index 14
+      '', // index 15
+      '○ Thought for 6s', // index 16
+      '● Used 2 tools', // index 17
+      '  好的，我先检查 holomotion:1.2 的网盘目录。', // index 18
+      '', // index 19
+      // Negative guard 1: explicit Shift+Enter short prompt
+      '\x1b[1m\x1b[34m> 第一行\x1b[0m', // index 20
+      '\x1b[1m\x1b[34m  第二行\x1b[0m', // index 21
+      '', // index 22
+      // Negative guard 2: full-width prompt followed by attachment pill
+      fullWidthPromptWithAttachment, // index 23
+      '  ▸ 📎 1 image(s)', // index 24
+      '', // index 25
+      // Negative guard 3: full-width prose followed by next prompt
+      fullWidthProseBeforePrompt, // index 26
+      '\x1b[1m\x1b[34m> 下一轮独立提示词\x1b[0m', // index 27
+      '', // index 28
+      ...Array.from({ length: 28 }, (_, k) => `  Turn 4 reply line ${String(k).padStart(2, '0')}: steady output`),
+    ];
+
+    const BODY_H = 30;
+    const HEIGHT = BODY_H + bottomChrome.length;
+    const stitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+
+    // Frame 0: Live bottom (indices 27..56)
+    const liveStart = history.length - BODY_H;
+    stitcher.ingestFrame({
+      paneKey: 'local::%prompt-reflow',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [...history.slice(liveStart), ...bottomChrome],
+      cursorX: 2,
+      cursorY: BODY_H + 1,
+      alternateOn: true,
+    });
+
+    // Scroll UP in steps into history with remote sticky overlay so `history[0..56]` is all stitched
+    const SCROLLED_BODY_H = BODY_H - 3; // 2-row sticky + 1-row ↓ badge
+    const makeScrolled = (start: number, stickyRaw: string) => ({
+      paneKey: 'local::%prompt-reflow',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: [
+        stickyRaw,
+        DIV,
+        ...history.slice(start, start + SCROLLED_BODY_H),
+        `  ↓ ${Math.max(1, history.length - (start + SCROLLED_BODY_H))} lines`,
+        ...bottomChrome,
+      ],
+      cursorX: 2,
+      cursorY: BODY_H + 1,
+      alternateOn: true,
+    });
+
+    for (const step of [
+      { start: 20, sticky: rawPrompt0 },
+      { start: 12, sticky: history[0] },
+      { start: 0, sticky: history[0] },
+    ]) {
+      stitcher.ingestFrame(makeScrolled(step.start, step.sticky));
+    }
+
+    // 1) Inspect the unwrapped in-body user prompt in the stitched viewport (`213 -> 174` cols)
+    const topView = stitcher.scrollByVisualRows(200, {
+      viewportRows: 34,
+      wrapCols: WRAP_COLS,
+      chromeMode: 'pinned',
+    }).viewport;
+    const topPlains = topView.lines.map(strip);
+    const promptRowIdx = topPlains.findIndex((l) => l.startsWith('> 现在我们绝不能乐观'));
+    expect(promptRowIdx).toBeGreaterThan(0);
+
+    // Strictly 2 continuous visual rows followed immediately by the blank line (index 15)!
+    expect(topPlains[promptRowIdx] + topPlains[promptRowIdx + 1]).toBe(
+      `${plainPrompt0}${plainPrompt1.slice(2)}`,
+    );
+    expect(topPlains[promptRowIdx + 1]).toContain('里面之前已经放过一些视频了，就是按照日期文件夹放的');
+    expect(topPlains[promptRowIdx + 2]).toBe('');
+    expect(topView.lines[promptRowIdx]).toContain('\x1b[1m\x1b[34m');
+    expect(topView.lines[promptRowIdx + 1]).toContain('\x1b[1m\x1b[34m');
+    expect(topView.visualRowMap[promptRowIdx].softWrapped).toBeUndefined();
+    expect(topView.visualRowMap[promptRowIdx + 1].softWrapped).toBe(true);
+
+    // Click segments on row 1 map `已` -> remote body row of index 13 col 210 and `经` -> index 14 col 2
+    const segMap = topView.visualRowMap[promptRowIdx + 1];
+    expect(segMap.segments?.length).toBe(2);
+    const jingVisualCol = segMap.segments![1].visualStartCol;
+    expect(resolveVisualCellToLogical(segMap, jingVisualCol - 2)).toEqual({
+      logicalLine: segMap.segments![0].logicalLine,
+      logicalCol: 210,
+    });
+    expect(resolveVisualCellToLogical(segMap, jingVisualCol)).toEqual({
+      logicalLine: segMap.segments![1].logicalLine,
+      logicalCol: 2,
+    });
+    expect(segMap.segments![1].logicalLine).toBe(segMap.segments![0].logicalLine + 1);
+
+    // 2) Negative guards stayed strictly unmerged!
+    const shortIdx = topPlains.findIndex((l) => l === '> 第一行');
+    expect(shortIdx).toBeGreaterThan(promptRowIdx + 2);
+    expect(topPlains[shortIdx + 1]).toBe('  第二行');
+    expect(topView.visualRowMap[shortIdx + 1].segments).toBeUndefined();
+
+    const attachIdx = topPlains.findIndex((l) => l === '  ▸ 📎 1 image(s)');
+    expect(attachIdx).toBeGreaterThan(shortIdx + 1);
+    expect(topView.visualRowMap[attachIdx].segments).toBeUndefined();
+
+    // 3) Scroll DOWN past the unwrapped prompt (`> 现在我们绝不能乐观...` scrolls off top):
+    //    AltScrollStitcher's sticky top prompt (`isRealUserPromptBodyLine`) activates accurately!
+    const pastPrompt = stitcher.scrollByVisualRows(-(promptRowIdx + 3), {
+      viewportRows: 34,
+      wrapCols: WRAP_COLS,
+      chromeMode: 'pinned',
+    }).viewport;
+    expect(pastPrompt.topChromeRows).toBe(2);
+    const stickyTopPlain = strip(pastPrompt.lines[0]);
+    expect(stickyTopPlain.startsWith('> 现在我们绝不能乐观')).toBe(true);
+    expect(stickyTopPlain.endsWith('…')).toBe(true);
+    expect(strip(pastPrompt.lines[1])).toBe('─'.repeat(WRAP_COLS));
+    // Verify prose-to-prompt negative guard is also visible & unmerged below
+    const pastPlains = pastPrompt.lines.map(strip);
+    const nextPromptIdx = pastPlains.findIndex((l) => l === '> 下一轮独立提示词');
+    expect(nextPromptIdx).toBeGreaterThan(2);
+    expect(pastPrompt.visualRowMap[nextPromptIdx].segments).toBeUndefined();
+
+    // 4) Zooming wrapCols 174 -> 140 -> 174 preserves exact anchor & sticky top prompt!
+    const zoomed140 = stitcher.renderViewport({
+      viewportRows: 34,
+      wrapCols: 140,
+      chromeMode: 'pinned',
+    });
+    expect(zoomed140.topChromeRows).toBe(2);
+    expect(strip(zoomed140.lines[0]).startsWith('> 现在我们绝不能乐观')).toBe(true);
+    const back174 = stitcher.renderViewport({
+      viewportRows: 34,
+      wrapCols: WRAP_COLS,
+      chromeMode: 'pinned',
+    });
+    expect(back174.lines).toEqual(pastPrompt.lines);
+  });
 });
 
 describe('pane-term-delta signed screenShift (-12..+12)', () => {

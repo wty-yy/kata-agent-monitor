@@ -12,6 +12,7 @@ const BODY_TABLE_CANDIDATE_RE = /[│┃║┌┬┐├┼┤└┴┘╭╮╰�
 const BODY_PIPE_TABLE_RE = /^\s*(?:\|.*\|.*|:?-{2,}:?\s*\|)/;
 const BODY_DIFF_OR_PROMPT_RE =
   /^(?:\s*(?:[❯›>➜λ]\s|[❯›>➜λ]$|\$\s|@@\s|diff --git |index [0-9a-f]{4,}\.\.[0-9a-f]{4,}|#{1,6}\s|\+|-(?!\s)|\d+\s+[+-](?:\s|$))|(?:\+\+\+|---)(?:\s|$)|-)/;
+const BODY_USER_PROMPT_STARTER_RE = /^([❯›>] +)(?=\S)/;
 const BODY_TUI_STATUS_RE =
   /^\s*(?:[●○✓✗✕✖✔▸▾►▼▶◁▷◆◇■□▪▫★☆⏳⚡🔧🔍📋📌📎⎿└├╰┃│║]|…\s*\d+\s+more\s+actions?\b|Thought for\b|Run \/swarm board\b|\(\d+[–-]\d+\s+of\s+\d+\s+lines\)|[↓↑▼▲]\s*\d+\s+lines?\b)/i;
 const BODY_LIST_ITEM_MARKER_RE =
@@ -1810,13 +1811,26 @@ function hasSingleTrailingSpaceRaw(raw: string): boolean {
   return trimmed.length > 0 && plain.length === trimmed.length + 1 && plain.endsWith(' ');
 }
 
-function isBodyProseExcludedPlain(plain: string, trimmedWidth: number): boolean {
+function matchBodyUserPromptStarterWidth(contentAfterIndent: string): number {
+  const m = BODY_USER_PROMPT_STARTER_RE.exec(contentAfterIndent);
+  return m ? measurePlainWidth(m[1]) : 0;
+}
+
+function isBodyProseExcludedPlain(
+  plain: string,
+  trimmedWidth: number,
+  allowUserPromptStarter = false,
+): boolean {
   if (trimmedWidth === 0) return true;
   if (PURE_RULE_RE.test(plain) && (plain.match(RULE_CHAR_RE)?.length ?? 0) >= 4) return true;
   if (BODY_TABLE_CANDIDATE_RE.test(plain)) return true;
   if (BODY_PIPE_TABLE_RE.test(plain)) return true;
   if (BODY_CODE_FENCE_RE.test(plain)) return true;
-  if (BODY_DIFF_OR_PROMPT_RE.test(plain)) return true;
+  if (BODY_DIFF_OR_PROMPT_RE.test(plain)) {
+    if (!allowUserPromptStarter) return true;
+    const lead = measureLeadingSpaces(plain);
+    if (matchBodyUserPromptStarterWidth(plain.slice(lead)) === 0) return true;
+  }
   if (BODY_TUI_STATUS_RE.test(plain)) return true;
   if (STATUS_FOOTER_HINT_RE.test(plain)) return true;
   if (BODY_RIGHT_SCROLLBAR_RE.test(plain)) return true;
@@ -1829,11 +1843,13 @@ function matchBodyListItemMarkerWidth(contentAfterIndent: string): number {
 }
 
 /**
- * Identifies a contiguous soft-wrapped transcript body prose or bullet/numbered list paragraph
- * starting at `startIdx` when the remote pane width `sourceWidth` exceeds the client wrap width.
+ * Identifies a contiguous soft-wrapped transcript body prose paragraph, bullet/numbered list
+ * item, or in-body user prompt (`> ` / `❯ ` / `› ` as starter only) starting at `startIdx`
+ * when the remote pane width `sourceWidth` exceeds the client wrap width.
  *
- * Strictly excludes blanks, dividers, tables, code fences/blocks, diffs, prompts, headings,
- * TUI status/action rows, structured log/key-value rows, and deliberate short hard newlines.
+ * Strictly excludes blanks, dividers, tables, code fences/blocks, diffs, shell prompts, headings,
+ * TUI status/attachment/action rows, structured log/key-value rows, and deliberate short hard
+ * newlines; a `> ` / `❯ ` / `› ` line is never joined as a continuation onto a preceding line.
  */
 export function collectBodyProseGroup(
   items: readonly { raw: string; plain: string }[],
@@ -1848,16 +1864,21 @@ export function collectBodyProseGroup(
   }
 
   const firstWidth = measurePlainWidth(first.plain);
-  if (isBodyProseExcludedPlain(first.plain, firstWidth) || first.plain.endsWith('\\')) {
+  if (isBodyProseExcludedPlain(first.plain, firstWidth, true) || first.plain.endsWith('\\')) {
     return single;
   }
 
   const firstLead = measureLeadingSpaces(first.plain);
   const firstAfterIndent = first.plain.slice(firstLead);
-  const firstMarkerWidth = matchBodyListItemMarkerWidth(firstAfterIndent);
-  const isListStarter = firstMarkerWidth > 0;
+  const firstPromptWidth = matchBodyUserPromptStarterWidth(firstAfterIndent);
+  const isPromptStarter = firstPromptWidth > 0;
+  const firstMarkerWidth = isPromptStarter
+    ? firstPromptWidth
+    : matchBodyListItemMarkerWidth(firstAfterIndent);
+  const isListStarter = !isPromptStarter && firstMarkerWidth > 0;
+  const hasHangingPrefix = isPromptStarter || isListStarter;
 
-  // Plain non-bullet lines deeply indented (>= 6 spaces) are indented code/commands, not body prose
+  // Plain non-bullet lines (including prompts) deeply indented (>= 6 spaces) are indented code/commands, not body prose
   if (!isListStarter && firstLead >= 6) {
     return single;
   }
@@ -1873,8 +1894,8 @@ export function collectBodyProseGroup(
     return single;
   }
 
-  const hangingIndent = isListStarter ? firstLead + firstMarkerWidth : firstLead;
-  let establishedContIndent: number | null = isListStarter ? null : firstLead;
+  const hangingIndent = hasHangingPrefix ? firstLead + firstMarkerWidth : firstLead;
+  let establishedContIndent: number | null = hasHangingPrefix ? null : firstLead;
 
   const group: BodyProseGroupMember[] = [{ index: startIdx, contStrip: 0, insertSpace: false }];
   let curIdx = startIdx;
@@ -1947,7 +1968,7 @@ export function collectBodyProseGroup(
     if (!isNearRightMargin && !canWordWrap) break;
 
     let insertSpace = false;
-    if (curHasSingleTrailingSpace) {
+    if (curHasSingleTrailingSpace && !(isCjkToCjk && curWidth === sourceWidth - 1)) {
       insertSpace = true;
     } else if (isCjkToCjk) {
       // Zero extra space between CJK-end and CJK-start (e.g. `一` + `次性` -> `一次性`),
