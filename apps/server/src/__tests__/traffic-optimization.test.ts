@@ -468,6 +468,39 @@ describe('HTTP compression, static caching, ETag/304 & WebSocket v2 delta integr
       expect(html304.statusCode).toBe(304);
       expect(html304.rawPayload.length).toBe(0);
 
+      // 2b. Hot `vite build` asset created AFTER server startup must be served dynamically (never 404),
+      //     while genuinely missing `/assets/*` returns 404 and SPA routes fall back to `index.html`.
+      const hotJsPayload = 'export const hotBuild = "rebuilt-after-start";\n'.repeat(120);
+      fs.writeFileSync(path.join(webDist, 'assets', 'index-newHash999.js'), hotJsPayload, 'utf8');
+      fs.writeFileSync(
+        path.join(webDist, 'index.html'),
+        '<!doctype html><html><body><script type="module" src="/assets/index-newHash999.js"></script></body></html>',
+        'utf8'
+      );
+
+      const hotAssetRes = await app.inject({
+        method: 'GET',
+        url: '/assets/index-newHash999.js',
+        headers: { 'accept-encoding': 'gzip, br' },
+      });
+      expect(hotAssetRes.statusCode).toBe(200);
+      expect(hotAssetRes.headers['content-encoding']).toBe('br');
+      expect(hotAssetRes.headers['cache-control']).toBe('public, max-age=31536000, immutable');
+      expect(zlib.brotliDecompressSync(hotAssetRes.rawPayload).toString('utf8')).toBe(hotJsPayload);
+
+      const hotHtmlRes = await app.inject({ method: 'GET', url: '/' });
+      expect(hotHtmlRes.statusCode).toBe(200);
+      expect(hotHtmlRes.headers['cache-control']).toBe('no-cache');
+      expect(hotHtmlRes.body).toContain('index-newHash999.js');
+
+      const missingAssetRes = await app.inject({ method: 'GET', url: '/assets/does-not-exist.js' });
+      expect(missingAssetRes.statusCode).toBe(404);
+
+      const spaRes = await app.inject({ method: 'GET', url: '/host/local/pane/1' });
+      expect(spaRes.statusCode).toBe(200);
+      expect(spaRes.headers['cache-control']).toBe('no-cache');
+      expect(spaRes.body).toContain('index-newHash999.js');
+
       // 3. Login + /api/state compression & ETag/304
       const login = await app.inject({
         method: 'POST',
@@ -475,6 +508,13 @@ describe('HTTP compression, static caching, ETag/304 & WebSocket v2 delta integr
         payload: { password: 'secret-pass' },
       });
       const cookiePair = String(login.headers['set-cookie']).split(';')[0];
+
+      const unknownApiRes = await app.inject({
+        method: 'GET',
+        url: '/api/nonexistent-endpoint',
+        headers: { cookie: cookiePair },
+      });
+      expect(unknownApiRes.statusCode).toBe(404);
 
       const stateRes = await app.inject({
         method: 'GET',

@@ -108,13 +108,19 @@ export async function createServer(options: CreateServerOptions): Promise<Server
   const disposePaneTermWs = registerPaneTermWs(app, auth, monitor);
   const disposePtyWs = registerPtyWs(app, auth, monitor);
 
-  // Serve built frontend static bundle if present
+  // Serve built frontend static bundle dynamically from disk (`wildcard: true`) so `vite build`
+  // updates to `assets/index-<newHash>.js` are served immediately without returning 404 before restart.
   const hasWebDist = fs.existsSync(config.webDistDir) && fs.existsSync(path.join(config.webDistDir, 'index.html'));
   if (hasWebDist) {
     await app.register(fastifyStatic, {
       root: config.webDistDir,
       prefix: '/',
-      wildcard: false,
+      wildcard: true,
+      allowedPath: (pathName) =>
+        !pathName.startsWith('/api/') &&
+        pathName !== '/api' &&
+        !pathName.startsWith('/ws/') &&
+        pathName !== '/ws',
       cacheControl: false,
       etag: true,
       lastModified: true,
@@ -139,6 +145,7 @@ export async function createServer(options: CreateServerOptions): Promise<Server
       pathname !== '/api' &&
       !pathname.startsWith('/ws/') &&
       pathname !== '/ws' &&
+      !pathname.startsWith('/assets/') &&
       hasWebDist
     ) {
       return reply.sendFile('index.html');
