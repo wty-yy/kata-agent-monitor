@@ -444,6 +444,59 @@ function clampHelperTextareaToScreen(term: Terminal, screenEl: Element | null): 
   }
 }
 
+/**
+ * Computes the strict maximum number of terminal rows that fit 100% inside `hostEl.clientHeight`
+ * (excluding `.xterm` vertical padding, any horizontal scrollbar, and a subpixel safety cushion).
+ * Guards against FitAddon reading `getComputedStyle(hostEl).height` (border-box / ignores horizontal
+ * scrollbars), returning `undefined` before layout, or holding stale `css.cell.height` metrics.
+ */
+function computeMaxFitRowsForHost(
+  hostEl: HTMLElement | null,
+  estCellH: number,
+  isMobileLayout: boolean,
+  metricsJustChanged: boolean,
+): number | null {
+  if (!hostEl || hostEl.clientHeight <= 0) return null;
+  const xtermEl = hostEl.querySelector('.xterm') as HTMLElement | null;
+  const xtermCs = xtermEl ? window.getComputedStyle(xtermEl) : null;
+  const xtermPadY = xtermCs
+    ? (parseFloat(xtermCs.paddingTop) || 0) + (parseFloat(xtermCs.paddingBottom) || 0)
+    : isMobileLayout
+      ? 8
+      : 20;
+  const safetyPx = isMobileLayout ? 1 : 2;
+  const availH = hostEl.clientHeight - xtermPadY - safetyPx;
+  if (availH <= 0) return null;
+
+  const firstRowEl = hostEl.querySelector('.xterm-rows > div') as HTMLElement | null;
+  const styleRowH = firstRowEl ? Number.parseFloat(firstRowEl.style.height) : NaN;
+  const rectRowH =
+    !metricsJustChanged && firstRowEl ? firstRowEl.getBoundingClientRect().height : NaN;
+
+  const hasPlausibleStyleH =
+    Number.isFinite(styleRowH) &&
+    styleRowH >= 4 &&
+    styleRowH <= 64 &&
+    Math.abs(styleRowH - estCellH) <= estCellH * 0.45;
+  const hasPlausibleRectH =
+    Number.isFinite(rectRowH) &&
+    rectRowH >= 4 &&
+    rectRowH <= 64 &&
+    Math.abs(rectRowH - estCellH) <= estCellH * 0.45;
+
+  let cellH = estCellH;
+  if (hasPlausibleStyleH && hasPlausibleRectH) {
+    cellH = Math.max(styleRowH, rectRowH);
+  } else if (hasPlausibleStyleH) {
+    cellH = styleRowH;
+  } else if (hasPlausibleRectH) {
+    cellH = rectRowH;
+  }
+
+  if (!Number.isFinite(cellH) || cellH <= 0) return null;
+  return Math.max(1, Math.floor(availH / cellH));
+}
+
 export function SinglePaneTerminalView({
   pane,
   terminalTheme,
@@ -618,6 +671,14 @@ export function SinglePaneTerminalView({
     hostWidth: number;
     fontSize: number;
     maxCols: number;
+  } | null>(null);
+  const lockedMaxDesktopRowsRef = useRef<{
+    frameWidth: number;
+    frameHeight: number;
+    hostHeight: number;
+    fontSize: number;
+    lineHeight: number;
+    maxRows: number;
   } | null>(null);
   const visualRowMapRef = useRef<VisualRowMapping[] | null>(null);
   const lastVisualRowsRef = useRef<number>(0);
@@ -1110,6 +1171,7 @@ export function SinglePaneTerminalView({
       overrideCols?: number | null,
       overrideTotalVisualRows?: number,
       overscanRows: number = 0,
+      overrideMaxRows?: number | null,
     ) => {
       const currentFontSize = term.options.fontSize ?? appliedFontSizeRef.current;
       const fontSizeChanged = Math.abs(currentFontSize - nextFontSize) >= 0.25;
@@ -1129,6 +1191,7 @@ export function SinglePaneTerminalView({
         Math.abs(prev - actualApplied) >= 0.05 ? actualApplied : prev,
       );
 
+      const estCellH = Math.max(6, actualApplied * charHeightRatioRef.current * actualLineHeight);
       const minMobileRows = disableAutoShrinkRef.current ? 4 : 5;
       const minNormalRows = disableAutoShrinkRef.current ? 4 : 10;
       const altRows = Math.max(minMobileRows, effectiveAltRows ?? frame.height ?? minMobileRows);
@@ -1142,11 +1205,13 @@ export function SinglePaneTerminalView({
         frame.alternateOn && frame.height > 0
           ? visualAltRows
           : Math.max(minNormalRows, term.rows || 28);
+      let gotProposed = false;
 
       if (fit) {
         try {
           const proposed = fit.proposeDimensions();
           if (proposed) {
+            gotProposed = true;
             if (!wrapMode) {
               const hostEl = containerRef.current;
               let safeProposedCols = proposed.cols;
@@ -1175,6 +1240,24 @@ export function SinglePaneTerminalView({
           }
         } catch {
           // Container may still be measuring
+        }
+      }
+
+      // Strictly cap visibleRows against actual `hostEl.clientHeight` on Desktop (and as a
+      // fallback on mobile when FitAddon has not measured yet) so bottom rows (composer `>`,
+      // Swarm status, `? for shortcuts` footer) can NEVER overflow `hostEl` and get clipped.
+      if (frame.alternateOn && frame.height > 0) {
+        const hostMaxRows = computeMaxFitRowsForHost(
+          containerRef.current,
+          estCellH,
+          disableAutoShrinkRef.current,
+          fontSizeChanged || lineHeightChanged,
+        );
+        if (hostMaxRows !== null && (!disableAutoShrinkRef.current || !gotProposed)) {
+          visibleRows = Math.max(minMobileRows, Math.min(visibleRows, hostMaxRows));
+        }
+        if (typeof overrideMaxRows === 'number' && overrideMaxRows >= minMobileRows) {
+          visibleRows = Math.max(minMobileRows, Math.min(visibleRows, Math.floor(overrideMaxRows)));
         }
       }
 
@@ -1210,7 +1293,6 @@ export function SinglePaneTerminalView({
         }
       }
 
-      const estCellH = Math.max(6, actualApplied * charHeightRatioRef.current * actualLineHeight);
       const screenElNow = containerRef.current?.querySelector('.xterm-screen') as HTMLElement | null;
       // Only divide DOM `.xterm-screen` height by `term.rows` when rows/font/lineHeight did NOT
       // just change synchronously; immediately after `term.resize()`, DomRenderer still holds the
@@ -1271,6 +1353,7 @@ export function SinglePaneTerminalView({
         overrideFontSize?: number;
         overrideLineHeight?: number;
         overrideWrapCols?: number;
+        overrideMaxRows?: number;
       },
     ) => void) | null
   >(null);
@@ -1466,7 +1549,7 @@ export function SinglePaneTerminalView({
         };
       }
 
-      // Post-render safety check: guarantee ZERO right-edge truncation
+      // Post-render safety check: guarantee ZERO right-edge truncation & ZERO bottom-row clipping
       const canNudgeLayout =
         allowOverflowNudge &&
         !selectModeRef.current &&
@@ -1482,14 +1565,39 @@ export function SinglePaneTerminalView({
         contentWidthPx > maxAllowedScreenWidth + 0.5 ||
         (term.cols <= renderedCols && screenRect.width > maxAllowedScreenWidth + 0.5) ||
         (hostRect.width > 0 && screenRect.right > hostRect.right - rightMarginGuardPx + 0.5);
-      const desktopAvailScreenH = Math.max(120, hostEl.clientHeight - DESKTOP_VERTICAL_CHROME_PX);
+      const xtermElNow = hostEl.querySelector('.xterm') as HTMLElement | null;
+      const xtermCsNow = xtermElNow ? window.getComputedStyle(xtermElNow) : null;
+      const xtermPadYNow = xtermCsNow
+        ? (parseFloat(xtermCsNow.paddingTop) || 0) + (parseFloat(xtermCsNow.paddingBottom) || 0)
+        : isMobileLayout
+          ? 8
+          : 20;
+      const rowsContainerNow = hostEl.querySelector('.xterm-rows');
+      const lastRowElNow = rowsContainerNow?.lastElementChild as HTMLElement | null;
+      const lastRowRectNow = lastRowElNow?.getBoundingClientRect() ?? null;
+      const desktopAvailScreenH = Math.max(
+        80,
+        hostEl.clientHeight - Math.max(xtermPadYNow + 2, DESKTOP_VERTICAL_CHROME_PX),
+      );
+      const clipsBottomDomDesktop =
+        !isMobileLayout &&
+        frame.alternateOn &&
+        frame.height > 0 &&
+        hostEl.clientHeight >= 120 &&
+        (term.buffer.active.baseY > 0 ||
+          (lastRowRectNow !== null && lastRowRectNow.bottom > hostRect.bottom - 0.5) ||
+          screenRect.bottom > hostRect.bottom - 0.5 ||
+          screenRect.height > hostEl.clientHeight - xtermPadYNow + 0.5 ||
+          hostEl.scrollHeight > hostEl.clientHeight + 1);
       const overflowsBottomDesktop =
         !isMobileLayout &&
         shouldAutoFitWidthRef.current &&
         frame.alternateOn &&
         frame.height > 0 &&
         hostEl.clientHeight >= 180 &&
-        (term.buffer.active.baseY > 0 || screenRect.height > desktopAvailScreenH + 0.5);
+        (clipsBottomDomDesktop ||
+          screenRect.height > desktopAvailScreenH + 0.5 ||
+          term.rows < frame.height);
       const canWrapTighten =
         (!isMobileLayout && !shouldAutoFitWidthRef.current) || isMobileWrapActive;
       const minWrapCols = isMobileLayout ? MIN_MOBILE_WRAP_COLS : MIN_DESKTOP_WRAP_COLS;
@@ -1559,31 +1667,83 @@ export function SinglePaneTerminalView({
           }
           return;
         }
-      } else if (
+      }
+
+      // Desktop manual zoom / wrap mode (and auto-fit min-font fallback):
+      // NEVER shrink manual fontSize; tighten wrap columns and/or clamp rendered viewport rows
+      // strictly inside `hostEl.clientHeight` so the bottom-most row (`? for shortcuts` / `>`)
+      // is 100% visible with zero pixel clipping and `baseY === 0`.
+      const needWrapNudge = canWrapTighten && overflowsRight && term.cols > minWrapCols;
+      const needDesktopRowClamp =
+        clipsBottomDomDesktop && (term.rows > 5 || term.buffer.active.baseY > 0);
+      if (
         canNudgeLayout &&
-        canWrapTighten &&
-        overflowsRight &&
-        term.cols > minWrapCols &&
+        (needWrapNudge || needDesktopRowClamp) &&
         verifyPassCountRef.current < MAX_VERIFY_PASSES
       ) {
-        // Manual desktop font / mobile phone-width wrap: NEVER shrink fontSize; tighten wrap columns instead
-        verifyPassCountRef.current += 1;
-        const maxFitCols = Math.max(
-          minWrapCols,
-          Math.floor((maxAllowedScreenWidth - 2) / Math.max(2.5, cellW)),
-        );
-        const nudgedCols = Math.min(maxFitCols, term.cols - 1);
-        if (nudgedCols >= minWrapCols && nudgedCols < term.cols) {
-          lockedWrapColsRef.current = {
-            frameWidth: frame.width,
-            hostWidth: hostEl.clientWidth,
-            fontSize: appliedSize,
-            maxCols: nudgedCols,
-          };
+        let nudgedCols: number | undefined;
+        if (needWrapNudge) {
+          const maxFitCols = Math.max(
+            minWrapCols,
+            Math.floor((maxAllowedScreenWidth - 2) / Math.max(2.5, cellW)),
+          );
+          const candidateCols = Math.min(maxFitCols, term.cols - 1);
+          if (candidateCols >= minWrapCols && candidateCols < term.cols) {
+            nudgedCols = candidateCols;
+            lockedWrapColsRef.current = {
+              frameWidth: frame.width,
+              hostWidth: hostEl.clientWidth,
+              fontSize: appliedSize,
+              maxCols: candidateCols,
+            };
+          }
+        }
+        let nudgedRows: number | undefined;
+        if (needDesktopRowClamp) {
+          const actualRowH =
+            lastRowRectNow && lastRowRectNow.height >= 4
+              ? lastRowRectNow.height
+              : measuredCellH >= 4
+                ? measuredCellH
+                : estCellH;
+          const exactAvailH = Math.max(40, hostEl.clientHeight - xtermPadYNow - 2);
+          const fitRowsByDom = Math.max(5, Math.floor(exactAvailH / Math.max(4, actualRowH)));
+          const candidateRows =
+            term.rows > 5 && (fitRowsByDom >= term.rows ? term.buffer.active.baseY === 0 : true)
+              ? Math.max(5, Math.min(fitRowsByDom, term.rows - 1))
+              : fitRowsByDom;
+          if (candidateRows < term.rows || term.buffer.active.baseY > 0) {
+            nudgedRows = candidateRows;
+            lockedMaxDesktopRowsRef.current = {
+              frameWidth: frame.width,
+              frameHeight: frame.height,
+              hostHeight: hostEl.clientHeight,
+              fontSize: appliedSize,
+              lineHeight: appliedLh,
+              maxRows: candidateRows,
+            };
+          }
+        }
+        if (nudgedCols !== undefined || nudgedRows !== undefined) {
+          verifyPassCountRef.current += 1;
           if (renderFrameToXtermRef.current && (frame.alternateOn || stickToBottomRef.current)) {
-            renderFrameToXtermRef.current(frame, { overrideWrapCols: nudgedCols });
+            renderFrameToXtermRef.current(frame, {
+              ...(nudgedCols !== undefined ? { overrideWrapCols: nudgedCols } : {}),
+              ...(nudgedRows !== undefined ? { overrideMaxRows: nudgedRows } : {}),
+            });
           } else {
-            applyFontAndResize(term, fitRef.current, frame, appliedSize, appliedLh, undefined, nudgedCols);
+            applyFontAndResize(
+              term,
+              fitRef.current,
+              frame,
+              appliedSize,
+              appliedLh,
+              undefined,
+              nudgedCols,
+              undefined,
+              0,
+              nudgedRows ?? null,
+            );
           }
           return;
         }
@@ -1606,7 +1766,10 @@ export function SinglePaneTerminalView({
       }
 
       // Report exact snug height for alt-screen TUI panes using actual measured toolbar & xterm padding
-      // (+6px for outer border & subpixel safety cushion so FitAddon never floors 1 row short)
+      // (+6px for outer border & subpixel safety cushion so FitAddon never floors 1 row short).
+      // When Desktop auto-fit had to shrink font/lineHeight vertically (height-constrained, not width-constrained),
+      // report the height needed at width-fitted font & DEFAULT_LINE_HEIGHT so PaneWorkspace never locks
+      // the card at a shrunken snug height when the window or top banner later expands.
       const sizeCb = onMeasureContentSizeRef.current;
       if (sizeCb && screenRect.height > 0) {
         const cellH = term.rows > 0 ? screenRect.height / term.rows : 0;
@@ -1614,16 +1777,32 @@ export function SinglePaneTerminalView({
           activeWrapColsRef.current !== null
             ? Math.max(frame.height, lastVisualRowsRef.current || frame.height)
             : frame.height;
-        const fullRowsHeight =
+        let fullRowsHeight =
           frame.alternateOn && visualRowsForHeight > 0 && cellH > 4
             ? visualRowsForHeight * cellH
             : screenRect.height;
+        if (
+          !isMobileLayout &&
+          shouldAutoFitWidthRef.current &&
+          frame.alternateOn &&
+          visualRowsForHeight > 0
+        ) {
+          const widthOnlyFont = computeAutoFitFontSize(
+            frame.width,
+            prefFontSize,
+            hostEl.clientWidth,
+            cellRatioRef.current,
+          );
+          if (appliedSize < widthOnlyFont - 0.1 || appliedLh < DEFAULT_LINE_HEIGHT - 0.02) {
+            const unconstrainedRowH = Math.max(
+              cellH,
+              widthOnlyFont * charHeightRatioRef.current * DEFAULT_LINE_HEIGHT,
+            );
+            fullRowsHeight = Math.max(fullRowsHeight, visualRowsForHeight * unconstrainedRowH);
+          }
+        }
         const toolbarH = toolbarRef.current?.offsetHeight ?? 33;
-        const xtermEl = hostEl.querySelector('.xterm') as HTMLElement | null;
-        const xtermCs = xtermEl ? window.getComputedStyle(xtermEl) : null;
-        const xtermPadY = xtermCs
-          ? (parseFloat(xtermCs.paddingTop) || 0) + (parseFloat(xtermCs.paddingBottom) || 0)
-          : 20;
+        const xtermPadY = xtermPadYNow;
         const snugHeightPx = toolbarH + Math.ceil(fullRowsHeight) + Math.ceil(xtermPadY) + 6;
         const prev = lastReportedSizeRef.current;
         const changed =
@@ -1666,6 +1845,7 @@ export function SinglePaneTerminalView({
         overrideFontSize?: number;
         overrideLineHeight?: number;
         overrideWrapCols?: number;
+        overrideMaxRows?: number;
       },
     ) => {
       const term = termRef.current;
@@ -1713,7 +1893,8 @@ export function SinglePaneTerminalView({
       const hasExplicitLayoutOverride =
         options?.overrideFontSize !== undefined ||
         options?.overrideLineHeight !== undefined ||
-        options?.overrideWrapCols !== undefined;
+        options?.overrideWrapCols !== undefined ||
+        options?.overrideMaxRows !== undefined;
       const activelyScrolling =
         isTouchDraggingRef.current ||
         isMomentumActiveRef.current ||
@@ -1752,6 +1933,7 @@ export function SinglePaneTerminalView({
           maxFailedMobileLhRef.current = null;
           lockedMaxFontRef.current = null;
           lockedWrapColsRef.current = null;
+          lockedMaxDesktopRowsRef.current = null;
           if (
             !prevCtx ||
             Math.abs(prevCtx.hostWidth - hostWidth) >= 4 ||
@@ -1971,6 +2153,27 @@ export function SinglePaneTerminalView({
             ? ALT_OVERSCAN_ROWS
             : 0;
 
+        let maxDesktopRowsCap: number | null = null;
+        if (!disableAutoShrinkRef.current) {
+          if (typeof options?.overrideMaxRows === 'number' && options.overrideMaxRows >= 5) {
+            maxDesktopRowsCap = Math.floor(options.overrideMaxRows);
+          } else {
+            const rLock = lockedMaxDesktopRowsRef.current;
+            if (
+              rLock &&
+              rLock.frameWidth === frame.width &&
+              rLock.frameHeight === frame.height &&
+              Math.abs(rLock.hostHeight - hostHeight) < 2 &&
+              Math.abs(rLock.fontSize - nextFontSize) < 0.05 &&
+              Math.abs(rLock.lineHeight - nextLineHeight) < 0.015
+            ) {
+              maxDesktopRowsCap = rLock.maxRows;
+            } else if (rLock && Math.abs(rLock.hostHeight - hostHeight) >= 2) {
+              lockedMaxDesktopRowsRef.current = null;
+            }
+          }
+        }
+
         activeWrapColsRef.current = wrapCols;
         setActiveWrapCols((prev) => (prev === wrapCols ? prev : wrapCols));
         applyFontAndResize(
@@ -1983,6 +2186,7 @@ export function SinglePaneTerminalView({
           wrapCols,
           wrapCols !== null ? stableWrappedVisualRows : undefined,
           desiredOverscan,
+          maxDesktopRowsCap,
         );
 
         const rawOverscan = activeOverscanRowsRef.current;
@@ -2079,17 +2283,19 @@ export function SinglePaneTerminalView({
         setIsAtBottom((prev) => (prev === atLiveBottom ? prev : atLiveBottom));
         setHasUnseenOutput((prev) => (prev === unseenNow ? prev : unseenNow));
 
-        const cursorViewportRow1 = Math.max(1, Math.min(rows, vp.cursorViewportRow + 1));
+        const slicedOffset = overscan === 0 && vp.lines.length > rows ? vp.lines.length - rows : 0;
+        const safeDisplayLines = slicedOffset > 0 ? vp.lines.slice(slicedOffset) : vp.lines;
+        const cursorViewportRow1 = Math.max(1, Math.min(rows, vp.cursorViewportRow - slicedOffset + 1));
         const cursorViewportCol1 = Math.max(1, Math.min(cols, vp.cursorViewportCol + 1));
         const canDiff =
           !hasExplicitLayoutOverride &&
           term.buffer.active.baseY === 0 &&
-          vp.lines.length <= rows;
+          safeDisplayLines.length <= rows;
 
         const { payload, nextPainted } = buildAltScreenWritePayload(
           cols,
           rows,
-          vp.lines,
+          safeDisplayLines,
           cursorViewportRow1,
           cursorViewportCol1,
           vp.cursorVisible,
@@ -2372,14 +2578,16 @@ export function SinglePaneTerminalView({
       const rows = Math.max(1, term.rows);
       const cols = Math.max(1, term.cols);
       const overscan = meta.overscanRows;
-      const cursorViewportRow1 = Math.max(1, Math.min(rows, vp.cursorViewportRow + 1));
+      const slicedOffset = overscan === 0 && vp.lines.length > rows ? vp.lines.length - rows : 0;
+      const safeDisplayLines = slicedOffset > 0 ? vp.lines.slice(slicedOffset) : vp.lines;
+      const cursorViewportRow1 = Math.max(1, Math.min(rows, vp.cursorViewportRow - slicedOffset + 1));
       const cursorViewportCol1 = Math.max(1, Math.min(cols, vp.cursorViewportCol + 1));
-      const canDiff = term.buffer.active.baseY === 0 && vp.lines.length <= rows;
+      const canDiff = term.buffer.active.baseY === 0 && safeDisplayLines.length <= rows;
 
       const { payload, nextPainted } = buildAltScreenWritePayload(
         cols,
         rows,
-        vp.lines,
+        safeDisplayLines,
         cursorViewportRow1,
         cursorViewportCol1,
         vp.cursorVisible,
@@ -2641,6 +2849,7 @@ export function SinglePaneTerminalView({
     lastFitContextRef.current = null;
     lockedMaxFontRef.current = null;
     lockedWrapColsRef.current = null;
+    lockedMaxDesktopRowsRef.current = null;
     visualRowMapRef.current = null;
     lastVisualRowsRef.current = 0;
     activeWrapColsRef.current = null;
@@ -4864,6 +5073,26 @@ export function SinglePaneTerminalView({
         }
       }
       commitPendingTransformRebase();
+      // Desktop self-healing guard: if a paused renderer unpauses, DPR changes, or late font
+      // metrics push the bottom-most row past `hostEl.bottom`, trigger one verification pass
+      // immediately even when no new WebSocket frame arrives.
+      if (
+        !disposed &&
+        !disableAutoShrinkRef.current &&
+        pendingWritesRef.current === 0 &&
+        !selectModeRef.current &&
+        verifyRafRef.current === null &&
+        verifyPassCountRef.current < MAX_VERIFY_PASSES &&
+        lastFrameRef.current?.alternateOn
+      ) {
+        const lastRowEl = hostEl.querySelector('.xterm-rows > div:last-child') as HTMLElement | null;
+        if (lastRowEl) {
+          const hostBottom = hostEl.getBoundingClientRect().bottom;
+          if (hostBottom > 0 && lastRowEl.getBoundingClientRect().bottom > hostBottom + 0.5) {
+            scheduleMeasureAndVerify(lastFrameRef.current, true);
+          }
+        }
+      }
     });
     const selectionDisp = term.onSelectionChange(() => {
       if (selectModeRef.current) {
@@ -5240,6 +5469,7 @@ export function SinglePaneTerminalView({
           prevMobileFitRowsRef.current = 0;
           lockedMaxFontRef.current = null;
           lockedWrapColsRef.current = null;
+          lockedMaxDesktopRowsRef.current = null;
           const targetResizeFont = fontAutoFitRef.current
             ? defaultFontSizeRef.current
             : fontSizeRef.current;
@@ -5292,6 +5522,13 @@ export function SinglePaneTerminalView({
     };
     const ro = new ResizeObserver(scheduleHostResync);
     ro.observe(hostEl);
+    const fontSet = typeof document !== 'undefined' ? document.fonts : null;
+    const onFontsLoaded = () => {
+      if (!disposed && lastFrameRef.current) {
+        scheduleHostResync();
+      }
+    };
+    fontSet?.addEventListener?.('loadingdone', onFontsLoaded);
     const vv = typeof window !== 'undefined' ? window.visualViewport : null;
     const onVisualViewportSync = () => {
       if (disposed || !disableAutoShrinkRef.current) return;
@@ -5355,6 +5592,7 @@ export function SinglePaneTerminalView({
       isTouchDraggingRef.current = false;
       isMomentumActiveRef.current = false;
       ro.disconnect();
+      fontSet?.removeEventListener?.('loadingdone', onFontsLoaded);
       vv?.removeEventListener('resize', onVisualViewportSync);
       term.textarea?.removeEventListener('focus', onXtermTextareaFocus);
       clipboardCtrl?.dispose();
@@ -5517,6 +5755,7 @@ export function SinglePaneTerminalView({
     maxFailedMobileLhRef.current = null;
     lockedMaxFontRef.current = null;
     lockedWrapColsRef.current = null;
+    lockedMaxDesktopRowsRef.current = null;
     lockedMobileFitRef.current = null;
     if (disableAutoShrink && hostEl.scrollLeft !== 0) {
       hostEl.scrollLeft = 0;
@@ -5595,6 +5834,7 @@ export function SinglePaneTerminalView({
     prevIsFullscreenRef.current = isFullscreen;
     if (prevFullscreen !== isFullscreen) {
       lockedMobileFitRef.current = null;
+      lockedMaxDesktopRowsRef.current = null;
       lastPaintedRowsRef.current = null;
       verifyPassCountRef.current = 0;
       prevMobileFitRowsRef.current = 0;
