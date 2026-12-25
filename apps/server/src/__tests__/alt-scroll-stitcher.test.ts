@@ -503,6 +503,65 @@ describe('AltScrollStitcher', () => {
     expect(emptyView.lines).toEqual([]);
     expect(emptyView.cursorInViewport).toBe(false);
   });
+
+  it('supports symmetric inline overscanRows for GPU sub-pixel scrolling with accurate visualRowMap and cursor bounds', () => {
+    const stitcher = new AltScrollStitcher();
+    const body = makeHistoryBody(40, 0, 40);
+    stitcher.ingestFrame(makeTuiFrame({ height: 44, body, cursorY: 41, cursorX: 2 }));
+
+    // At bottom in inline mode with overscanRows=4 and viewportRows=12 -> 4 + 12 + 4 = 20 rows
+    const atBottom = stitcher.renderViewport({
+      viewportRows: 12,
+      chromeMode: 'inline',
+      overscanRows: 4,
+    });
+    expect(atBottom.overscanRows).toBe(4);
+    expect(atBottom.lines).toHaveLength(20);
+    expect(atBottom.visualRowMap).toHaveLength(20);
+    // Top 4 overscan rows are real lines right above topVisualRow
+    expect(atBottom.lines[0]).toContain('Line 028');
+    expect(atBottom.lines[3]).toContain('Line 031');
+    // Visible slice starts at index 4 (Line 032) through index 15 (-- INSERT --)
+    expect(atBottom.lines[4]).toContain('Line 032');
+    expect(atBottom.lines[15]).toContain('-- INSERT --');
+    // Bottom 4 overscan rows are blank sentinels since we're at the very bottom
+    expect(atBottom.lines.slice(16)).toEqual(['', '', '', '']);
+    // Cursor is on '> ' at index 13 (inside visible window [4..15])
+    expect(atBottom.cursorInViewport).toBe(true);
+    expect(atBottom.cursorViewportRow).toBe(13);
+
+    // Scroll up 2 rows -> cursor moves into bottom overscan (index 15 -> still visible) then 3 more -> index 18 (outside visible [4..15]!)
+    const scrolled = stitcher.scrollByVisualRows(5, {
+      viewportRows: 12,
+      chromeMode: 'inline',
+      overscanRows: 4,
+    });
+    expect(scrolled.consumedRows).toBe(5);
+    expect(scrolled.viewport.lines).toHaveLength(20);
+    // Cursor sits inside bottom overscan buffer -> cursorInViewport MUST be false so cursor doesn't bleed
+    expect(scrolled.viewport.cursorInViewport).toBe(false);
+    // Bottom overscan now holds real neighboring rows below visible window!
+    expect(scrolled.viewport.lines[16]).toContain('Line 039');
+    expect(scrolled.viewport.lines[18]).toContain('> ');
+
+    // Scroll all the way to top -> top 4 overscan slots become blank sentinels
+    const atTop = stitcher.scrollByVisualRows(100, {
+      viewportRows: 12,
+      chromeMode: 'inline',
+      overscanRows: 4,
+    });
+    expect(atTop.viewport.lines.slice(0, 4)).toEqual(['', '', '', '']);
+    expect(atTop.viewport.lines[4]).toContain('Line 000');
+
+    // Pinned mode ignores overscanRows (returns overscanRows = 0)
+    const pinned = stitcher.renderViewport({
+      viewportRows: 16,
+      chromeMode: 'pinned',
+      overscanRows: 4,
+    });
+    expect(pinned.overscanRows).toBe(0);
+    expect(pinned.lines).toHaveLength(16);
+  });
 });
 
 describe('pane-term-delta signed screenShift (-12..+12)', () => {

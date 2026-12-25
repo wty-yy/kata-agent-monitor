@@ -353,14 +353,25 @@
   overflow: hidden !important;
 }
 
-/* Mobile phone-width auto-wrap mode: lock exact viewport height with zero horizontal or vertical wiggle */
+/* Mobile phone-width auto-wrap mode: lock exact viewport height with GPU-clipped overscan cushion */
 .am-xterm-host-mobile-wrap .xterm {
   width: 100%;
+  height: 100%;
   padding: 4px 6px;
+  overflow: hidden;
+  clip-path: inset(4px 0 4px 0);
 }
 
 .am-xterm-host-mobile .xterm {
+  height: 100%;
   padding: 4px 6px;
+  overflow: hidden;
+  clip-path: inset(4px 0 4px 0);
+}
+
+.am-xterm-host-mobile .xterm-screen {
+  transform-origin: 0 0;
+  backface-visibility: hidden;
 }
 
 /* Mobile normal-buffer scrollback: let capture-phase JS touch controller own both axes without compositor fighting */

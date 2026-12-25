@@ -5,8 +5,8 @@ import {
   type VisualRowMapping,
 } from './terminal-reflow.js';
 
-export const DEFAULT_ALT_SCROLL_MAX_BODY_LINES = 400;
-export const DEFAULT_ALT_SCROLL_PREFETCH_THRESHOLD = 5;
+export const DEFAULT_ALT_SCROLL_MAX_BODY_LINES = 1000;
+export const DEFAULT_ALT_SCROLL_PREFETCH_THRESHOLD = 20;
 
 const ANSI_STRIP_RE =
   /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9:;<=>?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g;
@@ -97,9 +97,16 @@ export interface AltScrollViewportOptions {
   bottomOffsetRows?: number;
   /**
    * Number of visual rows from the top/bottom cached edge that triggers proactive edge prefetch.
-   * Defaults to stitcher's `prefetchThresholdRows` (5, recommended 4..6).
+   * Defaults to stitcher's `prefetchThresholdRows` (20).
    */
   prefetchThresholdRows?: number;
+  /**
+   * Optional symmetric top/bottom overscan row count for GPU-composited sub-pixel scrolling
+   * in `'inline'` chrome mode (e.g., `6` adds 6 hidden rows above and 6 hidden rows below the
+   * visible slice so `translate3d` tracks fingers at 120Hz with zero xterm writes per pixel).
+   * Ignored in `'pinned'` mode; defaults to `0`.
+   */
+  overscanRows?: number;
 }
 
 export interface AltScrollEdgePrefetch {
@@ -144,6 +151,8 @@ export interface AltScrollViewportResult {
   effectiveChromeMode: 'pinned' | 'inline';
   topChromeRows: number;
   bottomChromeRows: number;
+  /** Active symmetric overscan rows prepended/appended around the visible window (`0` in pinned mode). */
+  overscanRows: number;
   edgePrefetch: AltScrollEdgePrefetch;
   remoteBodyRowRange: AltScrollRemoteBodyRowRange;
 }
@@ -1732,7 +1741,13 @@ export class AltScrollStitcher {
       layout.maxTop,
       options.bottomOffsetRows
     );
-    return this.assembleViewportResult(layout, topVisualRow, options.prefetchThresholdRows);
+    return this.assembleViewportResult(
+      layout,
+      topVisualRow,
+      options.prefetchThresholdRows,
+      null,
+      options.overscanRows
+    );
   }
 
   /**
@@ -1757,7 +1772,8 @@ export class AltScrollStitcher {
         layout,
         curTop,
         options.prefetchThresholdRows,
-        requested > 0 ? 'up' : requested < 0 ? 'down' : null
+        requested > 0 ? 'up' : requested < 0 ? 'down' : null,
+        options.overscanRows
       );
       return {
         consumedRows: 0,
@@ -1789,7 +1805,8 @@ export class AltScrollStitcher {
       layout,
       nextTop,
       options.prefetchThresholdRows,
-      scrollDir
+      scrollDir,
+      options.overscanRows
     );
 
     return {
@@ -1803,7 +1820,8 @@ export class AltScrollStitcher {
     layout: ReturnType<AltScrollStitcher['buildLayout']>,
     topVisualRow: number,
     prefetchThresholdRows?: number,
-    scrollDir: 'up' | 'down' | null = null
+    scrollDir: 'up' | 'down' | null = null,
+    requestedOverscanRows?: number
   ): AltScrollViewportResult {
     const sliceEnd = Math.min(
       layout.scrollableUnits.length,
@@ -1811,12 +1829,58 @@ export class AltScrollStitcher {
     );
     const middleUnits = layout.scrollableUnits.slice(topVisualRow, sliceEnd);
 
-    const displayUnits: VisualUnit[] =
-      layout.effectiveMode === 'pinned'
-        ? [...layout.topUnits, ...middleUnits, ...layout.bottomUnits]
-        : middleUnits;
+    const overscan =
+      layout.effectiveMode === 'inline' && typeof requestedOverscanRows === 'number'
+        ? Math.max(0, Math.min(16, Math.floor(requestedOverscanRows)))
+        : 0;
+
+    let displayUnits: VisualUnit[];
+    if (layout.effectiveMode === 'pinned') {
+      displayUnits = [...layout.topUnits, ...middleUnits, ...layout.bottomUnits];
+    } else if (overscan > 0) {
+      displayUnits = [];
+      for (let i = 0; i < overscan; i++) {
+        const idx = topVisualRow - (overscan - i);
+        if (idx >= 0 && idx < layout.scrollableUnits.length) {
+          displayUnits.push(layout.scrollableUnits[idx]);
+        } else {
+          displayUnits.push({
+            lineId: -9000 - i,
+            subRow: 0,
+            text: '',
+            mapping: { logicalLine: 0, colOffset: 0 },
+            sourceKind: 'body',
+            sourceIdx: -1,
+          });
+        }
+      }
+      for (let i = 0; i < middleUnits.length; i++) {
+        displayUnits.push(middleUnits[i]);
+      }
+      for (let j = 0; j < overscan; j++) {
+        const idx = sliceEnd + j;
+        if (idx >= 0 && idx < layout.scrollableUnits.length) {
+          displayUnits.push(layout.scrollableUnits[idx]);
+        } else {
+          displayUnits.push({
+            lineId: -9500 - j,
+            subRow: 0,
+            text: '',
+            mapping: { logicalLine: Math.max(0, this.height - 1), colOffset: 0 },
+            sourceKind: 'body',
+            sourceIdx: -1,
+          });
+        }
+      }
+    } else {
+      displayUnits = middleUnits;
+    }
 
     const cursorInfo = this.locateCursorInUnits(displayUnits, layout.wrapCols);
+    const cursorInVisibleWindow =
+      cursorInfo.inViewport &&
+      (overscan === 0 ||
+        (cursorInfo.row >= overscan && cursorInfo.row < overscan + middleUnits.length));
     const rowsAboveViewport = topVisualRow;
     const rowsBelowViewport = Math.max(0, layout.maxTop - topVisualRow);
     const remoteScrolledUp = this.isRemoteScrolledUp();
@@ -1841,8 +1905,8 @@ export class AltScrollStitcher {
       visualRowMap: displayUnits.map((u) => u.mapping),
       cursorViewportRow: cursorInfo.row,
       cursorViewportCol: cursorInfo.col,
-      cursorInViewport: cursorInfo.inViewport,
-      cursorVisible: this.cursorVisible && cursorInfo.inViewport,
+      cursorInViewport: cursorInVisibleWindow,
+      cursorVisible: this.cursorVisible && cursorInVisibleWindow,
       totalScrollableRows: layout.scrollableUnits.length,
       scrollableViewportRows: layout.scrollableViewportRows,
       topVisualRow,
@@ -1855,6 +1919,7 @@ export class AltScrollStitcher {
       effectiveChromeMode: layout.effectiveMode,
       topChromeRows: layout.effectiveMode === 'pinned' ? layout.topUnits.length : 0,
       bottomChromeRows: layout.effectiveMode === 'pinned' ? layout.bottomUnits.length : 0,
+      overscanRows: overscan,
       edgePrefetch,
       remoteBodyRowRange: this.getRemoteBodyRowRange(),
     };
