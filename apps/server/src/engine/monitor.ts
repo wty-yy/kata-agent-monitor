@@ -270,6 +270,15 @@ export class MonitorEngine extends EventEmitter {
   private readonly inFlightHosts = new Map<string, Promise<void>>();
   private readonly subscribedPanes = new Set<string>();
   private readonly zoomChains = new Map<string, Promise<unknown>>();
+  private zoomMutationSeq = 0;
+  private readonly recentWindowZoomMutations = new Map<
+    string,
+    { paneKey: string; zoomed: boolean; seq: number }
+  >();
+  private readonly recentPaneResizeMutations = new Map<
+    string,
+    { width: number; height: number; seq: number }
+  >();
   private readonly hostBackoff = new Map<string, { failures: number; nextRetryAt: number }>();
 
   private settings: AppSettings;
@@ -484,6 +493,7 @@ export class MonitorEngine extends EventEmitter {
     driver: HostDriver
   ): Promise<void> {
     const prevConnectionState = cache.hostInfo.connectionState;
+    const pollZoomSeq = ++this.zoomMutationSeq;
 
     try {
       const rawPanes = (await driver.listPanes()).filter(
@@ -589,14 +599,44 @@ export class MonitorEngine extends EventEmitter {
             ])
           : [null, null];
 
+      const settledZoomWindowKeys = new Set<string>();
+      const settledResizePaneKeys = new Set<string>();
+
       for (const { raw, paneKey, detection } of detectedList) {
         seenKeys.add(paneKey);
         rawSessionAttached.set(raw.sessionId, raw.sessionAttached);
         rawWindowActive.set(raw.windowId, raw.windowActive);
 
+        const windowKey = `${hostId}::${raw.windowId}`;
+        const zoomMut = this.recentWindowZoomMutations.get(windowKey);
+        const resizeMut = this.recentPaneResizeMutations.get(paneKey);
+        let effectiveRaw = raw;
+        if (zoomMut) {
+          if (pollZoomSeq < zoomMut.seq) {
+            effectiveRaw = {
+              ...effectiveRaw,
+              windowZoomed: zoomMut.zoomed,
+              active: zoomMut.zoomed ? paneKey === zoomMut.paneKey : effectiveRaw.active,
+            };
+          } else {
+            settledZoomWindowKeys.add(windowKey);
+          }
+        }
+        if (resizeMut) {
+          if (pollZoomSeq < resizeMut.seq) {
+            effectiveRaw = {
+              ...effectiveRaw,
+              width: resizeMut.width,
+              height: resizeMut.height,
+            };
+          } else {
+            settledResizePaneKeys.add(paneKey);
+          }
+        }
+
         const effectiveConversationId =
           (!driver.isLocal && remoteAgyResult
-            ? remoteAgyResult.pidToConvId.get(raw.pid) ?? null
+            ? remoteAgyResult.pidToConvId.get(effectiveRaw.pid) ?? null
             : null) ?? detection.conversationId;
 
         if (effectiveConversationId) {
@@ -604,9 +644,9 @@ export class MonitorEngine extends EventEmitter {
         }
 
         const native = driver.isLocal
-          ? this.getNativeEnrichment(detection.agentKind, effectiveConversationId, raw)
+          ? this.getNativeEnrichment(detection.agentKind, effectiveConversationId, effectiveRaw)
           : detection.agentKind === 'codex' && remoteCodexMap
-            ? remoteCodexMap.get(raw.paneId) ?? null
+            ? remoteCodexMap.get(effectiveRaw.paneId) ?? null
             : effectiveConversationId && remoteAgyResult
               ? remoteAgyResult.byConvId.get(effectiveConversationId) ?? null
               : null;
@@ -617,7 +657,7 @@ export class MonitorEngine extends EventEmitter {
         const evaluated = evaluatePaneTransition({
           hostId,
           hostName: cache.hostInfo.name,
-          raw,
+          raw: effectiveRaw,
           isAgent: detection.isAgent,
           agentKind: detection.agentKind,
           conversationId: effectiveConversationId,
@@ -657,6 +697,19 @@ export class MonitorEngine extends EventEmitter {
             pane: finalPane,
             timestamp: now,
           });
+        }
+      }
+
+      for (const windowKey of settledZoomWindowKeys) {
+        const currentMut = this.recentWindowZoomMutations.get(windowKey);
+        if (currentMut && pollZoomSeq >= currentMut.seq) {
+          this.recentWindowZoomMutations.delete(windowKey);
+        }
+      }
+      for (const paneKey of settledResizePaneKeys) {
+        const currentMut = this.recentPaneResizeMutations.get(paneKey);
+        if (currentMut && pollZoomSeq >= currentMut.seq) {
+          this.recentPaneResizeMutations.delete(paneKey);
         }
       }
 
@@ -2242,14 +2295,32 @@ export class MonitorEngine extends EventEmitter {
           result = { changed: true, zoomed: !prevZoomed };
         }
 
-        const cachedZoomed = this.paneByKey.get(paneKey)?.windowZoomed;
-        const cachedActive = this.paneByKey.get(paneKey)?.active;
+        const prevCachedPane = this.paneByKey.get(paneKey);
+        const cachedZoomed = prevCachedPane?.windowZoomed;
+        const cachedActive = prevCachedPane?.active;
+        const mutationSeq = ++this.zoomMutationSeq;
+
+        if (prevCachedPane) {
+          const windowKey = `${parsed.hostId}::${prevCachedPane.windowId}`;
+          this.recentWindowZoomMutations.set(windowKey, {
+            paneKey,
+            zoomed: result.zoomed,
+            seq: mutationSeq,
+          });
+          this.applyCachedWindowZoomState(
+            parsed.hostId,
+            prevCachedPane.windowId,
+            paneKey,
+            result.zoomed
+          );
+        }
+
         if (
           result.changed ||
           (cachedZoomed !== undefined && cachedZoomed !== result.zoomed) ||
           (result.zoomed && cachedActive === false)
         ) {
-          void this.pollHost(parsed.hostId);
+          void this.refreshHostNow(parsed.hostId);
         }
         return result;
       });
@@ -2284,8 +2355,22 @@ export class MonitorEngine extends EventEmitter {
       .catch(() => {})
       .then(async (): Promise<WindowResizeResult> => {
         const res = await driver.resizeWindow!(parsed.paneId, cols, rows, restoreWindowSize);
+        const mutationSeq = ++this.zoomMutationSeq;
+        this.recentPaneResizeMutations.set(paneKey, {
+          width: res.width,
+          height: res.height,
+          seq: mutationSeq,
+        });
+        const cachedPane = this.paneByKey.get(paneKey);
+        if (cachedPane && (cachedPane.width !== res.width || cachedPane.height !== res.height)) {
+          this.updateCachedPane({
+            ...cachedPane,
+            width: res.width,
+            height: res.height,
+          });
+        }
         setTimeout(() => {
-          void this.pollHost(parsed.hostId);
+          void this.refreshHostNow(parsed.hostId);
         }, 120);
         return res;
       });
@@ -2909,6 +2994,35 @@ export class MonitorEngine extends EventEmitter {
       cache.panes = cache.panes.map((p) => (p.key === updatedPane.key ? updatedPane : p));
       cache.hostInfo = { ...cache.hostInfo, stats: computeHostStats(cache.panes) };
     }
+    this.snapshot = this.rebuildSnapshot();
+    this.emit('snapshot', this.snapshot);
+  }
+
+  private applyCachedWindowZoomState(
+    hostId: string,
+    windowId: string,
+    activePaneKey: string,
+    zoomed: boolean
+  ): void {
+    const cache = this.hostCaches.get(hostId);
+    if (!cache) return;
+    let anyChanged = false;
+    const nextPanes = cache.panes.map((p) => {
+      if (p.windowId !== windowId) return p;
+      const nextActive = zoomed ? p.key === activePaneKey : p.active;
+      if (p.windowZoomed === zoomed && p.active === nextActive) return p;
+      anyChanged = true;
+      const updated: PaneInfo = {
+        ...p,
+        windowZoomed: zoomed,
+        active: nextActive,
+      };
+      this.paneByKey.set(updated.key, updated);
+      return updated;
+    });
+    if (!anyChanged) return;
+    cache.panes = nextPanes;
+    cache.hostInfo = { ...cache.hostInfo, stats: computeHostStats(cache.panes) };
     this.snapshot = this.rebuildSnapshot();
     this.emit('snapshot', this.snapshot);
   }

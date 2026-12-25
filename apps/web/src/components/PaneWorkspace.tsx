@@ -36,6 +36,12 @@ import {
 } from '@agent-monitor/shared';
 import type { TerminalThemeMode } from '../utils/ansi';
 import { api } from '../utils/api';
+import {
+  createInitialAutoZoomRecoveryState,
+  evaluateAutoZoomRecovery,
+  paneZoomController,
+  type AutoZoomRecoveryState,
+} from '../utils/pane-zoom-controller';
 import { formatRelativeTime, getGoalModeLabel, getPaneDisplayTitle, shortenPath } from '../utils/format';
 import { localizeHostName, localizeServerText } from '../i18n';
 import { useI18n } from '../hooks/useI18n';
@@ -296,28 +302,60 @@ export function PaneWorkspace({
   const [killConfirmOpen, setKillConfirmOpen] = useState(false);
   const [killing, setKilling] = useState(false);
 
-  // Default-on auto-zoom tracking (restores original split when leaving if WE zoomed this window)
-  const autoZoomedWindowRef = useRef<{ paneKey: string; windowKey: string } | null>(null);
+  // Default-on auto-zoom & external auto-widen tracking via module-level window-serialized controller
+  // (prevents out-of-order leave-unzoom vs enter-zoom races across pane switches & remounts)
+  const zoomOwnerIdRef = useRef<number | null>(null);
+  if (zoomOwnerIdRef.current === null) {
+    zoomOwnerIdRef.current = paneZoomController.allocateOwnerId();
+  }
+  const zoomOwnerId = zoomOwnerIdRef.current;
+
   const manualUnzoomedKeyRef = useRef<string | null>(null);
   const [manualUnzoomedKey, setManualUnzoomedKey] = useState<string | null>(null);
   const [zoomReadyPaneKey, setZoomReadyPaneKey] = useState<string | null>(null);
-  // Temporary widen-resize tracking for single-pane external named-socket tmux windows (e.g. Training Pulse 78x21)
-  type ExternalWindowRestoreRecord = {
-    paneKey: string;
-    origCols: number;
-    origRows: number;
-    origWindowSize: string;
-  };
-  const widenedExternalWindowRef = useRef<ExternalWindowRestoreRecord | null>(null);
-  const inFlightExternalWidenRef = useRef<Map<string, Promise<void>>>(new Map());
+  const [zoomVerifyTick, setZoomVerifyTick] = useState(0);
+  const zoomRecoveryRef = useRef<AutoZoomRecoveryState>(
+    createInitialAutoZoomRecoveryState(pane.key),
+  );
+  const prevObservedZoomPaneRef = useRef<string>(pane.key);
+  const prevObservedZoomedRef = useRef<boolean>(Boolean(pane.windowZoomed && pane.active));
+  const lastHandledZoomResumeSeqRef = useRef<number>(0);
+
   const manualUnwidenedKeyRef = useRef<string | null>(null);
   const [manualUnwidenedKey, setManualUnwidenedKey] = useState<string | null>(null);
-  const [widenedExternalPaneKey, setWidenedExternalPaneKey] = useState<string | null>(null);
+  const [widenedExternalPaneKey, setWidenedExternalPaneKey] = useState<string | null>(() =>
+    paneZoomController.getWidenedRecord(pane.key) ? pane.key : null,
+  );
   const [widenReadyPaneKey, setWidenReadyPaneKey] = useState<string | null>(null);
+  const [widenVerifyTick, setWidenVerifyTick] = useState(0);
+  const widenRecoveryRef = useRef<{
+    paneKey: string;
+    attempts: number;
+    lastAttemptAt: number;
+    lastConfirmedAt: number;
+  }>({ paneKey: pane.key, attempts: 0, lastAttemptAt: 0, lastConfirmedAt: 0 });
+  const lastHandledWidenResumeSeqRef = useRef<number>(0);
+
+  const [isDocumentVisible, setIsDocumentVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : !document.hidden,
+  );
+  const isDocumentVisibleRef = useRef<boolean>(isDocumentVisible);
+  isDocumentVisibleRef.current = isDocumentVisible;
+  const [resumeSeq, setResumeSeq] = useState(0);
+
   const isMountedRef = useRef(true);
+  const targetWindowKey = `${pane.hostId}::${pane.windowId}`;
+  const isThisPaneZoomed = Boolean(pane.windowZoomed && pane.active);
+  const autoZoomEnabled = readStoredAutoZoomOnOpen();
+  const isMultiPaneTmux = isTmux && !isExternalTmuxSocket && (pane.windowPaneCount ?? 1) > 1;
+  const isAutoZoomEligible =
+    isMultiPaneTmux && !isMobile && effectiveMode === 'pane' && autoZoomEnabled;
+  const isExternalWidenEligible =
+    canWidenExternalWindow && !isMobile && effectiveMode === 'pane' && autoZoomEnabled;
+
   const currentPaneMetaRef = useRef({
     key: pane.key,
-    windowKey: `${pane.hostId}::${pane.windowId}`,
+    windowKey: targetWindowKey,
     windowPaneCount: pane.windowPaneCount ?? 1,
     windowZoomed: Boolean(pane.windowZoomed),
     active: Boolean(pane.active),
@@ -331,7 +369,7 @@ export function PaneWorkspace({
   });
   currentPaneMetaRef.current = {
     key: pane.key,
-    windowKey: `${pane.hostId}::${pane.windowId}`,
+    windowKey: targetWindowKey,
     windowPaneCount: pane.windowPaneCount ?? 1,
     windowZoomed: Boolean(pane.windowZoomed),
     active: Boolean(pane.active),
@@ -343,15 +381,6 @@ export function PaneWorkspace({
     fontAutoFit,
     fontSize,
   };
-
-  const restoreAutoZoomedWindow = useCallback((useKeepalive = false) => {
-    const leaving = autoZoomedWindowRef.current;
-    if (!leaving) return;
-    autoZoomedWindowRef.current = null;
-    void api
-      .toggleZoomPane(leaving.paneKey, false, useKeepalive ? { keepalive: true } : undefined)
-      .catch(() => {});
-  }, []);
 
   const computeExternalWidenTarget = useCallback((): { cols: number; rows: number } => {
     const meta = currentPaneMetaRef.current;
@@ -384,43 +413,6 @@ export function PaneWorkspace({
     );
     return { cols, rows };
   }, []);
-
-  const restoreExternalWindowRecord = useCallback(
-    (widened: ExternalWindowRestoreRecord, useKeepalive = false) => {
-      const mode =
-        widened.origWindowSize === 'latest' ||
-        widened.origWindowSize === 'largest' ||
-        widened.origWindowSize === 'smallest' ||
-        widened.origWindowSize === 'manual'
-          ? widened.origWindowSize
-          : 'unset';
-      return api
-        .resizePaneWindow(
-          widened.paneKey,
-          {
-            cols: widened.origCols,
-            rows: widened.origRows,
-            restoreWindowSize: mode,
-          },
-          useKeepalive ? { keepalive: true } : undefined,
-        )
-        .catch(() => {});
-    },
-    [],
-  );
-
-  const restoreWidenedExternalWindow = useCallback(
-    (useKeepalive = false) => {
-      const widened = widenedExternalWindowRef.current;
-      if (!widened) return;
-      widenedExternalWindowRef.current = null;
-      if (isMountedRef.current) {
-        setWidenedExternalPaneKey(null);
-      }
-      void restoreExternalWindowRecord(widened, useKeepalive);
-    },
-    [restoreExternalWindowRecord],
-  );
 
   useEffect(() => {
     setFontSizeState(readStoredTerminalFontSize(isMobile));
@@ -477,25 +469,61 @@ export function PaneWorkspace({
     setReplyOpen(false);
     setGoalExpanded(false);
     setMeasuredSize(null);
+    setZoomReadyPaneKey(null);
+    setWidenReadyPaneKey(null);
+    setWidenedExternalPaneKey(paneZoomController.getWidenedRecord(pane.key) ? pane.key : null);
   }, [pane.key]);
 
-  // Track whether the browser tab is both visible AND focused so background/unfocused tabs
-  // never silently auto-mark completed panes read before the user looks at them.
+  // Track whether the browser tab is visible / focused so:
+  // - background/unfocused tabs never silently auto-mark completed panes read
+  // - returning to a tab (`visibilitychange` -> visible, `pageshow`, or window `focus`) can
+  //   cleanly verify & restore auto-zoom / auto-widen if tmux lost zoom while away.
   useEffect(() => {
     if (typeof document === 'undefined') return;
+    let wasHidden = document.hidden;
+    let wasBlurred = typeof document.hasFocus === 'function' ? !document.hasFocus() : false;
     const syncPageActive = () => {
-      setIsPageActive(
-        !document.hidden && (typeof document.hasFocus !== 'function' || document.hasFocus()),
-      );
+      const visible = !document.hidden;
+      setIsDocumentVisible(visible);
+      setIsPageActive(visible && (typeof document.hasFocus !== 'function' || document.hasFocus()));
+    };
+    const onVisibilityChange = () => {
+      const visible = !document.hidden;
+      syncPageActive();
+      if (visible && wasHidden) {
+        setResumeSeq((n) => n + 1);
+      }
+      wasHidden = document.hidden;
+    };
+    const onWindowBlur = () => {
+      wasBlurred = true;
+      syncPageActive();
+    };
+    const onWindowFocus = () => {
+      syncPageActive();
+      if (!document.hidden && wasBlurred) {
+        setResumeSeq((n) => n + 1);
+      }
+      wasBlurred = false;
+    };
+    const onPageShow = () => {
+      wasHidden = document.hidden;
+      wasBlurred = false;
+      syncPageActive();
+      if (!document.hidden) {
+        setResumeSeq((n) => n + 1);
+      }
     };
     syncPageActive();
-    document.addEventListener('visibilitychange', syncPageActive);
-    window.addEventListener('focus', syncPageActive);
-    window.addEventListener('blur', syncPageActive);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onWindowFocus);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('pageshow', onPageShow);
     return () => {
-      document.removeEventListener('visibilitychange', syncPageActive);
-      window.removeEventListener('focus', syncPageActive);
-      window.removeEventListener('blur', syncPageActive);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onWindowFocus);
+      window.removeEventListener('blur', onWindowBlur);
+      window.removeEventListener('pageshow', onPageShow);
     };
   }, []);
 
@@ -554,8 +582,10 @@ export function PaneWorkspace({
   useEffect(() => {
     isMountedRef.current = true;
     const onPageHide = () => {
-      restoreAutoZoomedWindow(true);
-      restoreWidenedExternalWindow(true);
+      void paneZoomController.releaseOwner({ ownerId: zoomOwnerId, keepalive: true });
+      if (isMountedRef.current) {
+        setWidenedExternalPaneKey(null);
+      }
     };
     window.addEventListener('pagehide', onPageHide);
     return () => {
@@ -563,215 +593,395 @@ export function PaneWorkspace({
       window.removeEventListener('pagehide', onPageHide);
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
-      restoreAutoZoomedWindow(false);
-      restoreWidenedExternalWindow(false);
+      void paneZoomController.releaseOwner({ ownerId: zoomOwnerId, keepalive: false });
     };
-  }, [restoreAutoZoomedWindow, restoreWidenedExternalWindow]);
+  }, [zoomOwnerId]);
 
   // Auto-widen single-pane external named-socket tmux windows (e.g. Training Pulse 78x21) on desktop open
-  // when `am-auto-zoom-on-open-v1` is enabled (default true), and cleanly restore original dimensions
-  // when switching panes, resizing to mobile, clicking restore, or leaving PaneWorkspace.
+  // via the serialized per-pane controller so leave-restore never races with enter-widen.
   useEffect(() => {
-    const {
-      key: targetPaneKey,
-      canWidenExternalWindow: targetCanWiden,
-      isMobile: targetIsMobile,
-      width: currentWidth,
-      height: currentHeight,
-    } = currentPaneMetaRef.current;
+    const targetPaneKey = pane.key;
 
     if (manualUnwidenedKeyRef.current && manualUnwidenedKeyRef.current !== targetPaneKey) {
       manualUnwidenedKeyRef.current = null;
       setManualUnwidenedKey(null);
     }
 
-    const existingWidened = widenedExternalWindowRef.current;
-    if (
-      existingWidened &&
-      (existingWidened.paneKey !== targetPaneKey || targetIsMobile || !targetCanWiden)
-    ) {
-      restoreWidenedExternalWindow(false);
-    }
+    widenRecoveryRef.current = {
+      paneKey: targetPaneKey,
+      attempts: 0,
+      lastAttemptAt: 0,
+      lastConfirmedAt: 0,
+    };
 
-    if (
-      targetIsMobile ||
-      !targetCanWiden ||
-      !readStoredAutoZoomOnOpen() ||
-      manualUnwidenedKeyRef.current === targetPaneKey
-    ) {
+    if (manualUnwidenedKeyRef.current === targetPaneKey) {
       setWidenReadyPaneKey(targetPaneKey);
       return;
     }
 
-    if (widenedExternalWindowRef.current?.paneKey === targetPaneKey) {
-      setWidenedExternalPaneKey(targetPaneKey);
+    if (!isExternalWidenEligible) {
+      const activeWidened = paneZoomController.getOwnerActiveWidenPane(zoomOwnerId);
+      if (activeWidened && (activeWidened !== targetPaneKey || isMobile || !canWidenExternalWindow || !autoZoomEnabled)) {
+        void paneZoomController.releaseOwnerWiden({ ownerId: zoomOwnerId, keepalive: false });
+        setWidenedExternalPaneKey(null);
+      }
       setWidenReadyPaneKey(targetPaneKey);
       return;
     }
 
-    // Avoid duplicate resize requests (e.g. React StrictMode double-invoke or rapid A -> B -> A switch)
-    if (inFlightExternalWidenRef.current.has(targetPaneKey)) {
+    if (!isDocumentVisibleRef.current) {
+      const activeWidened = paneZoomController.getOwnerActiveWidenPane(zoomOwnerId);
+      if (activeWidened && activeWidened !== targetPaneKey) {
+        void paneZoomController.releaseOwnerWiden({ ownerId: zoomOwnerId, keepalive: false });
+      }
+      setWidenReadyPaneKey(targetPaneKey);
       return;
     }
 
     const { cols: targetCols, rows: targetRows } = computeExternalWidenTarget();
-    const alreadyFitsOrLarger =
-      currentWidth > 0 &&
-      currentHeight > 0 &&
-      currentWidth >= targetCols &&
-      currentHeight >= targetRows;
-    if (alreadyFitsOrLarger) {
-      setWidenReadyPaneKey(targetPaneKey);
+    const { width: currentWidth, height: currentHeight } = currentPaneMetaRef.current;
+    widenRecoveryRef.current.lastAttemptAt = Date.now();
+
+    let cancelled = false;
+    void paneZoomController
+      .ensureExternalWiden({
+        ownerId: zoomOwnerId,
+        paneKey: targetPaneKey,
+        targetCols,
+        targetRows,
+        currentWidth,
+        currentHeight,
+      })
+      .then((res) => {
+        if (cancelled || !isMountedRef.current || currentPaneMetaRef.current.key !== targetPaneKey) {
+          return;
+        }
+        if (res.status === 'superseded') return;
+        if (res.status === 'widened' && res.record) {
+          widenRecoveryRef.current.lastConfirmedAt = Date.now();
+          widenRecoveryRef.current.attempts = 0;
+          setMeasuredSize(null);
+          setWidenedExternalPaneKey(targetPaneKey);
+        }
+        setWidenReadyPaneKey(targetPaneKey);
+        setWidenVerifyTick((n) => n + 1);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    pane.key,
+    isExternalWidenEligible,
+    isMobile,
+    canWidenExternalWindow,
+    autoZoomEnabled,
+    computeExternalWidenTarget,
+    zoomOwnerId,
+  ]);
+
+  // Recover external auto-widen after `pagehide -> pageshow`, tab return, or external window shrink
+  useEffect(() => {
+    const targetPaneKey = pane.key;
+    const resumeTriggered = lastHandledWidenResumeSeqRef.current !== resumeSeq;
+    if (resumeTriggered) {
+      lastHandledWidenResumeSeqRef.current = resumeSeq;
+      if (widenRecoveryRef.current.paneKey === targetPaneKey) {
+        widenRecoveryRef.current.attempts = 0;
+      }
+    }
+
+    if (
+      !isExternalWidenEligible ||
+      manualUnwidenedKey === targetPaneKey ||
+      !isDocumentVisible
+    ) {
       return;
     }
 
-    const reqPromise = api
-      .resizePaneWindow(targetPaneKey, {
-        cols: targetCols,
-        rows: targetRows,
-      })
-      .then((res) => {
-        const record: ExternalWindowRestoreRecord = {
+    const restoredByPageHide = paneZoomController.consumePageHideRestoredWiden(targetPaneKey);
+    const existingRecord = paneZoomController.getWidenedRecord(targetPaneKey);
+    const rec =
+      widenRecoveryRef.current.paneKey === targetPaneKey
+        ? widenRecoveryRef.current
+        : { paneKey: targetPaneKey, attempts: 0, lastAttemptAt: 0, lastConfirmedAt: 0 };
+    widenRecoveryRef.current = rec;
+
+    if (paneZoomController.hasPendingWidenTransition(targetPaneKey)) {
+      return;
+    }
+
+    const now = Date.now();
+    const shrunkExternally = Boolean(
+      existingRecord &&
+        rec.lastConfirmedAt > 0 &&
+        now - rec.lastConfirmedAt >= 2500 &&
+        pane.width > 0 &&
+        pane.height > 0 &&
+        pane.width <= existingRecord.origCols + 2 &&
+        pane.height <= existingRecord.origRows + 2 &&
+        (pane.width < existingRecord.widenedCols - 4 ||
+          pane.height < existingRecord.widenedRows - 2),
+    );
+    const neverAttemptedVisible = !existingRecord && rec.lastAttemptAt === 0;
+    const needsRecover = restoredByPageHide || shrunkExternally || neverAttemptedVisible;
+
+    if (!needsRecover || rec.attempts >= 3) {
+      return;
+    }
+
+    const cooldownMs = rec.attempts === 0 ? 0 : 1500 * rec.attempts;
+    const delayMs = Math.max(0, cooldownMs - (now - rec.lastAttemptAt));
+    let cancelled = false;
+
+    const triggerRecover = () => {
+      if (cancelled || !isMountedRef.current || currentPaneMetaRef.current.key !== targetPaneKey) {
+        return;
+      }
+      if (manualUnwidenedKeyRef.current === targetPaneKey || !isDocumentVisibleRef.current) {
+        return;
+      }
+      if (shrunkExternally) {
+        paneZoomController.clearWidenedRecordIfMatches(targetPaneKey);
+      }
+      rec.attempts += 1;
+      rec.lastAttemptAt = Date.now();
+      const { cols: targetCols, rows: targetRows } = computeExternalWidenTarget();
+      void paneZoomController
+        .ensureExternalWiden({
+          ownerId: zoomOwnerId,
           paneKey: targetPaneKey,
-          origCols: res.prevWidth,
-          origRows: res.prevHeight,
-          origWindowSize: res.prevWindowSize,
-        };
-        const metaNow = currentPaneMetaRef.current;
-        const stillEligible =
-          isMountedRef.current &&
-          metaNow.key === targetPaneKey &&
-          metaNow.canWidenExternalWindow &&
-          !metaNow.isMobile &&
-          manualUnwidenedKeyRef.current !== targetPaneKey &&
-          readStoredAutoZoomOnOpen();
-
-        if (!stillEligible) {
-          void restoreExternalWindowRecord(record, false);
-          if (isMountedRef.current && metaNow.key === targetPaneKey) {
-            setWidenReadyPaneKey(targetPaneKey);
+          targetCols,
+          targetRows,
+          currentWidth: currentPaneMetaRef.current.width,
+          currentHeight: currentPaneMetaRef.current.height,
+          force: restoredByPageHide || shrunkExternally,
+        })
+        .then((res) => {
+          if (cancelled || !isMountedRef.current || currentPaneMetaRef.current.key !== targetPaneKey) {
+            return;
           }
-          return;
-        }
-
-        if (
-          widenedExternalWindowRef.current &&
-          widenedExternalWindowRef.current.paneKey !== targetPaneKey
-        ) {
-          restoreWidenedExternalWindow(false);
-        }
-        widenedExternalWindowRef.current = record;
-        setMeasuredSize(null);
-        setWidenedExternalPaneKey(targetPaneKey);
-        setWidenReadyPaneKey(targetPaneKey);
-      })
-      .catch(() => {
-        // Best-effort auto-widen; never block terminal viewing
-        if (isMountedRef.current && currentPaneMetaRef.current.key === targetPaneKey) {
+          if (res.status === 'widened' && res.record) {
+            rec.lastConfirmedAt = Date.now();
+            rec.attempts = 0;
+            setMeasuredSize(null);
+            setWidenedExternalPaneKey(targetPaneKey);
+          }
           setWidenReadyPaneKey(targetPaneKey);
-        }
-      })
-      .finally(() => {
-        if (inFlightExternalWidenRef.current.get(targetPaneKey) === reqPromise) {
-          inFlightExternalWidenRef.current.delete(targetPaneKey);
-        }
-      });
+          setWidenVerifyTick((n) => n + 1);
+        });
+    };
 
-    inFlightExternalWidenRef.current.set(targetPaneKey, reqPromise);
+    if (delayMs <= 0) {
+      triggerRecover();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const timer = window.setTimeout(triggerRecover, delayMs);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [
     pane.key,
-    isMobile,
-    canWidenExternalWindow,
+    pane.width,
+    pane.height,
+    isExternalWidenEligible,
+    manualUnwidenedKey,
+    isDocumentVisible,
+    resumeSeq,
+    widenVerifyTick,
     computeExternalWidenTarget,
-    restoreExternalWindowRecord,
-    restoreWidenedExternalWindow,
+    zoomOwnerId,
   ]);
 
-  // Auto-zoom multi-pane windows on open by default (persisted in `am-auto-zoom-on-open-v1`, default true)
-  // and cleanly restore the original split when switching windows or leaving PaneWorkspace
+  // Auto-zoom multi-pane tmux windows on open by default (persisted in `am-auto-zoom-on-open-v1`, default true).
+  // Strictly serialized per tmux window via `paneZoomController`:
+  // - Same-window switches (`1.2 -> 1.1 -> 1.2`) transition directly without firing `zoom(false)`
+  // - Cross-window / unmount restores serialize strictly ahead of any subsequent re-entry `zoom(true)`
+  // - Never runs on mobile or when user explicitly clicked `缩小` for this pane
   useEffect(() => {
-    const {
-      key: targetPaneKey,
-      windowKey: targetWindowKey,
-      windowPaneCount,
-      windowZoomed,
-      isTmux: targetIsTmux,
-    } = currentPaneMetaRef.current;
+    const targetPaneKey = pane.key;
 
     if (manualUnzoomedKeyRef.current && manualUnzoomedKeyRef.current !== targetPaneKey) {
       manualUnzoomedKeyRef.current = null;
       setManualUnzoomedKey(null);
     }
 
-    if (
-      autoZoomedWindowRef.current &&
-      autoZoomedWindowRef.current.windowKey !== targetWindowKey
-    ) {
-      restoreAutoZoomedWindow(false);
-    }
+    zoomRecoveryRef.current = createInitialAutoZoomRecoveryState(targetPaneKey);
 
-    if (
-      !targetIsTmux ||
-      windowPaneCount <= 1 ||
-      !readStoredAutoZoomOnOpen() ||
-      manualUnzoomedKeyRef.current === targetPaneKey
-    ) {
+    if (manualUnzoomedKeyRef.current === targetPaneKey) {
       setZoomReadyPaneKey(targetPaneKey);
       return;
     }
 
-    const carryingSameWindow = autoZoomedWindowRef.current?.windowKey === targetWindowKey;
-    const wasOriginallyZoomed = !carryingSameWindow && windowZoomed;
+    if (!isAutoZoomEligible) {
+      const activeWin = paneZoomController.getOwnerActiveWindow(zoomOwnerId);
+      if (
+        activeWin &&
+        (activeWin !== targetWindowKey || isMobile || !isMultiPaneTmux || !autoZoomEnabled)
+      ) {
+        void paneZoomController.releaseOwnerZoom({ ownerId: zoomOwnerId, keepalive: false });
+      }
+      setZoomReadyPaneKey(targetPaneKey);
+      return;
+    }
+
+    if (!isDocumentVisibleRef.current) {
+      const activeWin = paneZoomController.getOwnerActiveWindow(zoomOwnerId);
+      if (activeWin && activeWin !== targetWindowKey) {
+        void paneZoomController.releaseOwnerZoom({ ownerId: zoomOwnerId, keepalive: false });
+      }
+      setZoomReadyPaneKey(targetPaneKey);
+      return;
+    }
+
+    zoomRecoveryRef.current.lastAttemptAt = Date.now();
 
     let cancelled = false;
-    void api
-      .toggleZoomPane(targetPaneKey, true)
+    void paneZoomController
+      .ensureAutoZoom({
+        ownerId: zoomOwnerId,
+        paneKey: targetPaneKey,
+        windowKey: targetWindowKey,
+      })
       .then((res) => {
-        const didChange = Boolean(res?.changed);
-        if (cancelled || !isMountedRef.current) {
-          if (!wasOriginallyZoomed && didChange) {
-            const stillInSameWindow =
-              isMountedRef.current &&
-              currentPaneMetaRef.current.windowKey === targetWindowKey;
-            if (!stillInSameWindow) {
-              void api.toggleZoomPane(targetPaneKey, false).catch(() => {});
-            } else if (manualUnzoomedKeyRef.current !== targetPaneKey) {
-              autoZoomedWindowRef.current = {
-                paneKey: currentPaneMetaRef.current.key,
-                windowKey: targetWindowKey,
-              };
-            }
-          }
+        if (cancelled || !isMountedRef.current || currentPaneMetaRef.current.key !== targetPaneKey) {
           return;
         }
-
-        if (manualUnzoomedKeyRef.current === targetPaneKey) {
-          if (!wasOriginallyZoomed && didChange) {
-            void api.toggleZoomPane(targetPaneKey, false).catch(() => {});
-          }
-          setZoomReadyPaneKey(targetPaneKey);
-          return;
-        }
-
-        if (carryingSameWindow || (!wasOriginallyZoomed && didChange)) {
-          autoZoomedWindowRef.current = {
-            paneKey: targetPaneKey,
-            windowKey: targetWindowKey,
-          };
+        if (res.status === 'superseded') return;
+        if (res.status === 'zoomed') {
+          zoomRecoveryRef.current.lastZoomConfirmedAt = Date.now();
+          zoomRecoveryRef.current.attempts = 0;
+          zoomRecoveryRef.current.exhausted = false;
+        } else if (res.status === 'unzoomed') {
+          zoomRecoveryRef.current.exhausted = true;
+        } else if (res.status === 'error') {
+          zoomRecoveryRef.current.attempts = Math.max(1, zoomRecoveryRef.current.attempts);
+          zoomRecoveryRef.current.lastAttemptAt = Date.now();
         }
         setZoomReadyPaneKey(targetPaneKey);
-      })
-      .catch(() => {
-        // Best-effort auto-zoom; never block terminal viewing
-        if (!cancelled && isMountedRef.current) {
-          setZoomReadyPaneKey(targetPaneKey);
-        }
+        setZoomVerifyTick((n) => n + 1);
       });
 
     return () => {
       cancelled = true;
     };
-  }, [pane.key, restoreAutoZoomedWindow]);
+  }, [
+    pane.key,
+    targetWindowKey,
+    isAutoZoomEligible,
+    isMobile,
+    isMultiPaneTmux,
+    autoZoomEnabled,
+    zoomOwnerId,
+  ]);
+
+  // Recover lost auto-zoom while the pane is open and visible:
+  // handles stale `windowZoomed: true` snapshots settling to `false`, `pagehide -> pageshow`,
+  // tab `visibilitychange` / window `focus` after external/other-tab unzoom, and transient SSH failures.
+  // Never fights explicit manual `缩小` clicks (`manualUnzoomedKey === pane.key`) or hidden tabs.
+  useEffect(() => {
+    const targetPaneKey = pane.key;
+
+    let droppedFromZoomed = false;
+    if (prevObservedZoomPaneRef.current !== targetPaneKey) {
+      prevObservedZoomPaneRef.current = targetPaneKey;
+      prevObservedZoomedRef.current = isThisPaneZoomed;
+    } else {
+      droppedFromZoomed = prevObservedZoomedRef.current && !isThisPaneZoomed;
+      prevObservedZoomedRef.current = isThisPaneZoomed;
+    }
+
+    const resumeTriggered = lastHandledZoomResumeSeqRef.current !== resumeSeq;
+    if (resumeTriggered) {
+      lastHandledZoomResumeSeqRef.current = resumeSeq;
+    }
+
+    const restoredByPageHide =
+      isAutoZoomEligible && manualUnzoomedKey !== targetPaneKey && isDocumentVisible
+        ? paneZoomController.consumePageHideRestoredZoom(targetWindowKey)
+        : false;
+
+    const decision = evaluateAutoZoomRecovery({
+      now: Date.now(),
+      paneKey: targetPaneKey,
+      isAutoZoomEligible,
+      isThisPaneZoomed,
+      isManuallyUnzoomed: manualUnzoomedKey === targetPaneKey,
+      isDocumentVisible,
+      isWindowBusy: paneZoomController.hasPendingZoomTransition(targetWindowKey),
+      restoredByPageHide,
+      resumeTriggered,
+      droppedFromZoomed,
+      state: zoomRecoveryRef.current,
+    });
+    zoomRecoveryRef.current = decision.nextState;
+
+    if (decision.action === 'none') {
+      return;
+    }
+
+    let cancelled = false;
+    const executeRecovery = () => {
+      if (cancelled || !isMountedRef.current || currentPaneMetaRef.current.key !== targetPaneKey) {
+        return;
+      }
+      if (manualUnzoomedKeyRef.current === targetPaneKey || !isDocumentVisibleRef.current) {
+        return;
+      }
+      if (paneZoomController.hasPendingZoomTransition(targetWindowKey)) {
+        return;
+      }
+      zoomRecoveryRef.current.attempts += 1;
+      zoomRecoveryRef.current.lastAttemptAt = Date.now();
+
+      void paneZoomController
+        .ensureAutoZoom({
+          ownerId: zoomOwnerId,
+          paneKey: targetPaneKey,
+          windowKey: targetWindowKey,
+        })
+        .then((res) => {
+          if (cancelled || !isMountedRef.current || currentPaneMetaRef.current.key !== targetPaneKey) {
+            return;
+          }
+          if (res.status === 'superseded') return;
+          if (res.status === 'zoomed') {
+            zoomRecoveryRef.current.lastZoomConfirmedAt = Date.now();
+          } else if (res.status === 'unzoomed') {
+            zoomRecoveryRef.current.exhausted = true;
+          }
+          setZoomReadyPaneKey(targetPaneKey);
+          setZoomVerifyTick((n) => n + 1);
+        });
+    };
+
+    if (decision.action === 'zoom_now') {
+      executeRecovery();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const timer = window.setTimeout(executeRecovery, decision.delayMs);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    pane.key,
+    targetWindowKey,
+    isAutoZoomEligible,
+    isThisPaneZoomed,
+    manualUnzoomedKey,
+    isDocumentVisible,
+    resumeSeq,
+    zoomVerifyTick,
+    zoomOwnerId,
+  ]);
 
   useEffect(() => {
     if (editingAlias) {
@@ -971,111 +1181,50 @@ export function PaneWorkspace({
   }, [onSetRead, pane.key, pane.unread]);
 
   const handleToggleZoom = useCallback(async () => {
-    const targetWindowKey = `${pane.hostId}::${pane.windowId}`;
+    const winKey = `${pane.hostId}::${pane.windowId}`;
+    const targetPaneKey = pane.key;
     const isCurrentlyZoomedHere = Boolean(pane.windowZoomed && pane.active);
     const nextZoomed = !isCurrentlyZoomedHere;
     setZoomBusy(true);
     try {
       if (!nextZoomed) {
-        manualUnzoomedKeyRef.current = pane.key;
-        setManualUnzoomedKey(pane.key);
-        if (autoZoomedWindowRef.current?.windowKey === targetWindowKey) {
-          autoZoomedWindowRef.current = null;
+        manualUnzoomedKeyRef.current = targetPaneKey;
+        setManualUnzoomedKey(targetPaneKey);
+        try {
+          await paneZoomController.manualUnzoom({
+            ownerId: zoomOwnerId,
+            paneKey: targetPaneKey,
+            windowKey: winKey,
+          });
+        } catch (unzoomErr) {
+          if (isMountedRef.current && currentPaneMetaRef.current.key === targetPaneKey) {
+            if (manualUnzoomedKeyRef.current === targetPaneKey) {
+              manualUnzoomedKeyRef.current = null;
+              setManualUnzoomedKey(null);
+            }
+          }
+          throw unzoomErr;
         }
-        await api.toggleZoomPane(pane.key, false);
       } else {
-        if (manualUnzoomedKeyRef.current === pane.key) {
+        if (manualUnzoomedKeyRef.current === targetPaneKey) {
           manualUnzoomedKeyRef.current = null;
           setManualUnzoomedKey(null);
         }
-        await api.toggleZoomPane(pane.key, true);
-        setZoomReadyPaneKey(pane.key);
-      }
-    } catch (err) {
-      onErrorToast(err instanceof Error ? err.message : t('workspace.toggleZoomFailed'));
-    } finally {
-      setZoomBusy(false);
-    }
-  }, [onErrorToast, pane.active, pane.hostId, pane.key, pane.windowId, pane.windowZoomed, t]);
-
-  const isExternalWindowWidened = widenedExternalPaneKey === pane.key;
-
-  const handleToggleWidenExternalWindow = useCallback(async () => {
-    const targetPaneKey = pane.key;
-    setZoomBusy(true);
-    try {
-      const inFlight = inFlightExternalWidenRef.current.get(targetPaneKey);
-      if (inFlight) {
-        await inFlight;
-      }
-
-      const existing = widenedExternalWindowRef.current;
-      if (existing && existing.paneKey === targetPaneKey) {
-        manualUnwidenedKeyRef.current = targetPaneKey;
-        setManualUnwidenedKey(targetPaneKey);
-        widenedExternalWindowRef.current = null;
-        setWidenedExternalPaneKey(null);
-        const mode =
-          existing.origWindowSize === 'latest' ||
-          existing.origWindowSize === 'largest' ||
-          existing.origWindowSize === 'smallest' ||
-          existing.origWindowSize === 'manual'
-            ? existing.origWindowSize
-            : 'unset';
-        try {
-          await api.resizePaneWindow(targetPaneKey, {
-            cols: existing.origCols,
-            rows: existing.origRows,
-            restoreWindowSize: mode,
-          });
-        } catch (restoreErr) {
-          if (isMountedRef.current && currentPaneMetaRef.current.key === targetPaneKey) {
-            widenedExternalWindowRef.current = existing;
-            setWidenedExternalPaneKey(targetPaneKey);
-            if (manualUnwidenedKeyRef.current === targetPaneKey) {
-              manualUnwidenedKeyRef.current = null;
-              setManualUnwidenedKey(null);
-            }
+        const res = await paneZoomController.manualZoom({
+          ownerId: zoomOwnerId,
+          paneKey: targetPaneKey,
+          windowKey: winKey,
+          trackAutoRestore: readStoredAutoZoomOnOpen(),
+        });
+        if (isMountedRef.current && currentPaneMetaRef.current.key === targetPaneKey) {
+          if (res.zoomed) {
+            zoomRecoveryRef.current.lastZoomConfirmedAt = Date.now();
+            zoomRecoveryRef.current.attempts = 0;
+            zoomRecoveryRef.current.exhausted = false;
           }
-          throw restoreErr;
+          setZoomReadyPaneKey(targetPaneKey);
+          setZoomVerifyTick((n) => n + 1);
         }
-      } else {
-        if (manualUnwidenedKeyRef.current === targetPaneKey) {
-          manualUnwidenedKeyRef.current = null;
-          setManualUnwidenedKey(null);
-        }
-        if (existing) {
-          restoreWidenedExternalWindow(false);
-        }
-        const { cols: targetCols, rows: targetRows } = computeExternalWidenTarget();
-        const manualReq: Promise<void> = api
-          .resizePaneWindow(targetPaneKey, {
-            cols: targetCols,
-            rows: targetRows,
-          })
-          .then((res) => {
-            const record: ExternalWindowRestoreRecord = {
-              paneKey: targetPaneKey,
-              origCols: res.prevWidth,
-              origRows: res.prevHeight,
-              origWindowSize: res.prevWindowSize,
-            };
-            if (!isMountedRef.current || currentPaneMetaRef.current.key !== targetPaneKey) {
-              void restoreExternalWindowRecord(record, false);
-              return;
-            }
-            widenedExternalWindowRef.current = record;
-            setMeasuredSize(null);
-            setWidenedExternalPaneKey(targetPaneKey);
-            setWidenReadyPaneKey(targetPaneKey);
-          })
-          .finally(() => {
-            if (inFlightExternalWidenRef.current.get(targetPaneKey) === manualReq) {
-              inFlightExternalWidenRef.current.delete(targetPaneKey);
-            }
-          });
-        inFlightExternalWidenRef.current.set(targetPaneKey, manualReq);
-        await manualReq;
       }
     } catch (err) {
       onErrorToast(err instanceof Error ? err.message : t('workspace.toggleZoomFailed'));
@@ -1084,14 +1233,61 @@ export function PaneWorkspace({
         setZoomBusy(false);
       }
     }
-  }, [
-    computeExternalWidenTarget,
-    onErrorToast,
-    pane.key,
-    restoreExternalWindowRecord,
-    restoreWidenedExternalWindow,
-    t,
-  ]);
+  }, [onErrorToast, pane.active, pane.hostId, pane.key, pane.windowId, pane.windowZoomed, t, zoomOwnerId]);
+
+  const isExternalWindowWidened = widenedExternalPaneKey === pane.key;
+
+  const handleToggleWidenExternalWindow = useCallback(async () => {
+    const targetPaneKey = pane.key;
+    const currentlyWidened = Boolean(paneZoomController.getWidenedRecord(targetPaneKey));
+    setZoomBusy(true);
+    try {
+      if (currentlyWidened) {
+        manualUnwidenedKeyRef.current = targetPaneKey;
+        setManualUnwidenedKey(targetPaneKey);
+        setWidenedExternalPaneKey(null);
+      } else if (manualUnwidenedKeyRef.current === targetPaneKey) {
+        manualUnwidenedKeyRef.current = null;
+        setManualUnwidenedKey(null);
+      }
+
+      const res = await paneZoomController.manualToggleExternalWiden({
+        ownerId: zoomOwnerId,
+        paneKey: targetPaneKey,
+        computeTarget: computeExternalWidenTarget,
+      });
+
+      if (isMountedRef.current && currentPaneMetaRef.current.key === targetPaneKey) {
+        if (res.widened && res.record) {
+          widenRecoveryRef.current.lastConfirmedAt = Date.now();
+          widenRecoveryRef.current.attempts = 0;
+          setMeasuredSize(null);
+          setWidenedExternalPaneKey(targetPaneKey);
+          setWidenReadyPaneKey(targetPaneKey);
+        } else {
+          setWidenedExternalPaneKey(null);
+        }
+        setWidenVerifyTick((n) => n + 1);
+      }
+    } catch (err) {
+      if (isMountedRef.current && currentPaneMetaRef.current.key === targetPaneKey) {
+        if (currentlyWidened) {
+          setWidenedExternalPaneKey(
+            paneZoomController.getWidenedRecord(targetPaneKey) ? targetPaneKey : null,
+          );
+          if (manualUnwidenedKeyRef.current === targetPaneKey) {
+            manualUnwidenedKeyRef.current = null;
+            setManualUnwidenedKey(null);
+          }
+        }
+      }
+      onErrorToast(err instanceof Error ? err.message : t('workspace.toggleZoomFailed'));
+    } finally {
+      if (isMountedRef.current) {
+        setZoomBusy(false);
+      }
+    }
+  }, [computeExternalWidenTarget, onErrorToast, pane.key, t, zoomOwnerId]);
 
   const defaultDisplayTitle = getPaneDisplayTitle({ ...pane, customAlias: null }, locale).trim();
 
@@ -1166,25 +1362,18 @@ export function PaneWorkspace({
 
   // Suppress intermediate narrow/short layout while auto-zoom or external auto-widen is preparing
   // so we jump straight into the expanded terminal without a visible "small -> stretch wide/tall" flash!
-  const isThisPaneZoomed = Boolean(pane.windowZoomed && pane.active);
-  const autoZoomEnabled = readStoredAutoZoomOnOpen();
-  const willAutoZoom =
-    isTmux &&
-    !isExternalTmuxSocket &&
-    !isMobile &&
-    effectiveMode === 'pane' &&
-    (pane.windowPaneCount ?? 1) > 1 &&
-    autoZoomEnabled &&
-    manualUnzoomedKey !== pane.key;
-  const willAutoWidenExternal =
-    canWidenExternalWindow &&
-    !isMobile &&
-    effectiveMode === 'pane' &&
-    autoZoomEnabled &&
-    manualUnwidenedKey !== pane.key;
-  const isPreparingZoom = willAutoZoom && !isThisPaneZoomed && zoomReadyPaneKey !== pane.key;
+  const willAutoZoom = isAutoZoomEligible && manualUnzoomedKey !== pane.key;
+  const willAutoWidenExternal = isExternalWidenEligible && manualUnwidenedKey !== pane.key;
+  const isPreparingZoom =
+    willAutoZoom &&
+    isDocumentVisible &&
+    zoomReadyPaneKey !== pane.key &&
+    (!isThisPaneZoomed || paneZoomController.hasPendingZoomTransition(targetWindowKey));
   const isPreparingExternalWiden =
-    willAutoWidenExternal && !isExternalWindowWidened && widenReadyPaneKey !== pane.key;
+    willAutoWidenExternal &&
+    isDocumentVisible &&
+    widenReadyPaneKey !== pane.key &&
+    (!isExternalWindowWidened || paneZoomController.hasPendingWidenTransition(pane.key));
   const isPreparingLayout = isPreparingZoom || isPreparingExternalWiden;
   const awaitingExpandedFrame =
     (willAutoZoom ||
@@ -1607,8 +1796,10 @@ export function PaneWorkspace({
                 <button
                   type="button"
                   onClick={() => {
-                    restoreAutoZoomedWindow(false);
-                    restoreWidenedExternalWindow(false);
+                    void paneZoomController.releaseOwner({
+                      ownerId: zoomOwnerId,
+                      keepalive: false,
+                    });
                     onBackToOverview();
                   }}
                   data-back-to-overview="true"
