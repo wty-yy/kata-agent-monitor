@@ -895,6 +895,8 @@ export class MonitorEngine extends EventEmitter {
 
           const native: NativeEnrichmentSignal = {
             conversationTitle: resolveFeishuDisplayTitle({
+              topicTitle: fsess.topicTitle,
+              firstPrompt: fsess.firstPrompt,
               rawTitle: agy?.title,
               latestPrompt: agy?.latestPrompt,
               goalTitle: effectiveGoal?.goalTitle,
