@@ -7,7 +7,6 @@ import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import type {
   AgentKind,
-  ConversationToolStep,
   ConversationTranscriptResponse,
   ConversationTurnItem,
   FeishuGoalItem,
@@ -18,15 +17,16 @@ import type {
   UpdateFeishuSessionRequest,
 } from '@agent-monitor/shared';
 import {
+  AGY_TRANSCRIPT_READ_MAX_BYTES,
   AgyEnricher,
   discoverProfileDbPaths,
   parseAgyTimestamp,
+  parseAgyTranscriptTurns,
   readTailUtf8,
+  resolveAgyTranscriptFile,
 } from './agy-enricher.js';
-import {
-  extractRawUserPromptText,
-  formatToolCallProgress,
-} from './terminal-cleaner.js';
+
+export { parseAgyTranscriptTurns };
 
 export const FEISHU_SESSION_ID = '$feishu-agent';
 export const FEISHU_SESSION_NAME = 'feishu-agent';
@@ -34,7 +34,7 @@ export const FEISHU_WINDOW_ID = '@feishu-agent';
 export const FEISHU_WINDOW_NAME = '飞书对话';
 
 export const MAX_RECENT_FEISHU_SESSIONS = 24;
-const TRANSCRIPT_READ_MAX_BYTES = 2 * 1024 * 1024;
+const TRANSCRIPT_READ_MAX_BYTES = AGY_TRANSCRIPT_READ_MAX_BYTES;
 const PROC_SCAN_CACHE_MS = 1200;
 
 /**
@@ -274,232 +274,6 @@ export function parseFeishuConfigYaml(yamlText: string, baseDir: string): Parsed
     agyBinary,
     accountBinaries,
   };
-}
-
-interface TranscriptToolCall {
-  name?: string;
-  arguments?: unknown;
-  args?: unknown;
-}
-
-interface RawTranscriptLine {
-  step_index?: number;
-  source?: string;
-  type?: string;
-  status?: string;
-  exit_code?: number;
-  created_at?: string;
-  model?: string;
-  thinking?: unknown;
-  thought?: unknown;
-  content?: unknown;
-  tool_calls?: TranscriptToolCall[];
-}
-
-function parseToolCallArgs(tc: TranscriptToolCall): Record<string, unknown> | null {
-  const raw = tc.arguments ?? tc.args;
-  if (!raw) return null;
-  if (typeof raw === 'object' && !Array.isArray(raw)) {
-    return raw as Record<string, unknown>;
-  }
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    if (!trimmed.startsWith('{')) return null;
-    try {
-      const parsed = JSON.parse(trimmed);
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-function summarizeArgsPreview(args: Record<string, unknown> | null): string | null {
-  if (!args) return null;
-  const parts: string[] = [];
-  for (const [k, v] of Object.entries(args)) {
-    if (v === undefined || v === null || v === '') continue;
-    const str = typeof v === 'string' ? v : JSON.stringify(v);
-    if (!str) continue;
-    const compact = str.replace(/\s+/g, ' ').trim();
-    parts.push(`${k}=${compact.length > 90 ? `${compact.slice(0, 89)}…` : compact}`);
-    if (parts.length >= 3) break;
-  }
-  return parts.length > 0 ? parts.join(' · ') : null;
-}
-
-function cleanToolOutputPreview(rawContent: unknown, maxChars = 600): string | null {
-  if (typeof rawContent !== 'string') return null;
-  const cleaned = rawContent
-    .replace(/^Created At:.*\n?/gm, '')
-    .replace(/^Completed At:.*\n?/gm, '')
-    .trim();
-  if (!cleaned) return null;
-  return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned;
-}
-
-/**
- * Parses an `agy` `transcript.jsonl` chunk into structured Antigravity-App-style conversation turns.
- */
-export function parseAgyTranscriptTurns(
-  jsonlText: string,
-  opts?: { maxTurns?: number; isCurrentlyRunning?: boolean }
-): { totalTurns: number; turns: ConversationTurnItem[] } {
-  const maxTurns = opts?.maxTurns ?? 40;
-  const lines = jsonlText.split('\n');
-  const turns: ConversationTurnItem[] = [];
-  let current: ConversationTurnItem | null = null;
-  let pendingToolCursor = 0;
-
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-    let entry: RawTranscriptLine;
-    try {
-      entry = JSON.parse(trimmed) as RawTranscriptLine;
-    } catch {
-      continue;
-    }
-
-    const type = entry.type ?? '';
-    const stepIndex = typeof entry.step_index === 'number' ? entry.step_index : 0;
-    const createdAt = parseAgyTimestamp(entry.created_at);
-
-    if (type === 'USER_INPUT') {
-      const prompt = extractRawUserPromptText(entry.content);
-      if (!prompt) continue;
-
-      if (current) {
-        current.isRunning = false;
-      }
-
-      current = {
-        turnIndex: turns.length,
-        stepIndex,
-        userPrompt: prompt,
-        createdAt,
-        completedAt: null,
-        model: null,
-        thinkingBlocks: [],
-        toolSteps: [],
-        assistantReply: null,
-        isRunning: false,
-      };
-      turns.push(current);
-      pendingToolCursor = 0;
-      continue;
-    }
-
-    if (!current) {
-      // Mid-file tail truncation before first USER_INPUT in buffer -> synthesize continuation turn
-      current = {
-        turnIndex: turns.length,
-        stepIndex,
-        userPrompt: '（更早轮次的后续进展）',
-        createdAt,
-        completedAt: null,
-        model: null,
-        thinkingBlocks: [],
-        toolSteps: [],
-        assistantReply: null,
-        isRunning: false,
-      };
-      turns.push(current);
-      pendingToolCursor = 0;
-    }
-
-    if (type === 'PLANNER_RESPONSE') {
-      if (typeof entry.model === 'string' && entry.model.trim()) {
-        current.model = entry.model.trim();
-      }
-      const thinking =
-        typeof entry.thinking === 'string'
-          ? entry.thinking.trim()
-          : typeof entry.thought === 'string'
-            ? entry.thought.trim()
-            : '';
-      if (thinking) {
-        const clipped = thinking.length > 1600 ? `${thinking.slice(0, 1599)}…` : thinking;
-        current.thinkingBlocks.push(clipped);
-      }
-
-      const calls = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
-      if (calls.length > 0) {
-        for (let idx = 0; idx < calls.length; idx++) {
-          const tc = calls[idx];
-          const name = typeof tc.name === 'string' && tc.name.trim() ? tc.name.trim() : 'tool';
-          const args = parseToolCallArgs(tc);
-          const summary = formatToolCallProgress(name, args) ?? `执行 ${name}`;
-          current.toolSteps.push({
-            id: `${stepIndex}-${idx}`,
-            name,
-            summary,
-            argsPreview: summarizeArgsPreview(args),
-            outputPreview: null,
-            status: entry.status === 'RUNNING' ? 'running' : 'done',
-            exitCode: null,
-            createdAt,
-          });
-        }
-      }
-
-      const content = typeof entry.content === 'string' ? entry.content.trim() : '';
-      if (content) {
-        current.assistantReply = content;
-        current.completedAt = createdAt ?? current.completedAt;
-      }
-      continue;
-    }
-
-    if (type === 'GENERIC') {
-      const outputPreview = cleanToolOutputPreview(entry.content);
-      const exitCode = typeof entry.exit_code === 'number' ? entry.exit_code : null;
-      const status: 'running' | 'done' | 'error' =
-        entry.status === 'RUNNING'
-          ? 'running'
-          : entry.status === 'ERROR' || (exitCode !== null && exitCode !== 0)
-            ? 'error'
-            : 'done';
-
-      if (pendingToolCursor < current.toolSteps.length) {
-        const targetStep = current.toolSteps[pendingToolCursor];
-        pendingToolCursor += 1;
-        targetStep.status = status;
-        targetStep.exitCode = exitCode;
-        if (outputPreview) {
-          targetStep.outputPreview = outputPreview;
-        }
-      } else if (outputPreview) {
-        current.toolSteps.push({
-          id: `${stepIndex}-out`,
-          name: 'output',
-          summary: status === 'error' ? '命令执行出错' : '工具执行结果',
-          outputPreview,
-          status,
-          exitCode,
-          createdAt,
-        });
-      }
-    }
-  }
-
-  if (turns.length > 0 && opts?.isCurrentlyRunning) {
-    const last = turns[turns.length - 1];
-    last.isRunning = true;
-    if (last.toolSteps.length > 0 && !last.assistantReply) {
-      const lastStep = last.toolSteps[last.toolSteps.length - 1];
-      if (!lastStep.outputPreview && lastStep.status === 'done') {
-        lastStep.status = 'running';
-      }
-    }
-  }
-
-  const totalTurns = turns.length;
-  const sliced = totalTurns > maxTurns ? turns.slice(totalTurns - maxTurns) : turns;
-  return { totalTurns, turns: sliced };
 }
 
 interface ChatSessionRow {
@@ -1005,14 +779,9 @@ export class FeishuAgentMonitor {
 
     for (const dbPath of dbPaths) {
       const profileDir = path.dirname(dbPath);
-      const candidate = path.join(
-        profileDir,
-        'brain',
-        conversationId,
-        '.system_generated',
-        'logs',
-        'transcript.jsonl'
-      );
+      const logsDir = path.join(profileDir, 'brain', conversationId, '.system_generated', 'logs');
+      const candidate = resolveAgyTranscriptFile(logsDir);
+      if (!candidate) continue;
       try {
         const stat = fs.statSync(candidate);
         if (stat.mtimeMs > bestMtime) {

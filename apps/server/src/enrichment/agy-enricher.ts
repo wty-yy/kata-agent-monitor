@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import type {
+  ConversationToolStep,
+  ConversationTurnItem,
   GoalProgress,
   GoalStepItem,
   GoalStepStatus,
@@ -12,6 +14,7 @@ import type {
 import {
   buildCompactPreview,
   cleanSingleLineText,
+  extractRawUserPromptText,
   extractRealUserPrompt,
   formatToolCallProgress,
 } from './terminal-cleaner.js';
@@ -20,6 +23,7 @@ export interface AgyEnrichment {
   conversationId: string;
   title: string | null;
   preview: string | null;
+  model: string | null;
   status: string;
   notFullyIdle: boolean;
   stepCount: number;
@@ -59,7 +63,9 @@ interface TranscriptEntry {
   source?: string;
   type?: string;
   status?: string;
+  exit_code?: number;
   created_at?: string;
+  model?: string;
   content?: unknown;
   thinking?: unknown;
   thought?: unknown;
@@ -71,6 +77,7 @@ interface ParsedTranscriptInfo {
   latestPrompt: string | null;
   latestPromptAtMs: number | null;
   hasReplyForLatestPrompt: boolean;
+  model: string | null;
   currentProgress: string | null;
   waitingForUser: boolean;
   promptHint: string | null;
@@ -99,6 +106,8 @@ interface CachedTranscript {
 }
 
 const TAIL_BYTES = 512 * 1024;
+/** Default bounded tail window (3 MB) when reading structured conversation transcripts. */
+export const AGY_TRANSCRIPT_READ_MAX_BYTES = 3 * 1024 * 1024;
 const FRESH_BACKGROUND_WINDOW_MS = 60 * 60 * 1000; // 60 minutes
 
 const WAITING_TOOL_NAMES = new Set([
@@ -158,6 +167,318 @@ export function readTailUtf8(filePath: string, maxBytes: number = TAIL_BYTES): s
   } finally {
     fs.closeSync(fd);
   }
+}
+
+/**
+ * Resolves the best transcript file inside a `.system_generated/logs` directory,
+ * preferring full untruncated `transcript_full.jsonl` with seamless fallback to `transcript.jsonl`.
+ */
+export function resolveAgyTranscriptFile(logsDir: string): string | null {
+  const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+  const compactPath = path.join(logsDir, 'transcript.jsonl');
+
+  let fullStat: fs.Stats | null = null;
+  try {
+    fullStat = fs.statSync(fullPath);
+  } catch {
+    fullStat = null;
+  }
+  if (fullStat && fullStat.isFile() && fullStat.size > 0) {
+    return fullPath;
+  }
+
+  let compactStat: fs.Stats | null = null;
+  try {
+    compactStat = fs.statSync(compactPath);
+  } catch {
+    compactStat = null;
+  }
+  if (compactStat && compactStat.isFile() && compactStat.size > 0) {
+    return compactPath;
+  }
+
+  if (fullStat && fullStat.isFile()) return fullPath;
+  if (compactStat && compactStat.isFile()) return compactPath;
+  return null;
+}
+
+export interface AgyTranscriptTailResult {
+  filePath: string;
+  text: string;
+  fileSize: number;
+  truncatedByBytes: boolean;
+  mtimeMs: number;
+}
+
+/**
+ * Reads a bounded tail window (default 3 MB) of a conversation's transcript,
+ * preferring `transcript_full.jsonl` with seamless fallback to `transcript.jsonl`.
+ */
+export function readAgyTranscriptTail(
+  baseDir: string,
+  conversationId: string,
+  maxBytes: number = AGY_TRANSCRIPT_READ_MAX_BYTES
+): AgyTranscriptTailResult | null {
+  if (!conversationId || conversationId.includes('/') || conversationId.includes('\\') || conversationId.includes('..')) {
+    return null;
+  }
+  const boundedMaxBytes = Math.max(256, Math.min(4 * 1024 * 1024, Math.floor(maxBytes)));
+  const logsDir = path.join(baseDir, 'brain', conversationId, '.system_generated', 'logs');
+  const fullPath = path.join(logsDir, 'transcript_full.jsonl');
+  const compactPath = path.join(logsDir, 'transcript.jsonl');
+
+  const preferred = resolveAgyTranscriptFile(logsDir);
+  if (!preferred) return null;
+
+  const candidates =
+    preferred === fullPath ? [fullPath, compactPath] : [compactPath, fullPath];
+
+  for (const filePath of candidates) {
+    try {
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile()) continue;
+      if (stat.size === 0 && filePath === fullPath && fs.existsSync(compactPath)) {
+        const compactStat = fs.statSync(compactPath);
+        if (compactStat.isFile() && compactStat.size > 0) {
+          continue;
+        }
+      }
+      const text = readTailUtf8(filePath, boundedMaxBytes);
+      return {
+        filePath,
+        text,
+        fileSize: stat.size,
+        truncatedByBytes: stat.size > boundedMaxBytes,
+        mtimeMs: Math.round(stat.mtimeMs),
+      };
+    } catch {
+      // Seamlessly fall back to next candidate
+    }
+  }
+
+  return null;
+}
+
+function summarizeArgsPreview(args: Record<string, unknown> | null): string | null {
+  if (!args) return null;
+  const parts: string[] = [];
+  for (const [k, v] of Object.entries(args)) {
+    if (v === undefined || v === null || v === '') continue;
+    const str = typeof v === 'string' ? v : JSON.stringify(v);
+    if (!str) continue;
+    const compact = str.replace(/\s+/g, ' ').trim();
+    parts.push(`${k}=${compact.length > 90 ? `${compact.slice(0, 89)}…` : compact}`);
+    if (parts.length >= 3) break;
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+function cleanToolOutputPreview(rawContent: unknown, maxChars = 600): string | null {
+  if (typeof rawContent !== 'string') return null;
+  const cleaned = rawContent
+    .replace(/^Created At:.*\n?/gm, '')
+    .replace(/^Completed At:.*\n?/gm, '')
+    .trim();
+  if (!cleaned) return null;
+  return cleaned.length > maxChars ? `${cleaned.slice(0, maxChars - 1)}…` : cleaned;
+}
+
+/**
+ * Parses an Antigravity (`agy` CLI or Antigravity App) `transcript_full.jsonl` / `transcript.jsonl`
+ * chunk into structured conversation turns.
+ *
+ * Handles duplicate consecutive `USER_INPUT` entries sharing the same `step_index` by updating
+ * the pending turn in place instead of emitting a blank duplicate turn.
+ */
+export function parseAgyTranscriptTurns(
+  jsonlText: string,
+  opts?: { maxTurns?: number; isCurrentlyRunning?: boolean }
+): { totalTurns: number; turns: ConversationTurnItem[]; model: string | null } {
+  const maxTurns = opts?.maxTurns ?? 40;
+  const lines = jsonlText.split('\n');
+  const turns: ConversationTurnItem[] = [];
+  let current: ConversationTurnItem | null = null;
+  let currentHasExplicitStepIndex = false;
+  let currentIsSynthetic = false;
+  let pendingToolCursor = 0;
+  let latestModel: string | null = null;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    let entry: TranscriptEntry;
+    try {
+      entry = JSON.parse(trimmed) as TranscriptEntry;
+    } catch {
+      continue;
+    }
+
+    const type = entry.type ?? '';
+    const hasExplicitStepIndex = typeof entry.step_index === 'number';
+    const stepIndex = hasExplicitStepIndex ? entry.step_index! : 0;
+    const createdAt = parseAgyTimestamp(entry.created_at);
+
+    if (type === 'USER_INPUT') {
+      const prompt = extractRawUserPromptText(entry.content);
+      if (!prompt) continue;
+
+      if (
+        current &&
+        !currentIsSynthetic &&
+        hasExplicitStepIndex &&
+        currentHasExplicitStepIndex &&
+        current.stepIndex === stepIndex &&
+        current.toolSteps.length === 0 &&
+        !current.assistantReply
+      ) {
+        // Antigravity App can emit duplicate consecutive USER_INPUT rows with the same step_index;
+        // update the pending turn in place rather than emitting a blank duplicate turn.
+        current.userPrompt = prompt;
+        if (createdAt !== null) {
+          current.createdAt = createdAt;
+        }
+        continue;
+      }
+
+      if (current) {
+        current.isRunning = false;
+      }
+
+      current = {
+        turnIndex: turns.length,
+        stepIndex,
+        userPrompt: prompt,
+        createdAt,
+        completedAt: null,
+        model: null,
+        thinkingBlocks: [],
+        toolSteps: [],
+        assistantReply: null,
+        isRunning: false,
+      };
+      turns.push(current);
+      currentHasExplicitStepIndex = hasExplicitStepIndex;
+      currentIsSynthetic = false;
+      pendingToolCursor = 0;
+      continue;
+    }
+
+    if (type !== 'PLANNER_RESPONSE' && type !== 'GENERIC') {
+      continue;
+    }
+
+    if (!current) {
+      // Mid-file tail truncation before first USER_INPUT in buffer -> synthesize continuation turn
+      current = {
+        turnIndex: turns.length,
+        stepIndex,
+        userPrompt: '（更早轮次的后续进展）',
+        createdAt,
+        completedAt: null,
+        model: null,
+        thinkingBlocks: [],
+        toolSteps: [],
+        assistantReply: null,
+        isRunning: false,
+      };
+      turns.push(current);
+      currentHasExplicitStepIndex = false;
+      currentIsSynthetic = true;
+      pendingToolCursor = 0;
+    }
+
+    if (type === 'PLANNER_RESPONSE') {
+      if (typeof entry.model === 'string' && entry.model.trim()) {
+        const modelName = entry.model.trim();
+        current.model = modelName;
+        latestModel = modelName;
+      }
+      const thinking =
+        typeof entry.thinking === 'string'
+          ? entry.thinking.trim()
+          : typeof entry.thought === 'string'
+            ? entry.thought.trim()
+            : '';
+      if (thinking) {
+        const clipped = thinking.length > 1600 ? `${thinking.slice(0, 1599)}…` : thinking;
+        current.thinkingBlocks.push(clipped);
+      }
+
+      const calls = Array.isArray(entry.tool_calls) ? entry.tool_calls : [];
+      if (calls.length > 0) {
+        for (let idx = 0; idx < calls.length; idx++) {
+          const tc = calls[idx];
+          const name = typeof tc.name === 'string' && tc.name.trim() ? tc.name.trim() : 'tool';
+          const args = parseToolArgs(tc);
+          const summary = formatToolCallProgress(name, args) ?? `执行 ${name}`;
+          const step: ConversationToolStep = {
+            id: `${stepIndex}-${idx}`,
+            name,
+            summary,
+            argsPreview: summarizeArgsPreview(args),
+            outputPreview: null,
+            status: entry.status === 'RUNNING' ? 'running' : 'done',
+            exitCode: null,
+            createdAt,
+          };
+          current.toolSteps.push(step);
+        }
+      }
+
+      const content = extractVisibleAssistantReply(entry);
+      if (content) {
+        current.assistantReply = content;
+        current.completedAt = createdAt ?? current.completedAt;
+      }
+      continue;
+    }
+
+    if (type === 'GENERIC') {
+      const outputPreview = cleanToolOutputPreview(entry.content);
+      const exitCode = typeof entry.exit_code === 'number' ? entry.exit_code : null;
+      const status: 'running' | 'done' | 'error' =
+        entry.status === 'RUNNING'
+          ? 'running'
+          : entry.status === 'ERROR' || (exitCode !== null && exitCode !== 0)
+            ? 'error'
+            : 'done';
+
+      if (pendingToolCursor < current.toolSteps.length) {
+        const targetStep = current.toolSteps[pendingToolCursor];
+        pendingToolCursor += 1;
+        targetStep.status = status;
+        targetStep.exitCode = exitCode;
+        if (outputPreview) {
+          targetStep.outputPreview = outputPreview;
+        }
+      } else if (outputPreview) {
+        current.toolSteps.push({
+          id: `${stepIndex}-out`,
+          name: 'output',
+          summary: status === 'error' ? '命令执行出错' : '工具执行结果',
+          outputPreview,
+          status,
+          exitCode,
+          createdAt,
+        });
+      }
+    }
+  }
+
+  if (turns.length > 0 && opts?.isCurrentlyRunning) {
+    const last = turns[turns.length - 1];
+    last.isRunning = true;
+    if (last.toolSteps.length > 0 && !last.assistantReply) {
+      const lastStep = last.toolSteps[last.toolSteps.length - 1];
+      if (!lastStep.outputPreview && lastStep.status === 'done') {
+        lastStep.status = 'running';
+      }
+    }
+  }
+
+  const totalTurns = turns.length;
+  const sliced = totalTurns > maxTurns ? turns.slice(totalTurns - maxTurns) : turns;
+  return { totalTurns, turns: sliced, model: latestModel };
 }
 
 function parseToolArgs(toolCall: TranscriptToolCall): Record<string, unknown> | null {
@@ -680,6 +1001,7 @@ export class AgyEnricher {
       latestPrompt: null,
       latestPromptAtMs: null,
       hasReplyForLatestPrompt: false,
+      model: null,
       currentProgress: null,
       waitingForUser: false,
       promptHint: null,
@@ -697,11 +1019,7 @@ export class AgyEnricher {
     const fullPath = path.join(logsDir, 'transcript_full.jsonl');
     const compactPath = path.join(logsDir, 'transcript.jsonl');
 
-    const targetPath = fs.existsSync(fullPath)
-      ? fullPath
-      : fs.existsSync(compactPath)
-        ? compactPath
-        : null;
+    const targetPath = resolveAgyTranscriptFile(logsDir);
 
     if (!targetPath) return empty;
 
@@ -823,21 +1141,29 @@ export class AgyEnricher {
         }
       }
 
-      // Walk backwards to find latest assistant entry with visible reply content
+      // Walk backwards to find latest model & latest assistant entry with visible reply content
       let latestReplyIdx = -1;
+      let latestModel: string | null = null;
       for (let i = entries.length - 1; i >= 0; i--) {
         const entry = entries[i];
-        const text = extractVisibleAssistantReply(entry);
-        if (text) {
-          latestReplyIdx = i;
-          const capturedAt = parseAgyTimestamp(entry.created_at) ?? Math.round(stat.mtimeMs);
-          latestReply = {
-            format: 'markdown',
-            preview: buildCompactPreview(text, 3, 240),
-            fullText: text.slice(0, 24_000),
-            capturedAt,
-            promptHint: waitingForUser ? promptHint : null,
-          };
+        if (!latestModel && typeof entry.model === 'string' && entry.model.trim()) {
+          latestModel = entry.model.trim();
+        }
+        if (latestReplyIdx === -1) {
+          const text = extractVisibleAssistantReply(entry);
+          if (text) {
+            latestReplyIdx = i;
+            const capturedAt = parseAgyTimestamp(entry.created_at) ?? Math.round(stat.mtimeMs);
+            latestReply = {
+              format: 'markdown',
+              preview: buildCompactPreview(text, 3, 240),
+              fullText: text.slice(0, 24_000),
+              capturedAt,
+              promptHint: waitingForUser ? promptHint : null,
+            };
+          }
+        }
+        if (latestReplyIdx >= 0 && latestModel) {
           break;
         }
       }
@@ -992,6 +1318,7 @@ export class AgyEnricher {
         latestPrompt,
         latestPromptAtMs,
         hasReplyForLatestPrompt,
+        model: latestModel,
         currentProgress,
         waitingForUser,
         promptHint,
@@ -1276,6 +1603,7 @@ export class AgyEnricher {
         conversationId,
         title,
         preview: summary?.preview?.trim() || null,
+        model: transcript.model,
         status,
         notFullyIdle,
         stepCount: summary?.step_count ?? 0,
