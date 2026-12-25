@@ -880,4 +880,204 @@ describe('ANSI-aware terminal viewport reflow', () => {
       });
     });
   });
+
+  describe('body prose & bullet soft-wrap unwrapping and wide status-footer compaction', () => {
+    function displayWidth(s: string): number {
+      let w = 0;
+      for (const ch of stripAnsi(s)) {
+        w += getCharDisplayWidth(ch.codePointAt(0)!);
+      }
+      return w;
+    }
+
+    it('unwraps exact %291 body prose lines 30-31 (213 -> 174) into 2 continuous visual rows with exact segments and copy-paste', () => {
+      const PANE_W = 213;
+      const WRAP_COLS = 174;
+      const line30 =
+        '  已设好 ~22:54 自动巡检：届时号 1 M1-K2 刚好完训，我会自动拉回 .pt 与完整门禁报告（切换频率、防抖指标、专家分布），同时回报号 2 M0-K3 的 Stage A/B 进度与显存峰值，届时我们决定号 1 是提档 2560 envs';
+      const line31 = '  续训还是先停机省 CU！';
+
+      expect(displayWidth(line30)).toBe(197);
+      expect(displayWidth(line31)).toBe(23);
+
+      const adapted = adaptAnsiLinesToCols([line30, line31], WRAP_COLS, 0, 0, {
+        sourceWidth: PANE_W,
+      });
+
+      // Flows continuously into 2 visual rows (NOT 3!)
+      expect(adapted.lines).toHaveLength(2);
+      const row0 = stripAnsi(adapted.lines[0]);
+      const row1 = stripAnsi(adapted.lines[1]);
+      expect(displayWidth(row0)).toBeLessThanOrEqual(WRAP_COLS);
+      expect(displayWidth(row1)).toBeLessThanOrEqual(WRAP_COLS);
+      expect(row1).toContain('2560 envs 续训还是先停机省 CU！');
+      expect(adapted.visualRowMap[0].softWrapped).toBeUndefined();
+      expect(adapted.visualRowMap[1].softWrapped).toBe(true);
+
+      // Fine-grained segments on visual row 1 map back to both raw line 0 and raw line 1
+      const mapRow1 = adapted.visualRowMap[1];
+      expect(mapRow1.segments?.length).toBe(2);
+      const row1W = displayWidth(row1);
+      // Clicking `续` maps to raw line 1 col 2 (right after its 2-space indent)
+      const xuOffsetFromEnd = displayWidth('续训还是先停机省 CU！');
+      expect(resolveVisualCellToLogical(mapRow1, row1W - xuOffsetFromEnd)).toEqual({
+        logicalLine: 1,
+        logicalCol: 2,
+      });
+      // Clicking `s` in `envs` maps to raw line 0 col 196
+      expect(resolveVisualCellToLogical(mapRow1, row1W - xuOffsetFromEnd - 2)).toEqual({
+        logicalLine: 0,
+        logicalCol: 196,
+      });
+
+      // Selection copy across visual rows 0..1 produces zero spurious newlines
+      const buf = createMockTerminalBuffer(
+        adapted.lines.map((text) => ({ text })),
+        WRAP_COLS,
+      );
+      const copied = extractReflowAwareSelection(
+        buf,
+        { start: { x: 2, y: 0 }, end: { x: row1W, y: 1 } },
+        adapted.visualRowMap,
+      );
+      expect(copied).toBe(`${line30.slice(2)} ${line31.slice(2)}`);
+    });
+
+    it('unwraps 3-line hanging-indent bullets continuously without merging separate bullets or numbered items', () => {
+      const PANE_W = 213;
+      const WRAP_COLS = 174;
+      // Line 0: 212 cols ending with CJK `一` (hard-wrap right at margin)
+      const b0 = `  • 明天上午直接先跑通${'测'.repeat(94)}一`;
+      expect(displayWidth(b0)).toBe(212);
+      // Line 1: 199 cols starting with hanging indent `    次性...` ending with `随后直接在 S600`
+      const b1 = `    次性完整验证，${'验'.repeat(83)}随后直接在 S600`;
+      expect(displayWidth(b1)).toBe(199);
+      // Line 2: word-wrapped continuation `    真机调试窗完成` (first token 14 cols -> 199 + 1 + 14 = 214 > 211)
+      const b2 = '    真机调试窗完成';
+
+      // Flat-indent bullet (`  • ...` + `  ...`) and hanging-indent numbered list (`  1. ...` + `     ...`)
+      const flat0 = `  • 平齐缩进条目${'平'.repeat(96)}一`;
+      expect(displayWidth(flat0)).toBe(210);
+      const flat1 = '  次性平齐续行';
+
+      // Two separate bullets (even when bullet 1 reaches col 212!) MUST NEVER merge
+      const sep1 = `  • 第一条独立要点${'甲'.repeat(97)}`;
+      expect(displayWidth(sep1)).toBe(212);
+      const sep2 = '  • 第二条独立要点不应被合并';
+
+      // Two separate numbered & Chinese-numbered items MUST NEVER merge (while numbered continuation DOES merge)
+      const num1 = `  1. 第一步验证${'乙'.repeat(98)}一`;
+      const num1Cont = '     次性编号续行';
+      const num2 = '  2. 第二步验证独立成行';
+      const cn1 = `  一、总览说明${'丙'.repeat(99)}`;
+      const cn2 = '  二、详细方案独立成行';
+
+      const adapted = adaptAnsiLinesToCols(
+        [b0, b1, b2, flat0, flat1, sep1, sep2, num1, num1Cont, num2, cn1, cn2],
+        WRAP_COLS,
+        0,
+        0,
+        { sourceWidth: PANE_W },
+      );
+
+      // First 3 raw bullet lines (total ~422 cols) re-wrap into 3 continuous visual rows
+      const bulletJoined =
+        stripAnsi(adapted.lines[0]) + stripAnsi(adapted.lines[1]) + stripAnsi(adapted.lines[2]);
+      expect(bulletJoined).toContain('一次性完整验证');
+      expect(bulletJoined).not.toContain('一 次性');
+      expect(bulletJoined).toContain('随后直接在 S600 真机调试窗完成');
+      expect(adapted.visualRowMap[1].softWrapped).toBe(true);
+      expect(adapted.visualRowMap[2].softWrapped).toBe(true);
+
+      // Flat-indent bullet & numbered continuation both unwrapped cleanly without extra spaces
+      const allPlainJoined = adapted.lines.map(stripAnsi).join('\n');
+      expect(allPlainJoined).toContain('一次性平齐续行');
+      expect(allPlainJoined).toContain('一次性编号续行');
+
+      // `sep2`, `num2`, and `cn2` each begin on their own fresh (non-softWrapped) visual row
+      const idxSep2 = adapted.lines.findIndex((l) => stripAnsi(l).includes('• 第二条独立要点'));
+      const idxNum2 = adapted.lines.findIndex((l) => stripAnsi(l).includes('2. 第二步验证'));
+      const idxCn2 = adapted.lines.findIndex((l) => stripAnsi(l).includes('二、详细方案'));
+      expect(idxSep2).toBeGreaterThan(2);
+      expect(stripAnsi(adapted.lines[idxSep2]).startsWith('  • 第二条独立要点')).toBe(true);
+      expect(adapted.visualRowMap[idxSep2].softWrapped).toBeUndefined();
+      expect(stripAnsi(adapted.lines[idxNum2]).startsWith('  2. 第二步验证')).toBe(true);
+      expect(adapted.visualRowMap[idxNum2].softWrapped).toBeUndefined();
+      expect(stripAnsi(adapted.lines[idxCn2]).startsWith('  二、详细方案')).toBe(true);
+      expect(adapted.visualRowMap[idxCn2].softWrapped).toBeUndefined();
+    });
+
+    it('never merges short explicit newlines, TUI status rows, Markdown pipe tables, box tables, diffs, or fenced code blocks', () => {
+      const PANE_W = 213;
+      const WRAP_COLS = 120;
+      const longSuffix = 'a'.repeat(185);
+      const lines = [
+        '  Run /swarm board (default shortcut alt+s) to open the live board.',
+        '',
+        '  单独短段落第一行。',
+        '  单独短段落第二行。',
+        `  ● Swarm(Colab GPU smoke test and MoE plan)  ${longSuffix.slice(0, 165)}`,
+        '  ● Agent(worker: Swarm Worker (moe-architect))  VRAM threshold mapping',
+        `  Thought for 14s ${'x'.repeat(195)}`,
+        '  普通正文不应并入 Thought 行',
+        `  | Track | Description ${' '.repeat(170)} | Status |`,
+        `  | ----- | ----------- ${'-'.repeat(170)} | ------ |`,
+        '  ```ts',
+        `  const veryLongCodeLine = "${'k'.repeat(182)}";`,
+        '  const nextCodeLine = 42;',
+        '  ```',
+        `+const addedDiffLine = "${'d'.repeat(186)}";`,
+        `-const removedDiffLine = "${'r'.repeat(184)}";`,
+        `  ${'中'.repeat(70)}。`,
+        `  ${'文'.repeat(45)}`,
+      ];
+
+      const adapted = adaptAnsiLinesToCols(lines, WRAP_COLS, 0, 0, { sourceWidth: PANE_W });
+      // Every single line above must stay logically separated (ZERO multi-line segments!)
+      expect(adapted.visualRowMap.every((m) => !m.segments)).toBe(true);
+      expect(adapted.lines.some((l) => stripAnsi(l) === '  单独短段落第一行。')).toBe(true);
+      expect(adapted.lines.some((l) => stripAnsi(l) === '  单独短段落第二行。')).toBe(true);
+      expect(adapted.lines.some((l) => stripAnsi(l).includes('const nextCodeLine = 42;'))).toBe(true);
+      expect(adapted.lines.some((l) => stripAnsi(l).startsWith('  普通正文不应并入 Thought 行'))).toBe(true);
+      expect(adapted.lines.some((l) => stripAnsi(l).startsWith('  ● Agent(worker:'))).toBe(true);
+    });
+
+    it('compresses wide right-aligned status footers (213 -> 174 and tight widths) onto 1 single visual row', () => {
+      // 1) Exact %291 footer: `? for shortcuts` + 163 spaces + `Gemini Neon · xhigh · 2 subagent(s)` = 213 cols
+      const footer213 =
+        '\x1b[90m? for shortcuts\x1b[39m' +
+        ' '.repeat(163) +
+        '\x1b[2mGemini Neon · xhigh · 2 subagent(s)\x1b[0m';
+      expect(displayWidth(footer213)).toBe(213);
+
+      const at174 = adaptAnsiLineToCols(footer213, 174);
+      expect(at174.lines).toHaveLength(1);
+      expect(at174.rowOffsets).toEqual([0]);
+      const plain174 = stripAnsi(at174.lines[0]);
+      expect(displayWidth(plain174)).toBe(174);
+      expect(plain174.startsWith('? for shortcuts')).toBe(true);
+      expect(plain174.endsWith('Gemini Neon · xhigh · 2 subagent(s)')).toBe(true);
+
+      // 2) 120-space footer compressed to 100 cols
+      const footer120 = `? for shortcuts${' '.repeat(120)}Gemini Neon · xhigh · 2 subagent(s)`;
+      const at100 = adaptAnsiLineToCols(footer120, 100);
+      expect(at100.lines).toHaveLength(1);
+      expect(displayWidth(at100.lines[0])).toBe(100);
+
+      // 3) Leading-indented + wide-gap footer fits tightly on 1 row when interior + leading spaces suffice
+      const indentedFooter = `  ? for shortcuts${' '.repeat(140)}Gemini Neon · xhigh · 2 subagent(s)`;
+      const at52 = adaptAnsiLineToCols(indentedFooter, 52);
+      expect(at52.lines).toHaveLength(1);
+      expect(stripAnsi(at52.lines[0])).toBe('? for shortcuts  Gemini Neon · xhigh · 2 subagent(s)');
+
+      // 4) Unbordered `│`-separated status footer also compacts onto 1 single row
+      const barFooter =
+        '\x1b[36m-- INSERT --\x1b[0m │ ? for shortcuts' +
+        ' '.repeat(120) +
+        'Gemini Neon · xhigh';
+      const barAt100 = adaptAnsiLineToCols(barFooter, 100);
+      expect(barAt100.lines).toHaveLength(1);
+      expect(displayWidth(barAt100.lines[0])).toBe(100);
+    });
+  });
 });

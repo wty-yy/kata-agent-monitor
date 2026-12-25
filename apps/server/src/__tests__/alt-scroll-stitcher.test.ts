@@ -2809,6 +2809,151 @@ describe('AltScrollStitcher', () => {
       expectZeroResidue(sUnshifted, normal, { viewportRows: H, chromeMode: 'pinned' });
     }
   });
+
+  it('unwraps %291 body prose & bullets, compacts wide status footer, and keeps 8-row Swarm bottomChrome pinned on 35-row desktop viewport', () => {
+    const strip = (s: string) => s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+    const WIDTH = 213;
+    const HEIGHT = 56;
+    const WRAP_COLS = 174;
+    const DIV = `\x1b[90m${'─'.repeat(WIDTH)}\x1b[39m`;
+
+    const line30 =
+      '  已设好 ~22:54 自动巡检：届时号 1 M1-K2 刚好完训，我会自动拉回 .pt 与完整门禁报告（切换频率、防抖指标、专家分布），同时回报号 2 M0-K3 的 Stage A/B 进度与显存峰值，届时我们决定号 1 是提档 2560 envs';
+    const line31 = '  续训还是先停机省 CU！';
+
+    const bullet0 = `  • 明天上午直接先跑通${'测'.repeat(93)}一`;
+    const bullet1 = `    次性完整验证，${'验'.repeat(83)}随后直接在 S600`;
+    const bullet2 = '    真机调试窗完成';
+    const separateBulletA = `  • 第一条独立任务${'甲'.repeat(97)}`;
+    const separateBulletB = '  • 第二条独立任务保持换行';
+
+    const bottomChrome8 = [
+      DIV,
+      '> ',
+      DIV,
+      `  ● Swarm(Colab GPU smoke test and MoE plan)  coordinator: @colab-ops @moe-architect ${'x'.repeat(128)}`,
+      `  ● Agent(worker: Swarm Worker (moe-architect))  VRAM threshold mapping ${'y'.repeat(141)}`,
+      '  ● Agent(worker: Swarm Worker (colab-ops))  Running command · 2h12m52s',
+      DIV,
+      `\x1b[90m? for shortcuts\x1b[39m${' '.repeat(163)}\x1b[2mGemini Neon · xhigh · 2 subagent(s)\x1b[0m`,
+    ];
+
+    const body48: string[] = [
+      ...Array.from({ length: 24 }, (_, k) => `  History filler line ${String(k).padStart(2, '0')}: telemetry snapshot ok`),
+      '  ```bash',
+      `  CUDA_VISIBLE_DEVICES=0 python train.py --exp ${'z'.repeat(162)}`,
+      '  echo "done"',
+      '  ```',
+      `  | Track | Checkpoint ${' '.repeat(170)} | Status |`,
+      `  | ----- | ---------- ${'-'.repeat(170)} | ------ |`,
+      line30, // remote row 30
+      line31, // remote row 31
+      '',
+      bullet0, // remote row 33
+      bullet1, // remote row 34
+      bullet2, // remote row 35
+      separateBulletA, // remote row 36
+      separateBulletB, // remote row 37
+      '',
+      '  Run /swarm board (default shortcut alt+s) to open the live board.',
+      '',
+      '  ● Track 1 M1-K2 & Track 2 M0-K3 running on 2 L4s',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+    ];
+    expect(body48).toHaveLength(48);
+    const frameLines = [...body48, ...bottomChrome8];
+    expect(frameLines).toHaveLength(HEIGHT);
+
+    const stitcher = new AltScrollStitcher();
+    stitcher.ingestFrame({
+      paneKey: 'hongjun::%291',
+      width: WIDTH,
+      height: HEIGHT,
+      lines: frameLines,
+      cursorX: 2,
+      cursorY: 49, // `> ` inside bottomChrome
+      alternateOn: true,
+    });
+
+    // 1) Default `chromeMode: 'auto'` on 35-row desktop viewport stays `'pinned'` with exact viewportRows and 1-row footer!
+    const vpAuto = stitcher.renderViewport({
+      viewportRows: 35,
+      wrapCols: WRAP_COLS,
+    });
+    expect(vpAuto.effectiveChromeMode).toBe('pinned');
+    expect(vpAuto.lines).toHaveLength(35);
+    expect(vpAuto.visualRowMap).toHaveLength(35);
+    expect(vpAuto.cursorInViewport).toBe(true);
+    expect(strip(vpAuto.lines[vpAuto.cursorViewportRow])).toBe('> ');
+    // Entire `? for shortcuts ... Gemini Neon · xhigh · 2 subagent(s)` footer fits on 1 single bottom row!
+    const footerPlain = strip(vpAuto.lines[34]);
+    expect(footerPlain.startsWith('? for shortcuts')).toBe(true);
+    expect(footerPlain.endsWith('Gemini Neon · xhigh · 2 subagent(s)')).toBe(true);
+    expect(footerPlain.length).toBeLessThanOrEqual(WRAP_COLS);
+    // 8 raw bottomChrome rows: 3 dividers + `>` + 2-row Swarm + 2-row Agent1 + 1-row Agent2 + 1-row footer = 10 visual rows
+    expect(vpAuto.bottomChromeRows).toBe(10);
+
+    // 2) Verify `%291` lines 30-31 flowed continuously into 2 visual rows (NOT 3!) with unbroken `2560 envs 续训还是先停机省 CU！`
+    const plainLines = vpAuto.lines.map(strip);
+    const idx30 = plainLines.findIndex((l) => l.includes('已设好 ~22:54 自动巡检'));
+    expect(idx30).toBeGreaterThanOrEqual(0);
+    expect(plainLines[idx30 + 1]).toContain('2560 envs 续训还是先停机省 CU！');
+    expect(vpAuto.visualRowMap[idx30 + 1].softWrapped).toBe(true);
+    // Next row after the 2-row paragraph is the blank separator (proving 2 rows, not 3!)
+    expect(plainLines[idx30 + 2]).toBe('');
+
+    // Verify fine-grained segments translate back to exact remote screen rows 30 & 31
+    const segMap = vpAuto.visualRowMap[idx30 + 1];
+    expect(segMap.segments?.length).toBe(2);
+    expect(segMap.segments?.[0].logicalLine).toBe(30);
+    expect(segMap.segments?.[1].logicalLine).toBe(31);
+    const xuCol = segMap.segments![1].visualStartCol;
+    expect(resolveVisualCellToLogical(segMap, xuCol)).toEqual({
+      logicalLine: 31,
+      logicalCol: 2,
+    });
+
+    // 3) Verify 3-line bullet flowed seamlessly (`一次性` without space, `S600 真机调试窗完成` with space),
+    // while separate bullets A & B stayed distinct!
+    const idxBullet = plainLines.findIndex((l) => l.includes('• 明天上午直接先跑通'));
+    expect(idxBullet).toBeGreaterThan(idx30 + 1);
+    const bulletJoined = plainLines[idxBullet] + plainLines[idxBullet + 1] + plainLines[idxBullet + 2];
+    expect(bulletJoined).toContain('一次性完整验证');
+    expect(bulletJoined).toContain('随后直接在 S600 真机调试窗完成');
+    const idxSepB = plainLines.findIndex((l) => l.includes('• 第二条独立任务保持换行'));
+    expect(idxSepB).toBeGreaterThan(idxBullet + 2);
+    expect(plainLines[idxSepB].startsWith('  • 第二条独立任务保持换行')).toBe(true);
+    expect(vpAuto.visualRowMap[idxSepB].softWrapped).toBeUndefined();
+
+    // 4) Scroll UP into fenced code & pipe table -> verify zero corruption & zoom anchor stability
+    const up = stitcher.scrollByVisualRows(18, {
+      viewportRows: 35,
+      wrapCols: WRAP_COLS,
+    });
+    const upPlain = up.viewport.lines.map(strip);
+    expect(upPlain.some((l) => l === '  echo "done"')).toBe(true);
+    expect(upPlain.some((l) => l.startsWith('  | Track | Checkpoint'))).toBe(true);
+    // Footer stays pinned at row 34 while reading older history
+    expect(upPlain[34]).toContain('? for shortcuts');
+    expect(upPlain[34]).toContain('Gemini Neon · xhigh · 2 subagent(s)');
+
+    // Zooming wrapCols 174 -> 140 -> 174 preserves exact anchor & hits prose cache cleanly
+    const zoomed140 = stitcher.renderViewport({ viewportRows: 35, wrapCols: 140 });
+    expect(zoomed140.effectiveChromeMode).toBe('pinned');
+    expect(zoomed140.lines).toHaveLength(35);
+    expect(strip(zoomed140.lines[34])).toContain('Gemini Neon · xhigh · 2 subagent(s)');
+    const back174 = stitcher.renderViewport({ viewportRows: 35, wrapCols: WRAP_COLS });
+    expect(back174.lines).toEqual(up.viewport.lines);
+
+    // 5) Short viewport (< 18 rows) in `'auto'` mode still flips 10-row bottomChrome to `'inline'`
+    const vpShortAuto = stitcher.renderViewport({ viewportRows: 14, wrapCols: WRAP_COLS });
+    expect(vpShortAuto.effectiveChromeMode).toBe('inline');
+  });
 });
 
 describe('pane-term-delta signed screenShift (-12..+12)', () => {

@@ -1,8 +1,11 @@
 import {
   adaptAnsiLineToCols,
   adaptAnsiLinesToCols,
+  collectBodyProseGroup,
   getCharDisplayWidth,
+  isProseCodeFenceLine,
   locateLogicalCursorInVisualRowMap,
+  reflowJoinedProseGroup,
   type VisualRowMapping,
 } from './terminal-reflow.js';
 
@@ -104,8 +107,9 @@ export interface AltScrollViewportOptions {
    * Chrome layout strategy:
    * - `'pinned'`: pins `topChrome` at top and `bottomChrome` at bottom; scrolls body in middle.
    * - `'inline'`: attaches `topChrome` before body and `bottomChrome` once at tail of body.
-   * - `'auto'` (default): uses `'pinned'` when `bottomChrome` uses <= 30% of `viewportRows`
-   *   and leaves at least 4 body rows; otherwise `'inline'`.
+   * - `'auto'` (default): uses `'pinned'` when `bottomChrome` fits cleanly (<= 45% of `viewportRows`
+   *   with >= 6 body rows on tall desktop viewports `viewportRows >= 18`, or <= 30% with >= 4 body
+   *   rows on shorter viewports); otherwise `'inline'`.
    */
   chromeMode?: AltScrollChromeMode;
   /**
@@ -245,6 +249,14 @@ interface WrappedTableCacheEntry {
   visualRowMap: VisualRowMapping[];
 }
 
+interface WrappedProseGroupCacheEntry {
+  cols: number;
+  sourceWidth: number;
+  raws: string[];
+  lines: string[];
+  visualRowMap: VisualRowMapping[];
+}
+
 interface VisualUnit {
   lineId: number;
   subRow: number;
@@ -252,6 +264,8 @@ interface VisualUnit {
   mapping: VisualRowMapping;
   sourceKind: 'top' | 'body' | 'bottom';
   sourceIdx: number;
+  /** Additional logical `lineId`s merged into this visual row via prose soft-wrap unwrapping. */
+  coveredLineIds?: number[];
 }
 
 interface ShiftAlignmentMatch {
@@ -1726,6 +1740,7 @@ export class AltScrollStitcher {
 
   private readonly singleLineWrapCache = new Map<number, WrappedSingleCacheEntry>();
   private readonly tableBlockWrapCache = new Map<string, WrappedTableCacheEntry>();
+  private readonly proseBlockWrapCache = new Map<string, WrappedProseGroupCacheEntry>();
 
   constructor(options?: AltScrollStitcherOptions) {
     this.maxBodyLines = Math.max(
@@ -1771,6 +1786,7 @@ export class AltScrollStitcher {
     this.unseenOutput = false;
     this.singleLineWrapCache.clear();
     this.tableBlockWrapCache.clear();
+    this.proseBlockWrapCache.clear();
   }
 
   private allocBodyLine(raw: string, norm?: string): AltScrollBodyLine {
@@ -1784,6 +1800,9 @@ export class AltScrollStitcher {
 
   private evictLineCache(id: number): void {
     this.singleLineWrapCache.delete(id);
+    if (this.proseBlockWrapCache.size > 0) {
+      this.proseBlockWrapCache.clear();
+    }
   }
 
   private recordObservedStickyPrompt(norm: string): void {
@@ -2401,6 +2420,7 @@ export class AltScrollStitcher {
     this.prevBottomChromeStart = nextBottomChromeStart;
     this.hasEmpiricalChrome = true;
     this.tableBlockWrapCache.clear();
+    this.proseBlockWrapCache.clear();
     this.updateOverlayStateAfterIngest(nextRegions, prependedLines);
 
     return {
@@ -2561,7 +2581,10 @@ export class AltScrollStitcher {
           this.prevBodyTop = nextBodyTop;
           this.prevBodyBottom = nextBodyBottom;
           this.prevBottomChromeStart = nextBottomChromeStart;
-          if (bodyChanged) this.tableBlockWrapCache.clear();
+          if (bodyChanged) {
+            this.tableBlockWrapCache.clear();
+            this.proseBlockWrapCache.clear();
+          }
           this.updateOverlayStateAfterIngest(nextRegions);
           return {
             outcome: 'scrolled_down',
@@ -2675,7 +2698,10 @@ export class AltScrollStitcher {
         this.prevBodyTop = nextBodyTop;
         this.prevBodyBottom = nextBodyBottom;
         this.prevBottomChromeStart = nextBottomChromeStart;
-        if (bodyChanged) this.tableBlockWrapCache.clear();
+        if (bodyChanged) {
+          this.tableBlockWrapCache.clear();
+          this.proseBlockWrapCache.clear();
+        }
         this.updateOverlayStateAfterIngest(nextRegions);
         const shift = prevStart - bestStart;
         return {
@@ -2988,6 +3014,7 @@ export class AltScrollStitcher {
     this.prevBottomChromeStart = nextBottomChromeStart;
     if (bodyChanged) {
       this.tableBlockWrapCache.clear();
+      this.proseBlockWrapCache.clear();
     }
     this.updateOverlayStateAfterIngest(nextRegions);
 
@@ -3079,6 +3106,25 @@ export class AltScrollStitcher {
     }
 
     const safeCols = Math.max(20, Math.floor(wrapCols));
+    const canUnwrapProse = this.width > safeCols;
+    let proseScanItems: Array<{ raw: string; plain: string }> | null = null;
+    let inCodeFenceAt: boolean[] | null = null;
+    if (canUnwrapProse) {
+      proseScanItems = new Array(total);
+      inCodeFenceAt = new Array(total);
+      let inFence = false;
+      for (let k = 0; k < total; k++) {
+        const plain = this.body[k].norm;
+        proseScanItems[k] = { raw: this.body[k].raw, plain };
+        if (isProseCodeFenceLine(plain)) {
+          inCodeFenceAt[k] = true;
+          inFence = !inFence;
+        } else {
+          inCodeFenceAt[k] = inFence;
+        }
+      }
+    }
+
     let i = 0;
     while (i < total) {
       // Detect contiguous box-drawing table candidate blocks so tables reflow as aligned units
@@ -3127,6 +3173,86 @@ export class AltScrollStitcher {
             });
           }
           i = j;
+          continue;
+        }
+      }
+
+      // Unwrap soft-wrapped body prose paragraphs and bullet/numbered list items when wrapCols < width
+      if (canUnwrapProse && proseScanItems && inCodeFenceAt && !inCodeFenceAt[i]) {
+        const proseGroup = collectBodyProseGroup(
+          proseScanItems,
+          i,
+          this.width,
+          inCodeFenceAt
+        );
+        if (proseGroup.length >= 2) {
+          const groupLines = proseGroup.map((m) => this.body[m.index]);
+          const blockKey = `${safeCols}:${this.width}:${groupLines.map((b) => b.id).join(',')}`;
+          let cachedProse = this.proseBlockWrapCache.get(blockKey);
+          if (
+            !cachedProse ||
+            cachedProse.raws.length !== groupLines.length ||
+            cachedProse.raws.some((r, k) => r !== groupLines[k].raw)
+          ) {
+            const reflowed = reflowJoinedProseGroup(
+              proseGroup.map((m, localIdx) => ({
+                raw: this.body[m.index].raw,
+                logicalLine: localIdx,
+                contStrip: m.contStrip,
+                insertSpace: m.insertSpace,
+              })),
+              safeCols
+            );
+            cachedProse = {
+              cols: safeCols,
+              sourceWidth: this.width,
+              raws: groupLines.map((b) => b.raw),
+              lines: reflowed.lines,
+              visualRowMap: reflowed.visualRowMap,
+            };
+            this.proseBlockWrapCache.set(blockKey, cachedProse);
+          }
+
+          const subRowCounter = new Map<number, number>();
+          for (let r = 0; r < cachedProse.lines.length; r++) {
+            const m = cachedProse.visualRowMap[r] ?? { logicalLine: 0, colOffset: 0 };
+            const localOffset = Math.max(0, Math.min(groupLines.length - 1, m.logicalLine));
+            const localBodyIdx = i + localOffset;
+            const lineObj = this.body[localBodyIdx];
+            const subRow = subRowCounter.get(lineObj.id) ?? 0;
+            subRowCounter.set(lineObj.id, subRow + 1);
+            const translatedSegments = m.segments?.map((seg) => ({
+              ...seg,
+              logicalLine: this.mapBodyIdxToRemoteRow(i + seg.logicalLine),
+            }));
+            let coveredLineIds: number[] | undefined;
+            if (m.segments && m.segments.length > 1) {
+              const idSet = new Set<number>();
+              for (const seg of m.segments) {
+                const segLine = groupLines[seg.logicalLine];
+                if (segLine) idSet.add(segLine.id);
+              }
+              if (idSet.size > 1) {
+                coveredLineIds = [...idSet];
+              }
+            }
+            units.push({
+              lineId: lineObj.id,
+              subRow,
+              text: cachedProse.lines[r],
+              mapping: {
+                logicalLine: this.mapBodyIdxToRemoteRow(localBodyIdx),
+                colOffset: m.colOffset,
+                ...(m.softWrapped ? { softWrapped: true } : {}),
+                ...(translatedSegments ? { segments: translatedSegments } : {}),
+              },
+              sourceKind: 'body',
+              sourceIdx: localBodyIdx,
+              ...(coveredLineIds ? { coveredLineIds } : {}),
+            });
+          }
+
+          i = proseGroup[proseGroup.length - 1].index + 1;
           continue;
         }
       }
@@ -3224,11 +3350,16 @@ export class AltScrollStitcher {
     if (requested === 'pinned') {
       return middleRows >= 4 ? 'pinned' : 'inline';
     }
-    // 'auto': pin chrome on desktop / tall viewports when bottomChrome <= 30% of rows and >= 4 body rows remain
-    if (
-      middleRows >= 4 &&
-      bottomChromeRows <= Math.floor(viewportRows * 0.3)
-    ) {
+    // 'auto': on tall desktop viewports (>= 18 rows), allow expanded bottomChrome (composer +
+    // Swarm/Agent status rows + footer, up to 45% of viewportRows) to stay pinned while requiring
+    // >= 6 body rows so temporary chrome growth never causes jarring pinned -> inline flips.
+    if (viewportRows >= 18) {
+      if (middleRows >= 6 && bottomChromeRows <= Math.floor(viewportRows * 0.45)) {
+        return 'pinned';
+      }
+      return 'inline';
+    }
+    if (middleRows >= 4 && bottomChromeRows <= Math.floor(viewportRows * 0.3)) {
       return 'pinned';
     }
     return 'inline';
@@ -3239,6 +3370,7 @@ export class AltScrollStitcher {
     const { lineId, subRow } = this.anchor;
     let bestIdx = -1;
     let fallbackLineIdx = -1;
+    let coveredFallbackIdx = -1;
     for (let i = 0; i < scrollableUnits.length; i++) {
       const u = scrollableUnits[i];
       if (u.lineId === lineId) {
@@ -3250,9 +3382,13 @@ export class AltScrollStitcher {
         if (u.subRow < subRow) {
           bestIdx = i;
         }
+      } else if (coveredFallbackIdx < 0 && u.coveredLineIds?.includes(lineId)) {
+        coveredFallbackIdx = i;
       }
     }
-    return bestIdx >= 0 ? bestIdx : fallbackLineIdx;
+    if (bestIdx >= 0) return bestIdx;
+    if (fallbackLineIdx >= 0) return fallbackLineIdx;
+    return coveredFallbackIdx;
   }
 
   private resolveTopVisualRow(
@@ -3481,13 +3617,21 @@ export class AltScrollStitcher {
       targetSourceIdx = -1;
     }
 
-    // Fast path for continuously re-wrapped multi-line composer rows carrying fine-grained segments
-    if (targetKind === 'bottom' || targetKind === 'top') {
-      const kindMaps: VisualRowMapping[] = displayUnits.map((u) =>
-        u.sourceKind === targetKind && u.mapping.segments
-          ? u.mapping
-          : { logicalLine: -1, colOffset: 0 }
-      );
+    // Fast path for continuously re-wrapped multi-line composer or body prose rows carrying fine-grained segments
+    if (targetKind === 'bottom' || targetKind === 'top' || targetKind === 'body') {
+      const remoteBodyEnd = this.remoteWindowStart + this.remoteBodyHeight;
+      const kindMaps: VisualRowMapping[] = displayUnits.map((u) => {
+        if (u.sourceKind !== targetKind || !u.mapping.segments) {
+          return { logicalLine: -1, colOffset: 0 };
+        }
+        if (
+          targetKind === 'body' &&
+          (u.sourceIdx < this.remoteWindowStart || u.sourceIdx >= remoteBodyEnd)
+        ) {
+          return { logicalLine: -1, colOffset: 0 };
+        }
+        return u.mapping;
+      });
       const segHit = locateLogicalCursorInVisualRowMap(
         kindMaps,
         this.cursorY,

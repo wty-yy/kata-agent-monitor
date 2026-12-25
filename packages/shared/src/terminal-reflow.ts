@@ -4,6 +4,23 @@ const ANSI_TOKEN_RE =
 const PURE_RULE_RE = /^[\s─━═┄┅┈┉\-_=~•·]+$/;
 const RULE_CHAR_RE = /[─━═┄┅┈┉\-_=~]/g;
 const COMPOSER_PROMPT_PREFIX_RE = /^(\s{0,2}(?:[│┃║|]\s*)?[❯›>➜λ]\s+)/;
+const STATUS_FOOTER_HINT_RE =
+  /(?:--\s*(?:INSERT(?:\s*\([^)]*\))?|NORMAL|VISUAL(?:\s+(?:LINE|BLOCK))?|V-LINE|V-BLOCK|(?:V-)?REPLACE|SELECT|COMMAND)\s*--|^\s*(?:INSERT|NORMAL|VISUAL|REPLACE)\s*[│|]|\?\s+for\s+shortcuts|\besc(?:ape)?\s+(?:to\s+)?(?:interrupt|cancel|close|dismiss|go\s+back|back|exit)\b|(?:↑\/↓|▲\/▼)\s+(?:scroll|navigate|move|select)\b|shift\+tab\s+to\s+cycle|ctrl\+[a-z]\s+to\b)/i;
+
+const BODY_CODE_FENCE_RE = /^\s*(?:```|~~~)/;
+const BODY_TABLE_CANDIDATE_RE = /[│┃║┌┬┐├┼┤└┴┘╭╮╰╯╔╦╗╠╬╣╚╩╝]/;
+const BODY_PIPE_TABLE_RE = /^\s*(?:\|.*\|.*|:?-{2,}:?\s*\|)/;
+const BODY_DIFF_OR_PROMPT_RE =
+  /^(?:\s*(?:[❯›>➜λ]\s|[❯›>➜λ]$|\$\s|@@\s|diff --git |index [0-9a-f]{4,}\.\.[0-9a-f]{4,}|#{1,6}\s|\+|-(?!\s)|\d+\s+[+-](?:\s|$))|(?:\+\+\+|---)(?:\s|$)|-)/;
+const BODY_TUI_STATUS_RE =
+  /^\s*(?:[●○✓✗✕✖✔▸▾►▼▶◁▷◆◇■□▪▫★☆⏳⚡🔧🔍📋📌📎⎿└├╰┃│║]|…\s*\d+\s+more\s+actions?\b|Thought for\b|Run \/swarm board\b|\(\d+[–-]\d+\s+of\s+\d+\s+lines\)|[↓↑▼▲]\s*\d+\s+lines?\b)/i;
+const BODY_LIST_ITEM_MARKER_RE =
+  /^(?:(?:[•◦‣⁃]|[-*])\s+(?:\[[ xX]\]\s+)?|\d{1,3}[.)]\s+|\d{1,3}、|\(\d{1,3}\)\s+|（\d{1,3}）\s*|[一二三四五六七八九十百]+、|\[[ xX]\]\s+)/;
+const BODY_STRUCTURED_RECORD_CASE_RE =
+  /^(?:\d{4}[-/]\d{2}[-/]\d{2}[T ]\d{2}:\d{2}|\d{2}:\d{2}:\d{2}|\[[A-Za-z0-9_.:\/-]{1,24}\]\s|[A-Za-z0-9_./-]+:\d+(?::\d+)?:|(?:[A-Z]{2,}[A-Za-z0-9_-]*|[A-Za-z][A-Za-z0-9_-]*\d+):\s)/;
+const BODY_STRUCTURED_RECORD_ICASE_RE =
+  /^(?:Line|Row|Item|Step|Task|Case|Test|Phase|Stage|Epoch|Iter)\s+#?\d+[:.)]\s/i;
+const BODY_RIGHT_SCROLLBAR_RE = /\s{2,}[█▓▒░▎▍▌▋▊▉▐╽╿╷╵]+$/;
 
 const TABLE_RULE_CHARS_RE = /^[\s─━═┌┬┐├┼┤└┴┘╭╮╰╯╔╦╗╠╬╣╚╩╝]+$/;
 const TABLE_JUNCTION_RE = /[┼┬┴╬╦╩]/;
@@ -311,6 +328,10 @@ export function inferTerminalCursorStyle(screenLines: string[]): TerminalCursorS
  * so single-line status bars stay cleanly on 1 line at `targetCols` instead of wrapping
  * onto a ragged 2nd line with a blank row above.
  */
+function isCompactSpaceChar(raw: string): boolean {
+  return raw === ' ' || raw === '\u00a0';
+}
+
 function tryCompactWideSpaces(tokens: AnsiToken[], totalWidth: number, targetCols: number): string | null {
   const excess = totalWidth - targetCols;
   if (excess <= 0) return null;
@@ -319,7 +340,7 @@ function tryCompactWideSpaces(tokens: AnsiToken[], totalWidth: number, targetCol
   const leadingSpaceIndices: number[] = [];
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
-    if (t.kind === 'char' && t.raw === ' ') {
+    if (t.kind === 'char' && isCompactSpaceChar(t.raw)) {
       leadingSpaceIndices.push(i);
     } else if (t.kind === 'char') {
       firstNonSpace = i;
@@ -336,7 +357,7 @@ function tryCompactWideSpaces(tokens: AnsiToken[], totalWidth: number, targetCol
 
   for (let i = firstNonSpace; i < tokens.length; i++) {
     const t = tokens[i];
-    if (t.kind === 'char' && t.raw === ' ') {
+    if (t.kind === 'char' && isCompactSpaceChar(t.raw)) {
       curIndices.push(i);
     } else if (t.kind === 'char') {
       if (curIndices.length >= 6) {
@@ -348,8 +369,12 @@ function tryCompactWideSpaces(tokens: AnsiToken[], totalWidth: number, targetCol
 
   const MIN_GAP = 2;
   let maxInteriorReducible = 0;
+  let hasWideAlignmentGap = false;
   for (const r of runs) {
     maxInteriorReducible += Math.max(0, r.spaceIndices.length - MIN_GAP);
+    if (r.spaceIndices.length >= 10) {
+      hasWideAlignmentGap = true;
+    }
   }
 
   // 1) Prefer compressing wide interior gaps first (preserves any small intentional left indent)
@@ -378,7 +403,40 @@ function tryCompactWideSpaces(tokens: AnsiToken[], totalWidth: number, targetCol
     }
   }
 
-  // 2) Right-aligned single-line status bar with large leading padding (no left text, e.g. agy NORMAL/typing footer)
+  // 2) Combined interior wide alignment gap (>= 10 spaces) + leading indent reduction so tight
+  // left+right status footers (e.g. `  ? for shortcuts <120 spaces> Gemini Neon · xhigh`) stay on 1 row
+  if (
+    hasWideAlignmentGap &&
+    leadingSpaceIndices.length > 0 &&
+    maxInteriorReducible + leadingSpaceIndices.length >= excess
+  ) {
+    const dropSet = new Set<number>();
+    let remaining = excess;
+    const sorted = [...runs].sort((a, b) => b.spaceIndices.length - a.spaceIndices.length);
+    for (const run of sorted) {
+      if (remaining <= 0) break;
+      const canDrop = Math.min(remaining, Math.max(0, run.spaceIndices.length - MIN_GAP));
+      for (let k = 0; k < canDrop; k++) {
+        dropSet.add(run.spaceIndices[run.spaceIndices.length - 1 - k]);
+      }
+      remaining -= canDrop;
+    }
+    for (let k = 0; k < leadingSpaceIndices.length && remaining > 0; k++) {
+      dropSet.add(leadingSpaceIndices[k]);
+      remaining -= 1;
+    }
+    if (remaining === 0) {
+      let out = '';
+      for (let i = 0; i < tokens.length; i++) {
+        if (!dropSet.has(i)) {
+          out += tokens[i].raw;
+        }
+      }
+      return out;
+    }
+  }
+
+  // 3) Right-aligned single-line status bar with large leading padding (no left text, e.g. agy NORMAL/typing footer)
   if (leadingSpaceIndices.length >= 12 && leadingSpaceIndices.length >= excess) {
     const dropSet = new Set<number>();
     for (let k = 0; k < excess; k++) {
@@ -1605,69 +1663,7 @@ function reflowComposerInputBlock(
       continue;
     }
 
-    // Build continuous provenance-tagged token stream across the soft-wrapped paragraph
-    const provTokens: ProvenanceToken[] = [];
-    let emittedSgr = '';
-    for (let g = 0; g < group.length; g++) {
-      const { meta, contStrip, insertSpace } = group[g];
-      if (g > 0 && insertSpace) {
-        const prevMeta = group[g - 1].meta;
-        provTokens.push({
-          kind: 'char',
-          raw: ' ',
-          width: 1,
-          logicalLine: prevMeta.logicalLine,
-          logicalCol: prevMeta.trimmedWidth,
-        });
-      }
-
-      let logicalCol = 0;
-      let skippedSpaces = 0;
-      let leadingSgrOnLine = '';
-      let startedContent = g === 0;
-
-      for (const tok of meta.trimmed) {
-        if (!startedContent) {
-          if (tok.kind === 'esc') {
-            leadingSgrOnLine = updateSgrState(leadingSgrOnLine, tok.raw);
-            continue;
-          }
-          if (tok.raw === ' ' && skippedSpaces < contStrip) {
-            skippedSpaces += tok.width;
-            logicalCol += tok.width;
-            continue;
-          }
-          // Transition into continuation line content with clean SGR sync
-          startedContent = true;
-          if (leadingSgrOnLine !== emittedSgr) {
-            if (emittedSgr) {
-              provTokens.push({ kind: 'esc', raw: '\x1b[0m' });
-              emittedSgr = '';
-            }
-            if (leadingSgrOnLine) {
-              provTokens.push({ kind: 'esc', raw: leadingSgrOnLine });
-              emittedSgr = leadingSgrOnLine;
-            }
-          }
-        }
-
-        if (tok.kind === 'esc') {
-          provTokens.push({ kind: 'esc', raw: tok.raw });
-          emittedSgr = updateSgrState(emittedSgr, tok.raw);
-        } else {
-          provTokens.push({
-            kind: 'char',
-            raw: tok.raw,
-            width: tok.width,
-            logicalLine: meta.logicalLine,
-            logicalCol,
-          });
-          logicalCol += tok.width;
-        }
-      }
-    }
-
-    const wrapped = wrapProvenanceTokensToVisualRows(provTokens, targetCols, group[0].meta.logicalLine);
+    const wrapped = reflowProvenanceLineGroup(group, targetCols);
     for (let r = 0; r < wrapped.lines.length; r++) {
       outLines.push(wrapped.lines[r]);
       outMap.push(wrapped.visualRowMap[r]);
@@ -1676,6 +1672,358 @@ function reflowComposerInputBlock(
   }
 
   return { lines: outLines, visualRowMap: outMap };
+}
+
+function reflowProvenanceLineGroup(
+  group: ReadonlyArray<{ meta: ComposerLineMeta; contStrip: number; insertSpace: boolean }>,
+  targetCols: number,
+): { lines: string[]; visualRowMap: VisualRowMapping[] } {
+  const provTokens: ProvenanceToken[] = [];
+  let emittedSgr = '';
+  for (let g = 0; g < group.length; g++) {
+    const { meta, contStrip, insertSpace } = group[g];
+    if (g > 0 && insertSpace) {
+      const prevMeta = group[g - 1].meta;
+      provTokens.push({
+        kind: 'char',
+        raw: ' ',
+        width: 1,
+        logicalLine: prevMeta.logicalLine,
+        logicalCol: prevMeta.trimmedWidth,
+      });
+    }
+
+    let logicalCol = 0;
+    let skippedSpaces = 0;
+    let leadingSgrOnLine = '';
+    let startedContent = g === 0;
+
+    for (const tok of meta.trimmed) {
+      if (!startedContent) {
+        if (tok.kind === 'esc') {
+          leadingSgrOnLine = updateSgrState(leadingSgrOnLine, tok.raw);
+          continue;
+        }
+        if (tok.raw === ' ' && skippedSpaces < contStrip) {
+          skippedSpaces += tok.width;
+          logicalCol += tok.width;
+          continue;
+        }
+        // Transition into continuation line content with clean SGR sync
+        startedContent = true;
+        if (leadingSgrOnLine !== emittedSgr) {
+          if (emittedSgr) {
+            provTokens.push({ kind: 'esc', raw: '\x1b[0m' });
+            emittedSgr = '';
+          }
+          if (leadingSgrOnLine) {
+            provTokens.push({ kind: 'esc', raw: leadingSgrOnLine });
+            emittedSgr = leadingSgrOnLine;
+          }
+        }
+      }
+
+      if (tok.kind === 'esc') {
+        provTokens.push({ kind: 'esc', raw: tok.raw });
+        emittedSgr = updateSgrState(emittedSgr, tok.raw);
+      } else {
+        provTokens.push({
+          kind: 'char',
+          raw: tok.raw,
+          width: tok.width,
+          logicalLine: meta.logicalLine,
+          logicalCol,
+        });
+        logicalCol += tok.width;
+      }
+    }
+  }
+
+  return wrapProvenanceTokensToVisualRows(provTokens, targetCols, group[0].meta.logicalLine);
+}
+
+// ---------- Body Prose & Bullet Soft-Wrap Unwrapping ----------
+
+export interface BodyProseGroupMember {
+  index: number;
+  contStrip: number;
+  insertSpace: boolean;
+}
+
+export function isProseCodeFenceLine(plain: string): boolean {
+  return BODY_CODE_FENCE_RE.test(plain);
+}
+
+function measureLeadingSpaces(plain: string): number {
+  let count = 0;
+  for (let i = 0; i < plain.length; i++) {
+    if (plain[i] === ' ') {
+      count += 1;
+    } else {
+      break;
+    }
+  }
+  return count;
+}
+
+function getLastVisibleChar(plain: string): string {
+  let lastCh = '';
+  for (const ch of plain) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (getCharDisplayWidth(cp) > 0) {
+      lastCh = ch;
+    }
+  }
+  return lastCh;
+}
+
+function measureFirstWhitespaceToken(plain: string): {
+  width: number;
+  firstChar: string;
+  firstCharWidth: number;
+  allAscii: boolean;
+} {
+  let width = 0;
+  let firstChar = '';
+  let firstCharWidth = 0;
+  let allAscii = true;
+  for (const ch of plain) {
+    if (ch === ' ' || ch === '\t') break;
+    const cp = ch.codePointAt(0) ?? 0;
+    const w = getCharDisplayWidth(cp);
+    if (w === 0) continue;
+    if (!firstChar) {
+      firstChar = ch;
+      firstCharWidth = w;
+    }
+    if (cp > 0x7f || w > 1) {
+      allAscii = false;
+    }
+    width += w;
+  }
+  return { width, firstChar, firstCharWidth, allAscii };
+}
+
+function hasSingleTrailingSpaceRaw(raw: string): boolean {
+  const plain = raw.replace(ANSI_TOKEN_RE, '').replace(/\r/g, '');
+  const trimmed = plain.trimEnd();
+  return trimmed.length > 0 && plain.length === trimmed.length + 1 && plain.endsWith(' ');
+}
+
+function isBodyProseExcludedPlain(plain: string, trimmedWidth: number): boolean {
+  if (trimmedWidth === 0) return true;
+  if (PURE_RULE_RE.test(plain) && (plain.match(RULE_CHAR_RE)?.length ?? 0) >= 4) return true;
+  if (BODY_TABLE_CANDIDATE_RE.test(plain)) return true;
+  if (BODY_PIPE_TABLE_RE.test(plain)) return true;
+  if (BODY_CODE_FENCE_RE.test(plain)) return true;
+  if (BODY_DIFF_OR_PROMPT_RE.test(plain)) return true;
+  if (BODY_TUI_STATUS_RE.test(plain)) return true;
+  if (STATUS_FOOTER_HINT_RE.test(plain)) return true;
+  if (BODY_RIGHT_SCROLLBAR_RE.test(plain)) return true;
+  return false;
+}
+
+function matchBodyListItemMarkerWidth(contentAfterIndent: string): number {
+  const m = BODY_LIST_ITEM_MARKER_RE.exec(contentAfterIndent);
+  return m ? measurePlainWidth(m[0]) : 0;
+}
+
+/**
+ * Identifies a contiguous soft-wrapped transcript body prose or bullet/numbered list paragraph
+ * starting at `startIdx` when the remote pane width `sourceWidth` exceeds the client wrap width.
+ *
+ * Strictly excludes blanks, dividers, tables, code fences/blocks, diffs, prompts, headings,
+ * TUI status/action rows, structured log/key-value rows, and deliberate short hard newlines.
+ */
+export function collectBodyProseGroup(
+  items: readonly { raw: string; plain: string }[],
+  startIdx: number,
+  sourceWidth: number,
+  inCodeFenceAt?: readonly boolean[],
+): BodyProseGroupMember[] {
+  const single: BodyProseGroupMember[] = [{ index: startIdx, contStrip: 0, insertSpace: false }];
+  const first = items[startIdx];
+  if (!first || sourceWidth < 20 || inCodeFenceAt?.[startIdx]) {
+    return single;
+  }
+
+  const firstWidth = measurePlainWidth(first.plain);
+  if (isBodyProseExcludedPlain(first.plain, firstWidth) || first.plain.endsWith('\\')) {
+    return single;
+  }
+
+  const firstLead = measureLeadingSpaces(first.plain);
+  const firstAfterIndent = first.plain.slice(firstLead);
+  const firstMarkerWidth = matchBodyListItemMarkerWidth(firstAfterIndent);
+  const isListStarter = firstMarkerWidth > 0;
+
+  // Plain non-bullet lines deeply indented (>= 6 spaces) are indented code/commands, not body prose
+  if (!isListStarter && firstLead >= 6) {
+    return single;
+  }
+
+  // Fast O(1) bailout when line 0 is too short to have reached or word-wrapped at the remote margin
+  const firstContentStart = firstLead + firstMarkerWidth;
+  const marginSlack = sourceWidth >= 40 ? 4 : 2;
+  const minPossibleStartWidth = Math.min(
+    sourceWidth - marginSlack,
+    Math.max(firstContentStart + 8, Math.floor(sourceWidth * 0.35)),
+  );
+  if (firstWidth < minPossibleStartWidth) {
+    return single;
+  }
+
+  const hangingIndent = isListStarter ? firstLead + firstMarkerWidth : firstLead;
+  let establishedContIndent: number | null = isListStarter ? null : firstLead;
+
+  const group: BodyProseGroupMember[] = [{ index: startIdx, contStrip: 0, insertSpace: false }];
+  let curIdx = startIdx;
+  let curPlain = first.plain;
+  let curWidth = firstWidth;
+  let curRaw = first.raw;
+
+  while (curIdx + 1 < items.length) {
+    const nextIdx = curIdx + 1;
+    if (inCodeFenceAt?.[nextIdx]) break;
+    if (curPlain.endsWith('\\')) break;
+
+    const next = items[nextIdx];
+    const nextWidth = measurePlainWidth(next.plain);
+    if (isBodyProseExcludedPlain(next.plain, nextWidth)) break;
+
+    const nextLead = measureLeadingSpaces(next.plain);
+    const nextAfterIndent = next.plain.slice(nextLead);
+    if (nextAfterIndent.length === 0) break;
+
+    // Never merge a new list item, heading, or structured log/record row into the preceding line
+    if (
+      matchBodyListItemMarkerWidth(nextAfterIndent) > 0 ||
+      BODY_STRUCTURED_RECORD_CASE_RE.test(nextAfterIndent) ||
+      BODY_STRUCTURED_RECORD_ICASE_RE.test(nextAfterIndent)
+    ) {
+      break;
+    }
+
+    // Leading whitespace indent must match line i's continuation indent
+    if (establishedContIndent !== null) {
+      if (nextLead !== establishedContIndent) break;
+    } else {
+      const validHanging =
+        nextLead === hangingIndent ||
+        nextLead === firstLead ||
+        (firstMarkerWidth >= 3 && (nextLead === firstLead + 2 || nextLead === hangingIndent - 1));
+      if (!validHanging) break;
+    }
+
+    const contStrip = nextLead;
+    const isNearRightMargin = curWidth >= sourceWidth - marginSlack;
+    const curHasSingleTrailingSpace = hasSingleTrailingSpaceRaw(curRaw);
+
+    const lastChar = getLastVisibleChar(curPlain);
+    const lastCharWidth = lastChar ? getCharDisplayWidth(lastChar.codePointAt(0) ?? 0) : 0;
+    const firstTok = measureFirstWhitespaceToken(nextAfterIndent);
+    if (firstTok.width === 0) break;
+
+    const curContentStart =
+      curIdx === startIdx ? firstContentStart : (establishedContIndent ?? firstLead);
+    const minFillForWordWrap = Math.max(
+      curContentStart + 8,
+      Math.floor(sourceWidth * (firstTok.allAscii ? 0.35 : 0.45)),
+    );
+    const isCjkToCjk = lastCharWidth === 2 && firstTok.firstCharWidth === 2;
+    const endsWithCjkSentencePunct = /[。！？：；]$/.test(curPlain);
+
+    const canWordWrap =
+      !isNearRightMargin &&
+      firstTok.width >= 2 &&
+      curWidth >= minFillForWordWrap &&
+      curWidth + 1 + firstTok.width > sourceWidth - 2 &&
+      (!isCjkToCjk ||
+        curHasSingleTrailingSpace ||
+        (!endsWithCjkSentencePunct &&
+          firstTok.width <= 24 &&
+          curWidth >= sourceWidth - 24));
+
+    if (!isNearRightMargin && !canWordWrap) break;
+
+    let insertSpace = false;
+    if (curHasSingleTrailingSpace) {
+      insertSpace = true;
+    } else if (isCjkToCjk) {
+      // Zero extra space between CJK-end and CJK-start (e.g. `一` + `次性` -> `一次性`),
+      // unless this was an explicit space-delimited word-wrap before the right margin.
+      insertSpace = canWordWrap && !isNearRightMargin;
+    } else if (canWordWrap) {
+      // Word-wrap across ASCII/CJK or English word boundary (e.g. `2560 envs` + `续训`, `S600` + `真机`)
+      insertSpace = true;
+    } else {
+      // Reached remote right margin with at least one width-1 boundary
+      const firstCh = firstTok.firstChar;
+      const glueBoundary =
+        /[/\\_\-(（\[【「"'`]$/.test(lastChar) ||
+        /^[/\\_\-.,;:!?）)\]】」"'`、，。：；]/.test(firstCh);
+      if (!glueBoundary) {
+        if (lastCharWidth === 1 && firstTok.firstCharWidth === 2) {
+          if (/[A-Za-z0-9)%]$/.test(lastChar)) {
+            insertSpace = true;
+          }
+        } else if (lastCharWidth === 2 && firstTok.firstCharWidth === 1) {
+          if (
+            !/[，。：；、！？（）【】《》「」『』—…]$/.test(lastChar) &&
+            /[A-Za-z0-9.~]/.test(firstCh)
+          ) {
+            insertSpace = true;
+          }
+        } else if (lastCharWidth === 1 && firstTok.firstCharWidth === 1) {
+          const curBodyText = curPlain.slice(curContentStart);
+          if (curWidth < sourceWidth) {
+            insertSpace = true;
+          } else {
+            const lastSpaceIdx = curBodyText.lastIndexOf(' ');
+            if (lastSpaceIdx >= 0) {
+              const tailToken = curBodyText.slice(lastSpaceIdx + 1);
+              if (
+                tailToken.length > 0 &&
+                !tailToken.includes('/') &&
+                !tailToken.includes('\\') &&
+                measurePlainWidth(tailToken) < Math.floor(sourceWidth * 0.5)
+              ) {
+                insertSpace = true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (establishedContIndent === null) {
+      establishedContIndent = nextLead;
+    }
+    group.push({ index: nextIdx, contStrip, insertSpace });
+
+    curIdx = nextIdx;
+    curPlain = next.plain;
+    curWidth = nextWidth;
+    curRaw = next.raw;
+  }
+
+  return group;
+}
+
+/**
+ * Joins a collected soft-wrapped body prose/bullet group into a single provenance-tagged ANSI
+ * stream and re-wraps continuously to `targetCols` with `softWrapped: true` and exact `segments`.
+ */
+export function reflowJoinedProseGroup(
+  entries: ReadonlyArray<{ raw: string; logicalLine: number; contStrip: number; insertSpace: boolean }>,
+  targetCols: number,
+): { lines: string[]; visualRowMap: VisualRowMapping[] } {
+  const analyzed = entries.map((e) => ({
+    meta: analyzeComposerLine(e.raw, e.logicalLine),
+    contStrip: e.contStrip,
+    insertSpace: e.insertSpace,
+  }));
+  return reflowProvenanceLineGroup(analyzed, targetCols);
 }
 
 /**
@@ -1796,8 +2144,19 @@ export function adaptAnsiLineToCols(
 
   // Right-aligned single-line status/footer chrome with wide interior gap -> compress gap to fit 1 line,
   // or split cleanly on narrow viewports so alignment padding never produces blank spacer lines.
-  // Never run on lines containing table `│` bars (those are handled by full-block table reflow).
-  if (!plain.includes('│') && !plain.includes('┃') && !plain.includes('║')) {
+  // Never run on box-drawing table rows (those are handled by full-block table reflow); only allow
+  // lines containing `│`/`┃`/`║` when they are unbordered status-footer bars (e.g. `INSERT │ ? for shortcuts ...`).
+  const hasVBar = plain.includes('│') || plain.includes('┃') || plain.includes('║');
+  const trimmedPlain = plain.trim();
+  const firstPlainCh = trimmedPlain[0] ?? '';
+  const lastPlainCh = trimmedPlain[trimmedPlain.length - 1] ?? '';
+  const isUnborderedStatusFooter =
+    STATUS_FOOTER_HINT_RE.test(plain) &&
+    !TABLE_VBAR_SET.has(firstPlainCh) &&
+    !TABLE_VBAR_SET.has(lastPlainCh) &&
+    !TABLE_LEFT_BORDER_SET.has(firstPlainCh) &&
+    !TABLE_RIGHT_BORDER_SET.has(lastPlainCh);
+  if (!hasVBar || isUnborderedStatusFooter) {
     const compacted = tryCompactWideSpaces(trimmed, trimmedWidth, safeCols);
     if (compacted !== null) {
       return { text: compacted, lines: [compacted], rowOffsets: [0] };
@@ -1851,6 +2210,37 @@ export function adaptAnsiLinesToCols(
   const parsedTableRows: Array<ParsedTableRow | null> = lines.map((line, idx) =>
     parseTableRow(line, idx),
   );
+
+  // Resolve remote sourceWidth for body prose soft-wrap unwrapping (explicit option or full-width dividers)
+  let proseSourceWidth: number | null = explicitSourceWidth;
+  if (proseSourceWidth === null) {
+    let maxDivW = 0;
+    for (let k = 0; k < lines.length; k++) {
+      const divW = detectComposerDividerWidth(lines[k]);
+      if (divW > maxDivW) maxDivW = divW;
+    }
+    if (maxDivW > safeCols) {
+      proseSourceWidth = maxDivW;
+    }
+  }
+  const canUnwrapBodyProse = proseSourceWidth !== null && proseSourceWidth > safeCols;
+  let proseScanItems: Array<{ raw: string; plain: string }> | null = null;
+  let inCodeFenceAt: boolean[] | null = null;
+  if (canUnwrapBodyProse) {
+    proseScanItems = new Array(lines.length);
+    inCodeFenceAt = new Array(lines.length);
+    let inFence = false;
+    for (let k = 0; k < lines.length; k++) {
+      const plain = lines[k].replace(ANSI_TOKEN_RE, '').replace(/\r/g, '').trimEnd();
+      proseScanItems[k] = { raw: lines[k], plain };
+      if (isProseCodeFenceLine(plain)) {
+        inCodeFenceAt[k] = true;
+        inFence = !inFence;
+      } else {
+        inCodeFenceAt[k] = inFence;
+      }
+    }
+  }
 
   let i = 0;
   while (i < lines.length) {
@@ -1980,6 +2370,49 @@ export function adaptAnsiLinesToCols(
 
       i = composerBlock.inputEnd + 1;
       continue;
+    }
+
+    // Unwrap soft-wrapped body prose paragraphs and bullet/numbered list items when sourceWidth > safeCols
+    if (canUnwrapBodyProse && proseScanItems && inCodeFenceAt && !inCodeFenceAt[i]) {
+      const proseGroup = collectBodyProseGroup(
+        proseScanItems,
+        i,
+        proseSourceWidth!,
+        inCodeFenceAt,
+      );
+      if (proseGroup.length >= 2) {
+        const blockStartVisualRow = outLines.length;
+        const reflowedProse = reflowJoinedProseGroup(
+          proseGroup.map((m) => ({
+            raw: lines[m.index],
+            logicalLine: m.index,
+            contStrip: m.contStrip,
+            insertSpace: m.insertSpace,
+          })),
+          safeCols,
+        );
+        for (let r = 0; r < reflowedProse.lines.length; r++) {
+          outLines.push(reflowedProse.lines[r]);
+          visualRowMap.push(reflowedProse.visualRowMap[r]);
+        }
+
+        const groupEnd = proseGroup[proseGroup.length - 1].index;
+        if (clampedCursorLine >= i && clampedCursorLine <= groupEnd) {
+          const segHit = locateLogicalCursorInVisualRowMap(
+            reflowedProse.visualRowMap,
+            clampedCursorLine,
+            cursorLogicalCol,
+            safeCols,
+          );
+          if (segHit) {
+            cursorVisualRow = blockStartVisualRow + segHit.row;
+            cursorVisualCol = segHit.col;
+          }
+        }
+
+        i = groupEnd + 1;
+        continue;
+      }
     }
 
     // Standard non-table line
