@@ -209,6 +209,26 @@ describe('WebSocket /ws/events & auth protection', () => {
       expect(capMsg.paneKey).toBe('local::%2');
       expect(capMsg.plain).toContain('Agent output ready');
 
+      // Subscribing to an Antigravity App conversation must be skipped cleanly (no capture loop)
+      let agyCaptureAttempted = false;
+      const origCapturePane = monitor.capturePane.bind(monitor);
+      monitor.capturePane = async (paneKey, lines) => {
+        if (paneKey.includes('agyapp:')) agyCaptureAttempted = true;
+        return origCapturePane(paneKey, lines);
+      };
+      ws.send(
+        JSON.stringify({
+          type: 'subscribe_pane',
+          paneKey: 'local::agyapp:7ab2fcda-7169-4f39-a740-7b64f38bf89a',
+          lines: 100,
+        })
+      );
+      ws.send(JSON.stringify({ type: 'ping' }));
+      const pongAfterAgy = await nextMessage();
+      expect(pongAfterAgy.type).toBe('pong');
+      expect(agyCaptureAttempted).toBe(false);
+      monitor.capturePane = origCapturePane;
+
       ws.terminate();
 
       // Verify /ws/pane-term streams initial single-pane frame and forwards raw input

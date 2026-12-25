@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import type WebSocket from 'ws';
 import {
   computeSnapshotDelta,
+  isAntigravityAppPaneId,
   isStandalonePaneId,
   normalizeSnapshot,
   parsePaneKey,
@@ -343,6 +344,7 @@ export function registerEventsWs(
     if (
       parsedSub &&
       (isStandalonePaneId(parsedSub.paneId) ||
+        isAntigravityAppPaneId(parsedSub.paneId) ||
         (parsedSub.hostId === 'local' && isFeishuPaneId(parsedSub.paneId)))
     ) {
       return;

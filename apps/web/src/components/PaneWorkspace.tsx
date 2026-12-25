@@ -207,10 +207,17 @@ export function PaneWorkspace({
   const isFeishu = pane.sourceKind === 'feishu';
   const isKitty = pane.sourceKind === 'kitty';
   const isStandalone = pane.sourceKind === 'standalone';
+  const paneKeySuffix = pane.key.includes('::')
+    ? pane.key.split('::').slice(1).join('::')
+    : pane.key;
   const isAntigravityApp =
-    pane.sourceKind === 'antigravity_app' || isAntigravityAppPaneId(pane.paneId);
+    pane.sourceKind === 'antigravity_app' ||
+    isAntigravityAppPaneId(pane.paneId) ||
+    isAntigravityAppPaneId(paneKeySuffix) ||
+    pane.sessionName === 'antigravity-app';
   const isTmux = !isFeishu && !isKitty && !isStandalone && !isAntigravityApp;
   const isExternalTmuxSocket = isTmux && Boolean(pane.tmuxSocket);
+  const canWidenExternalWindow = isExternalTmuxSocket && (pane.windowPaneCount ?? 1) <= 1;
   const isConversationView = isFeishu || isStandalone || isAntigravityApp;
   const isPersistentSource =
     isPersistentConversationSource(pane.sourceKind) || isFeishu || isAntigravityApp;
@@ -263,6 +270,8 @@ export function PaneWorkspace({
     width: 0,
     height: 0,
   });
+  const wellSizeRef = useRef(wellSize);
+  wellSizeRef.current = wellSize;
   const [measuredSize, setMeasuredSize] = useState<SinglePaneContentSize | null>(null);
   const wellRef = useRef<HTMLDivElement | null>(null);
 
@@ -287,13 +296,18 @@ export function PaneWorkspace({
   const [manualUnzoomedKey, setManualUnzoomedKey] = useState<string | null>(null);
   const [zoomReadyPaneKey, setZoomReadyPaneKey] = useState<string | null>(null);
   // Temporary widen-resize tracking for single-pane external named-socket tmux windows (e.g. Training Pulse 78x21)
-  const widenedExternalWindowRef = useRef<{
+  type ExternalWindowRestoreRecord = {
     paneKey: string;
     origCols: number;
     origRows: number;
     origWindowSize: string;
-  } | null>(null);
+  };
+  const widenedExternalWindowRef = useRef<ExternalWindowRestoreRecord | null>(null);
+  const inFlightExternalWidenRef = useRef<Map<string, Promise<void>>>(new Map());
+  const manualUnwidenedKeyRef = useRef<string | null>(null);
+  const [manualUnwidenedKey, setManualUnwidenedKey] = useState<string | null>(null);
   const [widenedExternalPaneKey, setWidenedExternalPaneKey] = useState<string | null>(null);
+  const [widenReadyPaneKey, setWidenReadyPaneKey] = useState<string | null>(null);
   const isMountedRef = useRef(true);
   const currentPaneMetaRef = useRef({
     key: pane.key,
@@ -301,7 +315,13 @@ export function PaneWorkspace({
     windowPaneCount: pane.windowPaneCount ?? 1,
     windowZoomed: Boolean(pane.windowZoomed),
     active: Boolean(pane.active),
+    width: pane.width,
+    height: pane.height,
     isTmux: isTmux && !isExternalTmuxSocket,
+    canWidenExternalWindow,
+    isMobile,
+    fontAutoFit,
+    fontSize,
   });
   currentPaneMetaRef.current = {
     key: pane.key,
@@ -309,7 +329,13 @@ export function PaneWorkspace({
     windowPaneCount: pane.windowPaneCount ?? 1,
     windowZoomed: Boolean(pane.windowZoomed),
     active: Boolean(pane.active),
+    width: pane.width,
+    height: pane.height,
     isTmux: isTmux && !isExternalTmuxSocket,
+    canWidenExternalWindow,
+    isMobile,
+    fontAutoFit,
+    fontSize,
   };
 
   const restoreAutoZoomedWindow = useCallback((useKeepalive = false) => {
@@ -321,32 +347,74 @@ export function PaneWorkspace({
       .catch(() => {});
   }, []);
 
-  const restoreWidenedExternalWindow = useCallback((useKeepalive = false) => {
-    const widened = widenedExternalWindowRef.current;
-    if (!widened) return;
-    widenedExternalWindowRef.current = null;
-    if (isMountedRef.current) {
-      setWidenedExternalPaneKey(null);
+  const computeExternalWidenTarget = useCallback((): { cols: number; rows: number } => {
+    const meta = currentPaneMetaRef.current;
+    const prefFont = meta.fontAutoFit
+      ? getDefaultTerminalFontSize(meta.isMobile)
+      : meta.fontSize;
+
+    let measuredW = 0;
+    let measuredH = 0;
+    const el = wellRef.current;
+    if (el && el.clientWidth > 0 && el.clientHeight > 0) {
+      const cs = window.getComputedStyle(el);
+      const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+      const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+      measuredW = Math.round(Math.max(0, el.clientWidth - padX));
+      measuredH = Math.round(Math.max(0, el.clientHeight - padY));
     }
-    const mode =
-      widened.origWindowSize === 'latest' ||
-      widened.origWindowSize === 'largest' ||
-      widened.origWindowSize === 'smallest' ||
-      widened.origWindowSize === 'manual'
-        ? widened.origWindowSize
-        : 'unset';
-    void api
-      .resizePaneWindow(
-        widened.paneKey,
-        {
-          cols: widened.origCols,
-          rows: widened.origRows,
-          restoreWindowSize: mode,
-        },
-        useKeepalive ? { keepalive: true } : undefined,
-      )
-      .catch(() => {});
+
+    const wellW = measuredW || wellSizeRef.current.width;
+    const wellH = measuredH || wellSizeRef.current.height;
+    const availW = Math.max(760, wellW || window.innerWidth - 360);
+    const availH = Math.max(460, wellH || window.innerHeight - 140);
+    const cols = Math.max(
+      100,
+      Math.min(220, Math.floor((availW - 56) / Math.max(5.5, prefFont * 0.62))),
+    );
+    const rows = Math.max(
+      28,
+      Math.min(64, Math.floor((availH - 72) / Math.max(12, prefFont * 1.18 * 1.22))),
+    );
+    return { cols, rows };
   }, []);
+
+  const restoreExternalWindowRecord = useCallback(
+    (widened: ExternalWindowRestoreRecord, useKeepalive = false) => {
+      const mode =
+        widened.origWindowSize === 'latest' ||
+        widened.origWindowSize === 'largest' ||
+        widened.origWindowSize === 'smallest' ||
+        widened.origWindowSize === 'manual'
+          ? widened.origWindowSize
+          : 'unset';
+      return api
+        .resizePaneWindow(
+          widened.paneKey,
+          {
+            cols: widened.origCols,
+            rows: widened.origRows,
+            restoreWindowSize: mode,
+          },
+          useKeepalive ? { keepalive: true } : undefined,
+        )
+        .catch(() => {});
+    },
+    [],
+  );
+
+  const restoreWidenedExternalWindow = useCallback(
+    (useKeepalive = false) => {
+      const widened = widenedExternalWindowRef.current;
+      if (!widened) return;
+      widenedExternalWindowRef.current = null;
+      if (isMountedRef.current) {
+        setWidenedExternalPaneKey(null);
+      }
+      void restoreExternalWindowRecord(widened, useKeepalive);
+    },
+    [restoreExternalWindowRecord],
+  );
 
   useEffect(() => {
     setFontSizeState(readStoredTerminalFontSize(isMobile));
@@ -433,7 +501,7 @@ export function PaneWorkspace({
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [isMobile]);
+  }, [isMobile, isConversationView]);
 
   const setSideReaderCollapsedPersisted = useCallback((collapsed: boolean) => {
     setSideReaderCollapsed(collapsed);
@@ -473,13 +541,124 @@ export function PaneWorkspace({
     };
   }, [restoreAutoZoomedWindow, restoreWidenedExternalWindow]);
 
-  // Restore any previously widened external tmux window (e.g. Training Pulse) when switching away to another pane
+  // Auto-widen single-pane external named-socket tmux windows (e.g. Training Pulse 78x21) on desktop open
+  // when `am-auto-zoom-on-open-v1` is enabled (default true), and cleanly restore original dimensions
+  // when switching panes, resizing to mobile, clicking restore, or leaving PaneWorkspace.
   useEffect(() => {
-    const widened = widenedExternalWindowRef.current;
-    if (widened && widened.paneKey !== pane.key) {
+    const {
+      key: targetPaneKey,
+      canWidenExternalWindow: targetCanWiden,
+      isMobile: targetIsMobile,
+      width: currentWidth,
+      height: currentHeight,
+    } = currentPaneMetaRef.current;
+
+    if (manualUnwidenedKeyRef.current && manualUnwidenedKeyRef.current !== targetPaneKey) {
+      manualUnwidenedKeyRef.current = null;
+      setManualUnwidenedKey(null);
+    }
+
+    const existingWidened = widenedExternalWindowRef.current;
+    if (
+      existingWidened &&
+      (existingWidened.paneKey !== targetPaneKey || targetIsMobile || !targetCanWiden)
+    ) {
       restoreWidenedExternalWindow(false);
     }
-  }, [pane.key, restoreWidenedExternalWindow]);
+
+    if (
+      targetIsMobile ||
+      !targetCanWiden ||
+      !readStoredAutoZoomOnOpen() ||
+      manualUnwidenedKeyRef.current === targetPaneKey
+    ) {
+      setWidenReadyPaneKey(targetPaneKey);
+      return;
+    }
+
+    if (widenedExternalWindowRef.current?.paneKey === targetPaneKey) {
+      setWidenedExternalPaneKey(targetPaneKey);
+      setWidenReadyPaneKey(targetPaneKey);
+      return;
+    }
+
+    // Avoid duplicate resize requests (e.g. React StrictMode double-invoke or rapid A -> B -> A switch)
+    if (inFlightExternalWidenRef.current.has(targetPaneKey)) {
+      return;
+    }
+
+    const { cols: targetCols, rows: targetRows } = computeExternalWidenTarget();
+    const alreadyFitsOrLarger =
+      currentWidth > 0 &&
+      currentHeight > 0 &&
+      currentWidth >= targetCols &&
+      currentHeight >= targetRows;
+    if (alreadyFitsOrLarger) {
+      setWidenReadyPaneKey(targetPaneKey);
+      return;
+    }
+
+    const reqPromise = api
+      .resizePaneWindow(targetPaneKey, {
+        cols: targetCols,
+        rows: targetRows,
+      })
+      .then((res) => {
+        const record: ExternalWindowRestoreRecord = {
+          paneKey: targetPaneKey,
+          origCols: res.prevWidth,
+          origRows: res.prevHeight,
+          origWindowSize: res.prevWindowSize,
+        };
+        const metaNow = currentPaneMetaRef.current;
+        const stillEligible =
+          isMountedRef.current &&
+          metaNow.key === targetPaneKey &&
+          metaNow.canWidenExternalWindow &&
+          !metaNow.isMobile &&
+          manualUnwidenedKeyRef.current !== targetPaneKey &&
+          readStoredAutoZoomOnOpen();
+
+        if (!stillEligible) {
+          void restoreExternalWindowRecord(record, false);
+          if (isMountedRef.current && metaNow.key === targetPaneKey) {
+            setWidenReadyPaneKey(targetPaneKey);
+          }
+          return;
+        }
+
+        if (
+          widenedExternalWindowRef.current &&
+          widenedExternalWindowRef.current.paneKey !== targetPaneKey
+        ) {
+          restoreWidenedExternalWindow(false);
+        }
+        widenedExternalWindowRef.current = record;
+        setMeasuredSize(null);
+        setWidenedExternalPaneKey(targetPaneKey);
+        setWidenReadyPaneKey(targetPaneKey);
+      })
+      .catch(() => {
+        // Best-effort auto-widen; never block terminal viewing
+        if (isMountedRef.current && currentPaneMetaRef.current.key === targetPaneKey) {
+          setWidenReadyPaneKey(targetPaneKey);
+        }
+      })
+      .finally(() => {
+        if (inFlightExternalWidenRef.current.get(targetPaneKey) === reqPromise) {
+          inFlightExternalWidenRef.current.delete(targetPaneKey);
+        }
+      });
+
+    inFlightExternalWidenRef.current.set(targetPaneKey, reqPromise);
+  }, [
+    pane.key,
+    isMobile,
+    canWidenExternalWindow,
+    computeExternalWidenTarget,
+    restoreExternalWindowRecord,
+    restoreWidenedExternalWindow,
+  ]);
 
   // Auto-zoom multi-pane windows on open by default (persisted in `am-auto-zoom-on-open-v1`, default true)
   // and cleanly restore the original split when switching windows or leaving PaneWorkspace
@@ -775,10 +954,18 @@ export function PaneWorkspace({
   const isExternalWindowWidened = widenedExternalPaneKey === pane.key;
 
   const handleToggleWidenExternalWindow = useCallback(async () => {
+    const targetPaneKey = pane.key;
     setZoomBusy(true);
     try {
+      const inFlight = inFlightExternalWidenRef.current.get(targetPaneKey);
+      if (inFlight) {
+        await inFlight;
+      }
+
       const existing = widenedExternalWindowRef.current;
-      if (existing && existing.paneKey === pane.key) {
+      if (existing && existing.paneKey === targetPaneKey) {
+        manualUnwidenedKeyRef.current = targetPaneKey;
+        setManualUnwidenedKey(targetPaneKey);
         widenedExternalWindowRef.current = null;
         setWidenedExternalPaneKey(null);
         const mode =
@@ -788,53 +975,75 @@ export function PaneWorkspace({
           existing.origWindowSize === 'manual'
             ? existing.origWindowSize
             : 'unset';
-        await api.resizePaneWindow(pane.key, {
-          cols: existing.origCols,
-          rows: existing.origRows,
-          restoreWindowSize: mode,
-        });
+        try {
+          await api.resizePaneWindow(targetPaneKey, {
+            cols: existing.origCols,
+            rows: existing.origRows,
+            restoreWindowSize: mode,
+          });
+        } catch (restoreErr) {
+          if (isMountedRef.current && currentPaneMetaRef.current.key === targetPaneKey) {
+            widenedExternalWindowRef.current = existing;
+            setWidenedExternalPaneKey(targetPaneKey);
+            if (manualUnwidenedKeyRef.current === targetPaneKey) {
+              manualUnwidenedKeyRef.current = null;
+              setManualUnwidenedKey(null);
+            }
+          }
+          throw restoreErr;
+        }
       } else {
+        if (manualUnwidenedKeyRef.current === targetPaneKey) {
+          manualUnwidenedKeyRef.current = null;
+          setManualUnwidenedKey(null);
+        }
         if (existing) {
           restoreWidenedExternalWindow(false);
         }
-        const prefFont = fontAutoFit ? getDefaultTerminalFontSize(isMobile) : fontSize;
-        const availW = Math.max(760, wellSize.width || window.innerWidth - 360);
-        const availH = Math.max(460, wellSize.height || window.innerHeight - 140);
-        const targetCols = Math.max(
-          100,
-          Math.min(220, Math.floor((availW - 56) / Math.max(5.5, prefFont * 0.62))),
-        );
-        const targetRows = Math.max(
-          28,
-          Math.min(64, Math.floor((availH - 72) / Math.max(12, prefFont * 1.18 * 1.22))),
-        );
-        const res = await api.resizePaneWindow(pane.key, {
-          cols: targetCols,
-          rows: targetRows,
-        });
-        widenedExternalWindowRef.current = {
-          paneKey: pane.key,
-          origCols: res.prevWidth,
-          origRows: res.prevHeight,
-          origWindowSize: res.prevWindowSize,
-        };
-        setWidenedExternalPaneKey(pane.key);
+        const { cols: targetCols, rows: targetRows } = computeExternalWidenTarget();
+        const manualReq: Promise<void> = api
+          .resizePaneWindow(targetPaneKey, {
+            cols: targetCols,
+            rows: targetRows,
+          })
+          .then((res) => {
+            const record: ExternalWindowRestoreRecord = {
+              paneKey: targetPaneKey,
+              origCols: res.prevWidth,
+              origRows: res.prevHeight,
+              origWindowSize: res.prevWindowSize,
+            };
+            if (!isMountedRef.current || currentPaneMetaRef.current.key !== targetPaneKey) {
+              void restoreExternalWindowRecord(record, false);
+              return;
+            }
+            widenedExternalWindowRef.current = record;
+            setMeasuredSize(null);
+            setWidenedExternalPaneKey(targetPaneKey);
+            setWidenReadyPaneKey(targetPaneKey);
+          })
+          .finally(() => {
+            if (inFlightExternalWidenRef.current.get(targetPaneKey) === manualReq) {
+              inFlightExternalWidenRef.current.delete(targetPaneKey);
+            }
+          });
+        inFlightExternalWidenRef.current.set(targetPaneKey, manualReq);
+        await manualReq;
       }
     } catch (err) {
       onErrorToast(err instanceof Error ? err.message : t('workspace.toggleZoomFailed'));
     } finally {
-      setZoomBusy(false);
+      if (isMountedRef.current) {
+        setZoomBusy(false);
+      }
     }
   }, [
-    fontAutoFit,
-    fontSize,
-    isMobile,
+    computeExternalWidenTarget,
     onErrorToast,
     pane.key,
+    restoreExternalWindowRecord,
     restoreWidenedExternalWindow,
     t,
-    wellSize.height,
-    wellSize.width,
   ]);
 
   const defaultDisplayTitle = getPaneDisplayTitle({ ...pane, customAlias: null }, locale).trim();
@@ -908,19 +1117,32 @@ export function PaneWorkspace({
   const wellWidth = wellSize.width;
   const wellHeight = wellSize.height;
 
-  // Suppress intermediate narrow/short layout while auto-zoom is preparing so we jump straight
-  // into the zoomed full-width terminal without a visible "small -> stretch wide/tall" flash!
+  // Suppress intermediate narrow/short layout while auto-zoom or external auto-widen is preparing
+  // so we jump straight into the expanded terminal without a visible "small -> stretch wide/tall" flash!
   const isThisPaneZoomed = Boolean(pane.windowZoomed && pane.active);
+  const autoZoomEnabled = readStoredAutoZoomOnOpen();
   const willAutoZoom =
     isTmux &&
     !isExternalTmuxSocket &&
     !isMobile &&
     effectiveMode === 'pane' &&
     (pane.windowPaneCount ?? 1) > 1 &&
-    readStoredAutoZoomOnOpen() &&
+    autoZoomEnabled &&
     manualUnzoomedKey !== pane.key;
+  const willAutoWidenExternal =
+    canWidenExternalWindow &&
+    !isMobile &&
+    effectiveMode === 'pane' &&
+    autoZoomEnabled &&
+    manualUnwidenedKey !== pane.key;
   const isPreparingZoom = willAutoZoom && !isThisPaneZoomed && zoomReadyPaneKey !== pane.key;
-  const awaitingZoomedFrame = willAutoZoom && measuredSize === null;
+  const isPreparingExternalWiden =
+    willAutoWidenExternal && !isExternalWindowWidened && widenReadyPaneKey !== pane.key;
+  const isPreparingLayout = isPreparingZoom || isPreparingExternalWiden;
+  const awaitingExpandedFrame =
+    (willAutoZoom ||
+      (willAutoWidenExternal && (isPreparingExternalWiden || isExternalWindowWidened))) &&
+    measuredSize === null;
 
   // Snug alt-screen height so short TUI panes (e.g. 29 rows in 4-pane splits) hug their exact rows
   // with zero dead black void below `-- INSERT --`
@@ -928,8 +1150,8 @@ export function PaneWorkspace({
     !isConversationView &&
     !isFullscreen &&
     !isMobile &&
-    !isPreparingZoom &&
-    !awaitingZoomedFrame &&
+    !isPreparingLayout &&
+    !awaitingExpandedFrame &&
     effectiveMode === 'pane' &&
     Boolean(measuredSize?.alternateOn) &&
     wellHeight > 0 &&
@@ -960,8 +1182,8 @@ export function PaneWorkspace({
     !isConversationView &&
     !isFullscreen &&
     !isMobile &&
-    !isPreparingZoom &&
-    !awaitingZoomedFrame &&
+    !isPreparingLayout &&
+    !awaitingExpandedFrame &&
     effectiveMode === 'pane' &&
     hasSideReaderContent &&
     availableSlackPx >= MIN_SIDE_READER_PX;
@@ -1173,7 +1395,12 @@ export function PaneWorkspace({
                 </div>
               ) : (
                 <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                  <StatusLamp status={pane.status} unread={pane.unread} compact />
+                  <StatusLamp
+                    status={pane.status}
+                    unread={pane.unread}
+                    monitoringReplyUnread={pane.monitoringReplyUnread}
+                    compact
+                  />
                   <button
                     type="button"
                     onClick={startEditAlias}
@@ -1402,7 +1629,13 @@ export function PaneWorkspace({
               )}
 
               <span className="shrink-0">
-                <StatusLamp status={pane.status} unread={pane.unread} showLabel compact />
+                <StatusLamp
+                  status={pane.status}
+                  unread={pane.unread}
+                  monitoringReplyUnread={pane.monitoringReplyUnread}
+                  showLabel
+                  compact
+                />
               </span>
 
               {autoReadSecondsLeft !== null && pane.unread && (
@@ -2008,13 +2241,11 @@ export function PaneWorkspace({
                 }
                 onToggleZoom={isTmux && !isExternalTmuxSocket ? handleToggleZoom : undefined}
                 onToggleWidenWindow={
-                  isExternalTmuxSocket && (pane.windowPaneCount ?? 1) <= 1
-                    ? handleToggleWidenExternalWindow
-                    : undefined
+                  canWidenExternalWindow ? handleToggleWidenExternalWindow : undefined
                 }
                 isWindowWidened={isExternalWindowWidened}
-                zoomBusy={zoomBusy}
-                deferConnect={isPreparingZoom}
+                zoomBusy={zoomBusy || isPreparingLayout}
+                deferConnect={isPreparingLayout}
                 isMobile={isMobile}
                 isFullscreen={isFullscreen}
                 onToggleFullscreen={toggleFullscreen}
@@ -2147,7 +2378,12 @@ export function PaneWorkspace({
                             )}
                             title={`${sp.target} · ${spTitle}`}
                           >
-                            <StatusLamp status={sp.status} unread={sp.unread} compact />
+                            <StatusLamp
+                              status={sp.status}
+                              unread={sp.unread}
+                              monitoringReplyUnread={sp.monitoringReplyUnread}
+                              compact
+                            />
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-1">
                                 <span

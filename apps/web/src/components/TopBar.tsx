@@ -221,30 +221,6 @@ export function TopBar({
                 <button
                   type="button"
                   onClick={() => {
-                    onSelectHost('local');
-                    setHostMenuOpen(false);
-                  }}
-                  className={clsx(
-                    'flex w-full items-center justify-between px-3 py-2 text-left text-[13px]',
-                    selectedHostId === 'local'
-                      ? 'bg-[var(--bg-accent-tint)] font-medium text-[var(--color-accent)]'
-                      : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
-                  )}
-                >
-                  <span className="flex items-center gap-2">
-                    <HostStatusDot state={localHost?.connectionState ?? 'connected'} />
-                    <span>{localHostLabel}</span>
-                  </span>
-                  {localAlertCount > 0 && (
-                    <span className="rounded bg-[var(--bg-attention-tint)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--color-attention)] tabular-nums">
-                      {localAlertCount}
-                    </span>
-                  )}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
                     onSelectHost('all');
                     setHostMenuOpen(false);
                   }}
@@ -262,6 +238,30 @@ export function TopBar({
                   {allAlertCount > 0 && (
                     <span className="rounded bg-[var(--bg-completed-tint)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--color-completed)] tabular-nums">
                       {allAlertCount}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectHost('local');
+                    setHostMenuOpen(false);
+                  }}
+                  className={clsx(
+                    'flex w-full items-center justify-between px-3 py-2 text-left text-[13px]',
+                    selectedHostId === 'local'
+                      ? 'bg-[var(--bg-accent-tint)] font-medium text-[var(--color-accent)]'
+                      : 'text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
+                  )}
+                >
+                  <span className="flex items-center gap-2">
+                    <HostStatusDot state={localHost?.connectionState ?? 'connected'} />
+                    <span>{localHostLabel}</span>
+                  </span>
+                  {localAlertCount > 0 && (
+                    <span className="rounded bg-[var(--bg-attention-tint)] px-1.5 py-0.5 text-[11px] font-semibold text-[var(--color-attention)] tabular-nums">
+                      {localAlertCount}
                     </span>
                   )}
                 </button>
@@ -431,6 +431,14 @@ export function TopBar({
     tooltip: string;
   }> = [
     {
+      id: 'all',
+      label: t('common.allHosts'),
+      alertCount: allAlertCount,
+      attentionCount: hosts.reduce((s, h) => s + h.stats.needsAttention, 0),
+      latencyMs: null,
+      tooltip: t('topbar.allHostsTooltip', { count: hosts.length }),
+    },
+    {
       id: 'local',
       label: localHostLabel,
       alertCount: localAlertCount,
@@ -443,14 +451,6 @@ export function TopBar({
             panes: localHost.stats.totalPanes,
           })
         : t('topbar.localTmux'),
-    },
-    {
-      id: 'all',
-      label: t('common.allHosts'),
-      alertCount: allAlertCount,
-      attentionCount: hosts.reduce((s, h) => s + h.stats.needsAttention, 0),
-      latencyMs: null,
-      tooltip: t('topbar.allHostsTooltip', { count: hosts.length }),
     },
     ...remoteHosts.map((h) => ({
       id: h.id,
