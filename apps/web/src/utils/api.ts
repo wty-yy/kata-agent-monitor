@@ -1,5 +1,8 @@
 import type {
+  AntigravityAppTranscriptResponse,
   AppSettings,
+  ArchiveStaleRequest,
+  ArchiveStaleResponse,
   AuthStatusResponse,
   ConversationTranscriptResponse,
   CreateHostRequest,
@@ -20,6 +23,7 @@ import type {
   SendFeishuMessageResponse,
   SendKeyRequest,
   SendMessageRequest,
+  SetArchiveRequest,
   SetPinRequest,
   SetReadRequest,
   SshConfigResponse,
@@ -212,6 +216,24 @@ export const api = {
     });
   },
 
+  setPaneArchived(
+    paneKey: string,
+    archived: boolean,
+  ): Promise<PaneInfo | { ok?: boolean; paneKey?: string; archived?: boolean }> {
+    const body: SetArchiveRequest = { archived };
+    return request(`/api/panes/${encodeURIComponent(paneKey)}/archive`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+
+  archiveStalePanes(req: ArchiveStaleRequest): Promise<ArchiveStaleResponse> {
+    return request<ArchiveStaleResponse>('/api/panes/archive-stale', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    });
+  },
+
   updatePaneMeta(paneKey: string, body: UpdatePaneMetaRequest): Promise<{ ok?: boolean }> {
     return request(`/api/panes/${encodeURIComponent(paneKey)}/meta`, {
       method: 'PATCH',
@@ -360,6 +382,66 @@ export const api = {
     );
   },
 
+  // Antigravity App Read-Only Transcripts (supports weak ETag / 304 Not Modified)
+  async fetchAntigravityAppTranscript(
+    paneKey: string,
+    maxTurns = 40,
+    etag?: string,
+  ): Promise<
+    | { notModified: true; etag: string | null }
+    | { notModified: false; data: AntigravityAppTranscriptResponse; etag: string | null }
+  > {
+    const q = new URLSearchParams({ maxTurns: String(maxTurns) });
+    const headers = new Headers();
+    if (etag) {
+      headers.set('If-None-Match', etag);
+    }
+
+    const path = `/api/antigravity-app/sessions/${encodeURIComponent(paneKey)}/transcript?${q.toString()}`;
+    const res = await fetch(path, {
+      credentials: 'same-origin',
+      headers,
+    });
+
+    if (res.status === 401) {
+      unauthorizedHandler?.();
+    }
+
+    const nextEtag = res.headers.get('etag');
+    if (res.status === 304) {
+      return { notModified: true, etag: nextEtag ?? etag ?? null };
+    }
+
+    const contentType = res.headers.get('content-type') || '';
+    const isJson = contentType.includes('application/json');
+    const payload = isJson ? await res.json().catch(() => null) : await res.text().catch(() => '');
+
+    if (!res.ok) {
+      const msg =
+        (payload &&
+        typeof payload === 'object' &&
+        'error' in payload &&
+        typeof (payload as { error?: unknown }).error === 'string'
+          ? (payload as { error: string }).error
+          : null) ||
+        (payload &&
+        typeof payload === 'object' &&
+        'message' in payload &&
+        typeof (payload as { message?: unknown }).message === 'string'
+          ? (payload as { message: string }).message
+          : null) ||
+        (typeof payload === 'string' && payload.trim() ? payload.trim() : null) ||
+        tGlobal('common.requestFailed', { status: res.status });
+      throw new ApiError(msg, res.status, payload);
+    }
+
+    return {
+      notModified: false,
+      data: payload as AntigravityAppTranscriptResponse,
+      etag: nextEtag,
+    };
+  },
+
   // Settings
   getSettings(): Promise<AppSettings> {
     return request<AppSettings>('/api/settings');
@@ -379,6 +461,22 @@ export const api = {
     });
   },
 };
+
+export function setPaneArchived(paneKey: string, archived: boolean) {
+  return api.setPaneArchived(paneKey, archived);
+}
+
+export function archiveStalePanes(req: ArchiveStaleRequest) {
+  return api.archiveStalePanes(req);
+}
+
+export function fetchAntigravityAppTranscript(
+  paneKey: string,
+  maxTurns = 40,
+  etag?: string,
+) {
+  return api.fetchAntigravityAppTranscript(paneKey, maxTurns, etag);
+}
 
 export function buildWsUrl(path: string): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';

@@ -2,11 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import type {
-  AppSettings,
-  CreateHostRequest,
-  LatestReplySummary,
-  UpdateHostRequest,
+import {
+  DEFAULT_CONVERSATION_RETENTION_DAYS,
+  clampConversationRetentionDays,
+  type AppSettings,
+  type CreateHostRequest,
+  type LatestReplySummary,
+  type UpdateHostRequest,
 } from '@agent-monitor/shared';
 
 export interface StoredHost {
@@ -29,6 +31,8 @@ export interface PersistedPaneState {
   lastReadAt: number | null;
   lastPromptAt?: number | null;
   latestReply: LatestReplySummary | null;
+  archivedAt?: number | null;
+  unarchivedAt?: number | null;
   updatedAt: number;
 }
 
@@ -52,6 +56,8 @@ interface PaneStateRow {
   last_read_at: number | null;
   last_prompt_at: number | null;
   last_reply_json: string | null;
+  archived_at: number | null;
+  unarchived_at: number | null;
   updated_at: number;
 }
 
@@ -84,6 +90,7 @@ export class AppDatabase {
       soundEnabled: true,
       browserNotificationsEnabled: true,
       autoMarkReadDelayMs: 0,
+      conversationRetentionDays: DEFAULT_CONVERSATION_RETENTION_DAYS,
     };
 
     this.migrate();
@@ -111,6 +118,8 @@ export class AppDatabase {
         last_read_at INTEGER,
         last_prompt_at INTEGER,
         last_reply_json TEXT,
+        archived_at INTEGER,
+        unarchived_at INTEGER,
         updated_at INTEGER NOT NULL
       );
 
@@ -123,6 +132,12 @@ export class AppDatabase {
     const cols = this.db.prepare('PRAGMA table_info(pane_state)').all() as Array<{ name: string }>;
     if (!cols.some((c) => c.name === 'last_prompt_at')) {
       this.db.exec('ALTER TABLE pane_state ADD COLUMN last_prompt_at INTEGER');
+    }
+    if (!cols.some((c) => c.name === 'archived_at')) {
+      this.db.exec('ALTER TABLE pane_state ADD COLUMN archived_at INTEGER');
+    }
+    if (!cols.some((c) => c.name === 'unarchived_at')) {
+      this.db.exec('ALTER TABLE pane_state ADD COLUMN unarchived_at INTEGER');
     }
   }
 
@@ -157,6 +172,8 @@ export class AppDatabase {
       lastReadAt: row.last_read_at,
       lastPromptAt: row.last_prompt_at ?? null,
       latestReply,
+      archivedAt: row.archived_at ?? null,
+      unarchivedAt: row.unarchived_at ?? null,
       updatedAt: row.updated_at,
     };
   }
@@ -268,10 +285,10 @@ export class AppDatabase {
 
   public upsertPaneState(
     paneKey: string,
-    patch: Partial<Omit<PersistedPaneState, 'paneKey' | 'updatedAt'>>
+    patch: Partial<Omit<PersistedPaneState, 'paneKey' | 'updatedAt'>>,
+    now: number = Date.now()
   ): PersistedPaneState {
     const existing = this.getPaneState(paneKey);
-    const now = Date.now();
 
     const next: PersistedPaneState = {
       paneKey,
@@ -290,15 +307,19 @@ export class AppDatabase {
           : (existing?.lastPromptAt ?? null),
       latestReply:
         patch.latestReply !== undefined ? patch.latestReply : (existing?.latestReply ?? null),
+      archivedAt:
+        patch.archivedAt !== undefined ? patch.archivedAt : (existing?.archivedAt ?? null),
+      unarchivedAt:
+        patch.unarchivedAt !== undefined ? patch.unarchivedAt : (existing?.unarchivedAt ?? null),
       updatedAt: now,
     };
 
     this.db
       .prepare(
         `INSERT INTO pane_state (
-           pane_key, unread, pinned, custom_alias, last_completed_at, last_read_at, last_prompt_at, last_reply_json, updated_at
+           pane_key, unread, pinned, custom_alias, last_completed_at, last_read_at, last_prompt_at, last_reply_json, archived_at, unarchived_at, updated_at
          )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(pane_key) DO UPDATE SET
            unread = excluded.unread,
            pinned = excluded.pinned,
@@ -307,6 +328,8 @@ export class AppDatabase {
            last_read_at = excluded.last_read_at,
            last_prompt_at = excluded.last_prompt_at,
            last_reply_json = excluded.last_reply_json,
+           archived_at = excluded.archived_at,
+           unarchived_at = excluded.unarchived_at,
            updated_at = excluded.updated_at`
       )
       .run(
@@ -318,10 +341,95 @@ export class AppDatabase {
         next.lastReadAt,
         next.lastPromptAt ?? null,
         next.latestReply ? JSON.stringify(next.latestReply) : null,
+        next.archivedAt ?? null,
+        next.unarchivedAt ?? null,
         next.updatedAt
       );
 
     return next;
+  }
+
+  public setPanePinned(
+    paneKey: string,
+    pinned: boolean,
+    now: number = Date.now()
+  ): PersistedPaneState {
+    if (pinned) {
+      return this.upsertPaneState(paneKey, { pinned: true, archivedAt: null }, now);
+    }
+    return this.upsertPaneState(paneKey, { pinned: false }, now);
+  }
+
+  public setPaneArchived(
+    paneKey: string,
+    archived: boolean,
+    now: number = Date.now()
+  ): PersistedPaneState {
+    if (archived) {
+      return this.upsertPaneState(
+        paneKey,
+        {
+          archivedAt: now,
+          unarchivedAt: null,
+          pinned: false,
+          unread: false,
+          lastReadAt: now,
+        },
+        now
+      );
+    }
+    return this.upsertPaneState(
+      paneKey,
+      {
+        archivedAt: null,
+        unarchivedAt: now,
+      },
+      now
+    );
+  }
+
+  public clearPaneArchivedOnWake(
+    paneKey: string,
+    now: number = Date.now()
+  ): PersistedPaneState | null {
+    const existing = this.getPaneState(paneKey);
+    if (!existing) return null;
+    if (existing.archivedAt === null || existing.archivedAt === undefined) {
+      return existing;
+    }
+    this.db
+      .prepare('UPDATE pane_state SET archived_at = NULL, updated_at = ? WHERE pane_key = ?')
+      .run(now, paneKey);
+    return {
+      ...existing,
+      archivedAt: null,
+      updatedAt: now,
+    };
+  }
+
+  public archiveStalePanes(paneKeys: string[], now: number = Date.now()): string[] {
+    if (paneKeys.length === 0) return [];
+    const archivedKeys: string[] = [];
+    const runTx = this.db.transaction((keys: string[]) => {
+      for (const paneKey of keys) {
+        const existing = this.getPaneState(paneKey);
+        if (existing?.pinned) continue;
+        this.upsertPaneState(
+          paneKey,
+          {
+            archivedAt: now,
+            unarchivedAt: null,
+            pinned: false,
+            unread: false,
+            lastReadAt: now,
+          },
+          now
+        );
+        archivedKeys.push(paneKey);
+      }
+    });
+    runTx(paneKeys);
+    return archivedKeys;
   }
 
   public markAllRead(hostId?: string): number {
@@ -363,6 +471,9 @@ export class AppDatabase {
                 ev === 'needs_attention' || ev === 'completed'
             )
           : this.defaultSettings.webhookEvents,
+        conversationRetentionDays: clampConversationRetentionDays(
+          parsed.conversationRetentionDays
+        ),
       };
     } catch {
       return { ...this.defaultSettings };
@@ -385,6 +496,9 @@ export class AppDatabase {
       autoMarkReadDelayMs: Math.max(
         0,
         Math.min(30_000, Math.round(patch.autoMarkReadDelayMs ?? current.autoMarkReadDelayMs))
+      ),
+      conversationRetentionDays: clampConversationRetentionDays(
+        patch.conversationRetentionDays ?? current.conversationRetentionDays
       ),
     };
 

@@ -58,6 +58,16 @@ const setPinSchema = z.object({
   pinned: z.boolean(),
 });
 
+const setArchiveSchema = z.object({
+  archived: z.boolean(),
+});
+
+const archiveStaleSchema = z.object({
+  olderThanDays: z.number().int().min(0).max(365),
+  sourceKind: z.enum(['tmux', 'feishu', 'kitty', 'standalone', 'antigravity_app']).optional(),
+  hostId: z.string().trim().min(1).optional(),
+});
+
 const updatePaneMetaSchema = z.object({
   customAlias: z.string().max(120).nullable(),
 });
@@ -157,6 +167,7 @@ const updateSettingsSchema = z.object({
   soundEnabled: z.boolean().optional(),
   browserNotificationsEnabled: z.boolean().optional(),
   autoMarkReadDelayMs: z.number().int().min(0).max(30_000).optional(),
+  conversationRetentionDays: z.number().int().min(0).max(365).optional(),
 });
 
 const testWebhookSchema = z
@@ -347,6 +358,16 @@ export function registerApiRoutes(
     return { ok: true, updated };
   });
 
+  app.post('/api/panes/archive-stale', async (request, reply) => {
+    const parsed = archiveStaleSchema.safeParse(request.body);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    const result = monitor.archiveStalePanes(parsed.data);
+    return { ok: true, ...result };
+  });
+
   app.get<{ Params: { paneKey: string }; Querystring: { lines?: string } }>(
     '/api/panes/:paneKey/capture',
     async (request, reply) => {
@@ -460,6 +481,19 @@ export function registerApiRoutes(
     const updated = monitor.setPanePin(request.params.paneKey, parsed.data.pinned);
     if (!updated) {
       return { ok: true, paneKey: request.params.paneKey, pinned: parsed.data.pinned };
+    }
+    return updated;
+  });
+
+  app.post<{ Params: { paneKey: string } }>('/api/panes/:paneKey/archive', async (request, reply) => {
+    const parsed = setArchiveSchema.safeParse(request.body);
+    if (!parsed.success) {
+      sendZodError(reply, parsed.error);
+      return;
+    }
+    const updated = monitor.setPaneArchived(request.params.paneKey, parsed.data.archived);
+    if (!updated) {
+      return { ok: true, paneKey: request.params.paneKey, archived: parsed.data.archived };
     }
     return updated;
   });
@@ -730,6 +764,40 @@ export function registerApiRoutes(
           tty: transcript.tty,
           transcriptSource: transcript.transcriptSource,
           standaloneMeta: transcript.standaloneMeta,
+        });
+        const etag = weakEtagFromText(contentHashInput);
+        if (checkAndSetEtag(request, reply, etag, 'no-cache')) {
+          return reply.send();
+        }
+        return reply.type('application/json; charset=utf-8').send(JSON.stringify(transcript));
+      } catch (err) {
+        return reply.code(404).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  );
+
+  // ---- Antigravity App Read-Only Conversations ----
+  app.get<{ Params: { paneKey: string }; Querystring: { maxTurns?: string } }>(
+    '/api/antigravity-app/sessions/:paneKey/transcript',
+    async (request, reply) => {
+      const rawMax = Number.parseInt(request.query?.maxTurns ?? '40', 10);
+      const maxTurns = Number.isFinite(rawMax) ? Math.max(5, Math.min(120, rawMax)) : 40;
+      try {
+        const transcript = monitor.getAntigravityAppTranscript(request.params.paneKey, maxTurns);
+        // Hash content excluding volatile `updatedAt` so polling unchanged chats returns 304 Not Modified
+        const contentHashInput = JSON.stringify({
+          paneKey: transcript.paneKey,
+          conversationId: transcript.conversationId,
+          sessionTitle: transcript.sessionTitle,
+          title: transcript.title,
+          model: transcript.model,
+          cwd: transcript.cwd,
+          agentType: transcript.agentType,
+          totalTurns: transcript.totalTurns,
+          truncated: transcript.truncated,
+          turns: transcript.turns,
+          transcriptSource: transcript.transcriptSource,
+          antigravityAppMeta: transcript.antigravityAppMeta,
         });
         const etag = weakEtagFromText(contentHashInput);
         if (checkAndSetEtag(request, reply, etag, 'no-cache')) {

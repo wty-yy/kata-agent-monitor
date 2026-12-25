@@ -63,9 +63,25 @@ export interface GoalProgress {
 
 export type EnrichmentSource = 'native' | 'tmux' | 'hybrid';
 
-export type PaneSourceKind = 'tmux' | 'feishu' | 'kitty' | 'standalone';
+export type PaneSourceKind = 'tmux' | 'feishu' | 'kitty' | 'standalone' | 'antigravity_app';
+
+export type PaneArchiveReason = 'manual' | 'stale';
 
 export type StandaloneTranscriptSource = 'agy' | 'claude' | 'codex' | 'none';
+
+export interface AntigravityAppPaneMeta {
+  conversationId: string;
+  projectId: string | null;
+  projectName: string | null;
+  workspacePath: string;
+  isAppRunning: boolean;
+  isOpenInApp: boolean;
+  isArchivedInApp: boolean;
+  model: string | null;
+  subagentCount: number;
+  lastUserViewAt: number | null;
+  canSendInput: false;
+}
 
 export interface KittyPaneMeta {
   socketPath: string;
@@ -187,6 +203,28 @@ export interface StandaloneTranscriptResponse {
   standaloneMeta: StandalonePaneMeta | null;
 }
 
+export interface AntigravityAppTranscriptResponse {
+  paneKey: string;
+  conversationId: string;
+  sessionTitle: string | null;
+  title: string | null;
+  model: string | null;
+  cwd: string;
+  agentType: AgentKind;
+  updatedAt: number;
+  turns: ConversationTurnItem[];
+  totalTurns: number;
+  truncated: boolean;
+  transcriptSource: 'agy' | 'none';
+  canSendInput: false;
+  terminalApp: 'antigravity-app';
+  terminalLabel: 'Antigravity App';
+  pid: number;
+  tty: null;
+  standaloneMeta: null;
+  antigravityAppMeta: AntigravityAppPaneMeta | null;
+}
+
 export interface HostStats {
   totalPanes: number;
   agentPanes: number;
@@ -194,6 +232,7 @@ export interface HostStats {
   unreadCompleted: number;
   running: number;
   monitoring?: number;
+  archivedPanes?: number;
 }
 
 export interface HostInfo {
@@ -277,6 +316,14 @@ export interface PaneInfo {
   kittyMeta?: KittyPaneMeta | null;
   /** Rich metadata for standalone non-tmux terminal agents (`sourceKind === 'standalone'`). */
   standaloneMeta?: StandalonePaneMeta | null;
+  /** Rich metadata for Antigravity desktop App conversations (`sourceKind === 'antigravity_app'`). */
+  antigravityAppMeta?: AntigravityAppPaneMeta | null;
+  /** True when this persistent conversation is archived in Agent Monitor (non-destructive, excluded from active lists & counters). */
+  archived?: boolean;
+  /** Reason this conversation is archived (`'manual'` or `'stale'`). */
+  archiveReason?: PaneArchiveReason | null;
+  /** Stable timestamp (ms) associated with archiving. */
+  archivedAt?: number | null;
 }
 
 export interface TmuxWindowTree {
@@ -290,6 +337,7 @@ export interface TmuxWindowTree {
   runningCount: number;
   monitoringCount?: number;
   agentPaneCount: number;
+  archivedCount?: number;
 }
 
 export interface TmuxSessionTree {
@@ -305,6 +353,7 @@ export interface TmuxSessionTree {
   monitoringCount?: number;
   agentPaneCount: number;
   totalPaneCount: number;
+  archivedCount?: number;
 }
 
 export interface HostTree {
@@ -343,6 +392,8 @@ export interface AppSettings {
   soundEnabled: boolean;
   browserNotificationsEnabled: boolean;
   autoMarkReadDelayMs: number;
+  /** Days before idle unpinned persistent conversations auto-archive (0 = never, default 7, max 365). */
+  conversationRetentionDays: number;
 }
 
 export interface PaneCaptureResponse {
@@ -381,17 +432,175 @@ export const KITTY_SESSION_NAME = 'kitty';
 export const STANDALONE_SESSION_ID = '$standalone';
 export const STANDALONE_SESSION_NAME = 'standalone';
 
+export const ANTIGRAVITY_APP_SESSION_ID = '$antigravity-app';
+export const ANTIGRAVITY_APP_SESSION_NAME = 'antigravity-app';
+
 export const VIRTUAL_SESSION_IDS: ReadonlySet<string> = new Set([
   '$feishu-agent',
   KITTY_SESSION_ID,
   STANDALONE_SESSION_ID,
+  ANTIGRAVITY_APP_SESSION_ID,
 ]);
 
 export const VIRTUAL_SESSION_NAMES: ReadonlySet<string> = new Set([
   'feishu-agent',
   KITTY_SESSION_NAME,
   STANDALONE_SESSION_NAME,
+  ANTIGRAVITY_APP_SESSION_NAME,
 ]);
+
+export const PERSISTENT_SOURCE_KINDS: ReadonlySet<PaneSourceKind> = new Set<PaneSourceKind>([
+  'feishu',
+  'antigravity_app',
+]);
+
+export function isPersistentConversationSource(
+  sourceKind: PaneSourceKind | null | undefined
+): boolean {
+  return sourceKind != null && PERSISTENT_SOURCE_KINDS.has(sourceKind);
+}
+
+export const DEFAULT_CONVERSATION_RETENTION_DAYS = 7;
+export const MAX_CONVERSATION_RETENTION_DAYS = 365;
+export const ARCHIVE_WAKE_GRACE_MS = 1000;
+const DAY_MS = 86_400_000;
+
+export function clampConversationRetentionDays(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_CONVERSATION_RETENTION_DAYS;
+  }
+  return Math.max(0, Math.min(MAX_CONVERSATION_RETENTION_DAYS, Math.round(value)));
+}
+
+export interface EvaluateConversationArchiveInput {
+  sourceKind?: PaneSourceKind | null;
+  status: PaneActivityStatus;
+  goalProgress?: Pick<GoalProgress, 'active'> | null;
+  pinned: boolean;
+  lastCompletedAt?: number | null;
+  lastPromptAt?: number | null;
+  lastActivityAt?: number | null;
+  latestReplyCapturedAt?: number | null;
+  persistedArchivedAt?: number | null;
+  persistedUnarchivedAt?: number | null;
+  isOpenInApp?: boolean;
+  isArchivedInApp?: boolean;
+  retentionDays: number;
+  now: number;
+}
+
+export interface EvaluateConversationArchiveResult {
+  archived: boolean;
+  archiveReason: PaneArchiveReason | null;
+  archivedAt: number | null;
+  /** True when a previously manually-archived pane woke up due to live activity, pinning, or newer real activity and `archived_at` should be cleared in DB. */
+  shouldClearPersistedArchive: boolean;
+}
+
+function normalizeArchiveTs(ts: number | null | undefined): number {
+  return typeof ts === 'number' && Number.isFinite(ts) && ts > 0 ? ts : 0;
+}
+
+/**
+ * Pure unified lifecycle evaluator for persistent conversation sources (`feishu`, `antigravity_app`, etc.).
+ *
+ * Precedence:
+ * 1. Live (`running` | `needs_attention` | `monitoring` | active `goalProgress`) or `pinned` -> always Active (clears any persisted manual archive).
+ * 2. Manual archive (`persistedArchivedAt`): auto-wakes if `realActivityTs > persistedArchivedAt + 1000`; otherwise archived with `'manual'`.
+ * 3. Non-persistent sources (`tmux`, `kitty`, `standalone`) never auto-archive.
+ * 4. `isOpenInApp` -> exempt from auto-archive & native App archive default.
+ * 5. `isArchivedInApp` -> archived by default unless manually restored (`persistedUnarchivedAt`).
+ * 6. Staleness cutoff (`retentionDays > 0`): if `max(realActivityTs, persistedUnarchivedAt) < now - retentionDays * 86_400_000` -> archived with `'stale'`.
+ */
+export function evaluateConversationArchive(
+  input: EvaluateConversationArchiveInput
+): EvaluateConversationArchiveResult {
+  const isLive =
+    input.status === 'running' ||
+    input.status === 'needs_attention' ||
+    input.status === 'monitoring' ||
+    Boolean(input.goalProgress?.active);
+
+  const realActivityTs = Math.max(
+    normalizeArchiveTs(input.lastCompletedAt),
+    normalizeArchiveTs(input.latestReplyCapturedAt),
+    normalizeArchiveTs(input.lastActivityAt),
+    normalizeArchiveTs(input.lastPromptAt)
+  );
+  const persistedArchivedAt = normalizeArchiveTs(input.persistedArchivedAt) || null;
+  const persistedUnarchivedAt = normalizeArchiveTs(input.persistedUnarchivedAt) || null;
+
+  if (isLive || input.pinned) {
+    return {
+      archived: false,
+      archiveReason: null,
+      archivedAt: null,
+      shouldClearPersistedArchive: persistedArchivedAt !== null,
+    };
+  }
+
+  let shouldClearPersistedArchive = false;
+  if (persistedArchivedAt !== null) {
+    if (realActivityTs > persistedArchivedAt + ARCHIVE_WAKE_GRACE_MS) {
+      shouldClearPersistedArchive = true;
+    } else {
+      return {
+        archived: true,
+        archiveReason: 'manual',
+        archivedAt: persistedArchivedAt,
+        shouldClearPersistedArchive: false,
+      };
+    }
+  }
+
+  if (!isPersistentConversationSource(input.sourceKind)) {
+    return {
+      archived: false,
+      archiveReason: null,
+      archivedAt: null,
+      shouldClearPersistedArchive,
+    };
+  }
+
+  if (input.isOpenInApp) {
+    return {
+      archived: false,
+      archiveReason: null,
+      archivedAt: null,
+      shouldClearPersistedArchive,
+    };
+  }
+
+  if (input.isArchivedInApp === true && persistedUnarchivedAt === null) {
+    return {
+      archived: true,
+      archiveReason: 'manual',
+      archivedAt: realActivityTs || null,
+      shouldClearPersistedArchive,
+    };
+  }
+
+  const retentionDays = clampConversationRetentionDays(input.retentionDays);
+  if (retentionDays > 0) {
+    const recencyTs = Math.max(realActivityTs, persistedUnarchivedAt ?? 0);
+    const retentionMs = retentionDays * DAY_MS;
+    if (recencyTs > 0 && recencyTs < input.now - retentionMs) {
+      return {
+        archived: true,
+        archiveReason: 'stale',
+        archivedAt: recencyTs + retentionMs,
+        shouldClearPersistedArchive,
+      };
+    }
+  }
+
+  return {
+    archived: false,
+    archiveReason: null,
+    archivedAt: null,
+    shouldClearPersistedArchive,
+  };
+}
 
 export function isVirtualSessionId(sessionId: string): boolean {
   return VIRTUAL_SESSION_IDS.has(sessionId);
@@ -432,6 +641,22 @@ export function parseStandalonePaneId(paneId: string): { pid: number } | null {
   const pid = Number.parseInt(m[1], 10);
   if (!Number.isFinite(pid) || pid <= 0) return null;
   return { pid };
+}
+
+export function makeAntigravityAppPaneId(conversationId: string): string {
+  return `agyapp:${conversationId}`;
+}
+
+export function isAntigravityAppPaneId(paneId: string): boolean {
+  return parseAntigravityAppPaneId(paneId) !== null;
+}
+
+export function parseAntigravityAppPaneId(paneId: string): { conversationId: string } | null {
+  const m = paneId.match(/^agyapp:([A-Za-z0-9._-]+)$/);
+  if (!m) return null;
+  const conversationId = m[1];
+  if (conversationId === '.' || conversationId === '..') return null;
+  return { conversationId };
 }
 
 export const TMUX_SOCKET_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;

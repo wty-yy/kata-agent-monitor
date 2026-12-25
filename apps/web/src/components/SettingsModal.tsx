@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import clsx from 'clsx';
 import {
+  Archive,
   Bell,
   CheckCircle2,
   Loader2,
@@ -14,37 +15,53 @@ import {
   X,
   AlertCircle,
 } from 'lucide-react';
-import type { AppSettings, TestWebhookResponse } from '@agent-monitor/shared';
+import {
+  DEFAULT_CONVERSATION_RETENTION_DAYS,
+  isPersistentConversationSource,
+  type AppSettings,
+  type ArchiveStaleRequest,
+  type ArchiveStaleResponse,
+  type PaneInfo,
+  type TestWebhookResponse,
+} from '@agent-monitor/shared';
 import type { ThemeMode } from '../hooks/useTheme';
 import { useI18n } from '../hooks/useI18n';
 import { api } from '../utils/api';
 import { playAttentionChime, playCompletedChime } from '../utils/sound';
 
+const RETENTION_PRESETS = [1, 3, 7, 14, 30, 0] as const;
+
 interface SettingsModalProps {
   open: boolean;
   settings: AppSettings;
+  allPanes?: PaneInfo[];
   themeMode: ThemeMode;
   keepTerminalDark: boolean;
   onSetThemeMode: (mode: ThemeMode) => void;
   onSetKeepTerminalDark: (keep: boolean) => void;
   onSaveSettings: (next: AppSettings) => Promise<void>;
+  onArchiveStale?: (req: ArchiveStaleRequest) => Promise<ArchiveStaleResponse>;
   onClose: () => void;
 }
 
 export function SettingsModal({
   open,
   settings,
+  allPanes = [],
   themeMode,
   keepTerminalDark,
   onSetThemeMode,
   onSetKeepTerminalDark,
   onSaveSettings,
+  onArchiveStale,
   onClose,
 }: SettingsModalProps) {
   const { t } = useI18n();
   const [draft, setDraft] = useState<AppSettings>(settings);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [archivingStale, setArchivingStale] = useState(false);
+  const [openedAt, setOpenedAt] = useState(() => Date.now());
   const [testingWebhook, setTestingWebhook] = useState(false);
   const [webhookResult, setWebhookResult] = useState<TestWebhookResponse | null>(null);
   const [notifPerm, setNotifPerm] = useState<NotificationPermission>(() =>
@@ -59,12 +76,54 @@ export function SettingsModal({
     if (!justOpened) return;
 
     setDraft(settings);
+    setOpenedAt(Date.now());
     setSaveError(null);
     setWebhookResult(null);
     if (typeof Notification !== 'undefined') {
       setNotifPerm(Notification.permission);
     }
   }, [open, settings]);
+
+  const retentionDays = draft.conversationRetentionDays ?? DEFAULT_CONVERSATION_RETENTION_DAYS;
+
+  const staleCandidateCount = useMemo(() => {
+    const cutoffMs =
+      retentionDays === 0 ? Number.POSITIVE_INFINITY : openedAt - retentionDays * 86_400_000;
+    let count = 0;
+    for (const pane of allPanes) {
+      if (!isPersistentConversationSource(pane.sourceKind)) continue;
+      if (pane.archived || pane.pinned) continue;
+      if (pane.antigravityAppMeta?.isOpenInApp) continue;
+      const isLive =
+        pane.status === 'running' ||
+        pane.status === 'needs_attention' ||
+        pane.status === 'monitoring' ||
+        Boolean(pane.goalProgress?.active);
+      if (isLive) continue;
+      if (retentionDays > 0) {
+        const recencyTs = Math.max(
+          pane.lastCompletedAt ?? 0,
+          pane.latestReply?.capturedAt ?? 0,
+          pane.lastActivityAt ?? 0,
+          pane.lastPromptAt ?? 0,
+        );
+        if (recencyTs <= 0 || recencyTs >= cutoffMs) continue;
+      }
+      count += 1;
+    }
+    return count;
+  }, [allPanes, openedAt, retentionDays]);
+
+  const handleArchiveStaleNow = async () => {
+    if (!onArchiveStale || archivingStale) return;
+    setArchivingStale(true);
+    try {
+      await onArchiveStale({ olderThanDays: retentionDays });
+      setOpenedAt(Date.now());
+    } finally {
+      setArchivingStale(false);
+    }
+  };
 
   // Separate Escape listener
   useEffect(() => {
@@ -311,6 +370,88 @@ export function SettingsModal({
                   </div>
                   <p className="text-[11px] text-[var(--text-muted)]">
                     {t('settings.autoReadDelayHint')}
+                  </p>
+                </div>
+
+                {/* Section 2.5: Conversation Lifecycle & Auto-Archive */}
+                <div data-settings-lifecycle="true" className="space-y-3 px-5 py-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-[12px] font-semibold text-[var(--text-primary)]">
+                      {t('settings.secLifecycle')}
+                    </h3>
+                    {onArchiveStale && (
+                      <button
+                        type="button"
+                        data-settings-archive-stale-btn="true"
+                        disabled={archivingStale || staleCandidateCount === 0}
+                        onClick={() => void handleArchiveStaleNow()}
+                        className="inline-flex h-7 items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2.5 text-[11px] font-medium text-[var(--text-primary)] transition-colors hover:border-[var(--border-hover)] hover:bg-[var(--bg-elevated)] disabled:opacity-45 tabular-nums"
+                      >
+                        {archivingStale ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Archive className="h-3 w-3" />
+                        )}
+                        <span>
+                          {archivingStale
+                            ? t('settings.archivingStale')
+                            : retentionDays > 0
+                              ? t('settings.archiveStaleNow', {
+                                  days: retentionDays,
+                                  count: staleCandidateCount,
+                                })
+                              : t('settings.archiveIdleNow', { count: staleCandidateCount })}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="text-[11.5px] text-[var(--text-secondary)]">
+                      {t('settings.retentionLabel')}
+                    </div>
+                    <div
+                      role="radiogroup"
+                      aria-label={t('settings.retentionLabel')}
+                      className="flex flex-wrap items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-inset)] p-1"
+                    >
+                      {RETENTION_PRESETS.map((days) => {
+                        const active = retentionDays === days;
+                        const label =
+                          days === 0
+                            ? t('settings.retentionNever')
+                            : days === DEFAULT_CONVERSATION_RETENTION_DAYS
+                              ? t('settings.retentionDaysDefault', { days })
+                              : t('settings.retentionDays', { days });
+                        return (
+                          <button
+                            key={days}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            data-retention-preset={days}
+                            onClick={() =>
+                              setDraft((p) => ({
+                                ...p,
+                                conversationRetentionDays: days,
+                              }))
+                            }
+                            className={clsx(
+                              'inline-flex h-7 items-center justify-center rounded px-2.5 text-[11.5px] font-medium whitespace-nowrap transition-colors tabular-nums',
+                              active
+                                ? 'border border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--color-accent)]'
+                                : 'border border-transparent text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                            )}
+                          >
+                            {label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <p className="text-[11px] leading-relaxed text-[var(--text-muted)]">
+                    {t('settings.retentionHint')}
                   </p>
                 </div>
 

@@ -16,20 +16,25 @@ import {
   Cpu,
   Eye,
   Folder,
+  Layers,
   Loader2,
   RefreshCw,
   Sparkles,
   Terminal,
   User,
+  Users,
   Wrench,
   XCircle,
 } from 'lucide-react';
-import type {
-  AgentKind,
-  ConversationToolStep,
-  ConversationTurnItem,
-  PaneInfo,
-  StandaloneTranscriptResponse,
+import {
+  isAntigravityAppPaneId,
+  type AgentKind,
+  type AntigravityAppPaneMeta,
+  type AntigravityAppTranscriptResponse,
+  type ConversationToolStep,
+  type ConversationTurnItem,
+  type PaneInfo,
+  type StandaloneTranscriptResponse,
 } from '@agent-monitor/shared';
 import { api } from '../utils/api';
 import { formatRelativeTime, shortenPath } from '../utils/format';
@@ -61,9 +66,17 @@ const STANDALONE_MARKDOWN_COMPONENTS: Components = {
   a: StandaloneMarkdownLink,
 };
 
-function isStandaloneTranscriptEqual(
-  prev: StandaloneTranscriptResponse | null,
-  next: StandaloneTranscriptResponse,
+type UnifiedReadOnlyTranscript = StandaloneTranscriptResponse | AntigravityAppTranscriptResponse;
+
+function isAntigravityAppTranscript(
+  t: UnifiedReadOnlyTranscript,
+): t is AntigravityAppTranscriptResponse {
+  return 'antigravityAppMeta' in t;
+}
+
+function isReadOnlyTranscriptEqual(
+  prev: UnifiedReadOnlyTranscript | null,
+  next: UnifiedReadOnlyTranscript,
 ): boolean {
   if (!prev) return false;
   if (
@@ -82,9 +95,12 @@ function isStandaloneTranscriptEqual(
   ) {
     return false;
   }
+  const prevAgyMeta = isAntigravityAppTranscript(prev) ? prev.antigravityAppMeta : null;
+  const nextAgyMeta = isAntigravityAppTranscript(next) ? next.antigravityAppMeta : null;
   return (
     JSON.stringify(prev.turns) === JSON.stringify(next.turns) &&
-    JSON.stringify(prev.standaloneMeta) === JSON.stringify(next.standaloneMeta)
+    JSON.stringify(prev.standaloneMeta) === JSON.stringify(next.standaloneMeta) &&
+    JSON.stringify(prevAgyMeta) === JSON.stringify(nextAgyMeta)
   );
 }
 
@@ -387,57 +403,120 @@ export function StandaloneConversationView({
   isMobile = false,
 }: StandaloneConversationViewProps) {
   const { locale, t } = useI18n();
-  const [transcript, setTranscript] = useState<StandaloneTranscriptResponse | null>(null);
+  const isAntigravityApp =
+    pane.sourceKind === 'antigravity_app' || isAntigravityAppPaneId(pane.paneId);
+  const [rawTranscript, setRawTranscript] = useState<UnifiedReadOnlyTranscript | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stickBottomRef = useRef(true);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
-  const transcriptInFlightRef = useRef(false);
+  const activePaneKeyRef = useRef(pane.key);
+  activePaneKeyRef.current = pane.key;
+  const requestSeqRef = useRef(0);
+  const inFlightPaneKeyRef = useRef<string | null>(null);
+  const etagRef = useRef<string | null>(null);
+
+  const transcript: UnifiedReadOnlyTranscript | null =
+    rawTranscript && rawTranscript.paneKey === pane.key ? rawTranscript : null;
 
   const meta = transcript?.standaloneMeta ?? pane.standaloneMeta ?? null;
-  const terminalLabel =
-    transcript?.terminalLabel ||
-    meta?.terminalLabel ||
-    pane.windowName ||
-    t('common.standaloneTag');
+  const transcriptAgyMeta: AntigravityAppPaneMeta | null =
+    transcript && isAntigravityAppTranscript(transcript) ? transcript.antigravityAppMeta : null;
+  const agyMeta: AntigravityAppPaneMeta | null = pane.antigravityAppMeta ?? transcriptAgyMeta;
+  const terminalLabel = isAntigravityApp
+    ? t('common.antigravityApp')
+    : transcript?.terminalLabel ||
+      meta?.terminalLabel ||
+      pane.windowName ||
+      t('common.standaloneTag');
   const terminalApp = transcript?.terminalApp || meta?.terminalApp || '';
   const pid = transcript?.pid ?? meta?.pid ?? pane.pid;
   const tty = transcript?.tty ?? meta?.tty ?? null;
-  const cwd = transcript?.cwd || pane.currentPath || '';
+  const cwd = transcript?.cwd || agyMeta?.workspacePath || pane.currentPath || '';
   const cmdline = meta?.cmdline || pane.currentCommand || '';
   const agentType = transcript?.agentType ?? pane.agentKind;
-  const transcriptSource = transcript?.transcriptSource ?? meta?.transcriptSource ?? 'none';
-  const modelName = transcript?.model ?? null;
+  const transcriptSource =
+    transcript?.transcriptSource ?? (isAntigravityApp ? 'agy' : meta?.transcriptSource ?? 'none');
+  const modelName = transcript?.model ?? agyMeta?.model ?? null;
+  const projectName = agyMeta?.projectName?.trim() || null;
+  const isOpenInApp = Boolean(agyMeta?.isOpenInApp);
+  const isAppRunning = Boolean(agyMeta?.isAppRunning);
+  const subagentCount = agyMeta?.subagentCount ?? 0;
   const isRunning = pane.status === 'running';
   const assistantName = getAssistantDisplayName(agentType);
 
   const loadTranscript = useCallback(
     async (silent = false) => {
-      if (transcriptInFlightRef.current && silent) return;
-      transcriptInFlightRef.current = true;
+      const targetKey = pane.key;
+      if (inFlightPaneKeyRef.current === targetKey && silent) return;
+      const reqSeq = ++requestSeqRef.current;
+      inFlightPaneKeyRef.current = targetKey;
       if (!silent) setRefreshing(true);
       try {
-        const res = await api.getStandaloneTranscript(pane.key, 50);
-        setTranscript((prev) => (isStandaloneTranscriptEqual(prev, res) ? prev : res));
+        if (isAntigravityApp) {
+          const res = await api.fetchAntigravityAppTranscript(
+            targetKey,
+            50,
+            silent ? etagRef.current ?? undefined : undefined,
+          );
+          if (reqSeq !== requestSeqRef.current || activePaneKeyRef.current !== targetKey) {
+            return;
+          }
+          if (res.etag) {
+            etagRef.current = res.etag;
+          }
+          if (!res.notModified) {
+            setRawTranscript((prev) =>
+              prev && prev.paneKey === targetKey && isReadOnlyTranscriptEqual(prev, res.data)
+                ? prev
+                : res.data,
+            );
+          }
+        } else {
+          const res = await api.getStandaloneTranscript(targetKey, 50);
+          if (reqSeq !== requestSeqRef.current || activePaneKeyRef.current !== targetKey) {
+            return;
+          }
+          setRawTranscript((prev) =>
+            prev && prev.paneKey === targetKey && isReadOnlyTranscriptEqual(prev, res)
+              ? prev
+              : res,
+          );
+        }
       } catch (err) {
+        if (reqSeq !== requestSeqRef.current || activePaneKeyRef.current !== targetKey) {
+          return;
+        }
         if (!silent) {
-          onErrorToast(err instanceof Error ? err.message : t('standalone.loadFailed'));
+          onErrorToast(
+            err instanceof Error
+              ? err.message
+              : isAntigravityApp
+                ? t('agyApp.loadFailed')
+                : t('standalone.loadFailed'),
+          );
         }
       } finally {
-        transcriptInFlightRef.current = false;
-        setLoading(false);
-        setRefreshing(false);
+        if (reqSeq === requestSeqRef.current && activePaneKeyRef.current === targetKey) {
+          inFlightPaneKeyRef.current = null;
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
-    [pane.key, onErrorToast, t],
+    [isAntigravityApp, pane.key, onErrorToast, t],
   );
 
-  // Reset UI state cleanly when switching standalone sessions
+  // Reset UI state & invalidate any in-flight request cleanly when switching sessions
   useEffect(() => {
-    setTranscript(null);
+    requestSeqRef.current += 1;
+    inFlightPaneKeyRef.current = null;
+    etagRef.current = null;
+    setRawTranscript(null);
     setLoading(true);
+    setRefreshing(false);
     stickBottomRef.current = true;
     setShowScrollBottom(false);
   }, [pane.key]);
@@ -524,52 +603,118 @@ export function StandaloneConversationView({
   return (
     <div
       data-standalone-conversation-view="true"
+      data-readonly-source={isAntigravityApp ? 'antigravity_app' : 'standalone'}
       className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]"
     >
-      {/* Compact Metadata Strip: Terminal Emulator, PID, TTY, Agent, CWD, Turn Count, Refresh */}
+      {/* Compact Metadata Strip: Antigravity App OR Standalone Terminal metadata */}
       <div
         data-standalone-header="true"
         className="shrink-0 border-b border-[var(--border-panel)] bg-[var(--bg-surface-1)] px-3 py-2 sm:px-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--text-secondary)] tabular-nums">
-            <span
-              data-standalone-terminal-badge="true"
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hover)]/75 bg-[var(--bg-surface-2)] px-2 py-0.5 text-[11px] font-semibold text-[var(--text-primary)]"
-              title={terminalApp ? `${terminalLabel} (${terminalApp})` : terminalLabel}
-            >
-              <AppWindow className="h-3 w-3 shrink-0 text-[var(--color-accent)]" />
-              <span>{terminalLabel}</span>
-            </span>
+            {isAntigravityApp ? (
+              <>
+                <span
+                  data-agy-app-badge="true"
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-monitoring)]/50 bg-[var(--bg-monitoring-tint)]/80 px-2 py-0.5 text-[11px] font-semibold text-[var(--color-monitoring)]"
+                >
+                  <Sparkles className="h-3 w-3 shrink-0" />
+                  <span>{t('common.antigravityApp')}</span>
+                </span>
 
-            <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2 py-0.5 font-mono-code text-[11px] text-[var(--text-secondary)]">
-              <Cpu className="h-3 w-3 shrink-0 opacity-70" />
-              <span>{t('standalone.pidLabel', { pid })}</span>
-            </span>
+                {isOpenInApp && (
+                  <span
+                    data-agy-app-open-badge="true"
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border-completed)]/55 bg-[var(--bg-completed-tint)]/80 px-2 py-0.5 text-[11px] font-semibold text-[var(--color-completed)]"
+                  >
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--color-completed)] am-pulse-attention" />
+                    <span>{t('agyApp.openInApp')}</span>
+                  </span>
+                )}
 
-            {tty && (
-              <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2 py-0.5 font-mono-code text-[11px] text-[var(--text-secondary)]">
-                <Terminal className="h-3 w-3 shrink-0 opacity-70" />
-                <span>{tty}</span>
-              </span>
-            )}
+                {projectName && (
+                  <span
+                    data-agy-app-project="true"
+                    className="inline-flex max-w-[160px] items-center gap-1 truncate rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)]"
+                    title={`${t('agyApp.projectLabel')}: ${projectName}`}
+                  >
+                    <Layers className="h-3 w-3 shrink-0 opacity-70" />
+                    <span className="truncate">{projectName}</span>
+                  </span>
+                )}
 
-            <AgentBadge kind={agentType} isAgent={pane.isAgent} />
+                {cwd && (
+                  <span
+                    className="inline-flex max-w-[200px] items-center gap-1 truncate rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-2)]/75 px-2 py-0.5 font-mono-code text-[11px] sm:max-w-[300px]"
+                    title={cwd}
+                  >
+                    <Folder className="h-3 w-3 shrink-0 opacity-70" />
+                    <span className="truncate">{shortenPath(cwd)}</span>
+                  </span>
+                )}
 
-            {modelName && (
-              <span className="hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 py-0.5 font-mono-code text-[10.5px] text-[var(--text-muted)] sm:inline-block">
-                {modelName}
-              </span>
-            )}
+                {modelName && (
+                  <span
+                    data-agy-app-model="true"
+                    className="inline-block max-w-[180px] truncate rounded-md border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2 py-0.5 font-mono-code text-[10.5px] text-[var(--text-muted)]"
+                    title={modelName}
+                  >
+                    {modelName}
+                  </span>
+                )}
 
-            {cwd && (
-              <span
-                className="inline-flex max-w-[220px] items-center gap-1 truncate rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-2)]/75 px-2 py-0.5 font-mono-code text-[11px] sm:max-w-[300px]"
-                title={cwd}
-              >
-                <Folder className="h-3 w-3 shrink-0 opacity-70" />
-                <span className="truncate">{shortenPath(cwd)}</span>
-              </span>
+                {subagentCount > 0 && (
+                  <span
+                    data-agy-app-subagents="true"
+                    className="inline-flex items-center gap-1 rounded-md border border-[var(--border-accent)]/40 bg-[var(--bg-accent-tint)]/75 px-2 py-0.5 text-[10.5px] font-medium text-[var(--color-accent)]"
+                  >
+                    <Users className="h-3 w-3 shrink-0" />
+                    <span>{t('agyApp.subagentCount', { count: subagentCount })}</span>
+                  </span>
+                )}
+              </>
+            ) : (
+              <>
+                <span
+                  data-standalone-terminal-badge="true"
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hover)]/75 bg-[var(--bg-surface-2)] px-2 py-0.5 text-[11px] font-semibold text-[var(--text-primary)]"
+                  title={terminalApp ? `${terminalLabel} (${terminalApp})` : terminalLabel}
+                >
+                  <AppWindow className="h-3 w-3 shrink-0 text-[var(--color-accent)]" />
+                  <span>{terminalLabel}</span>
+                </span>
+
+                <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2 py-0.5 font-mono-code text-[11px] text-[var(--text-secondary)]">
+                  <Cpu className="h-3 w-3 shrink-0 opacity-70" />
+                  <span>{t('standalone.pidLabel', { pid })}</span>
+                </span>
+
+                {tty && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2 py-0.5 font-mono-code text-[11px] text-[var(--text-secondary)]">
+                    <Terminal className="h-3 w-3 shrink-0 opacity-70" />
+                    <span>{tty}</span>
+                  </span>
+                )}
+
+                <AgentBadge kind={agentType} isAgent={pane.isAgent} />
+
+                {modelName && (
+                  <span className="hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 py-0.5 font-mono-code text-[10.5px] text-[var(--text-muted)] sm:inline-block">
+                    {modelName}
+                  </span>
+                )}
+
+                {cwd && (
+                  <span
+                    className="inline-flex max-w-[220px] items-center gap-1 truncate rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-2)]/75 px-2 py-0.5 font-mono-code text-[11px] sm:max-w-[300px]"
+                    title={cwd}
+                  >
+                    <Folder className="h-3 w-3 shrink-0 opacity-70" />
+                    <span className="truncate">{shortenPath(cwd)}</span>
+                  </span>
+                )}
+              </>
             )}
 
             {transcript && (transcript.totalTurns > 0 || transcriptSource !== 'none') && (
@@ -642,7 +787,9 @@ export function StandaloneConversationView({
           {loading && !transcript ? (
             <div className="flex flex-col items-center justify-center py-16 text-[var(--text-muted)]">
               <Loader2 className="h-5 w-5 animate-spin text-[var(--color-accent)]" />
-              <div className="mt-2.5 text-[12.5px]">{t('standalone.loadingTranscript')}</div>
+              <div className="mt-2.5 text-[12.5px]">
+                {isAntigravityApp ? t('agyApp.loadingTranscript') : t('standalone.loadingTranscript')}
+              </div>
             </div>
           ) : showEmptyProcessCard ? (
             <div
@@ -651,78 +798,136 @@ export function StandaloneConversationView({
             >
               <div className="flex items-start gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-header-strip)] px-4 py-3.5">
                 <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border-panel)] bg-[var(--bg-surface-2)] text-[var(--color-accent)]">
-                  <AppWindow className="h-4.5 w-4.5" strokeWidth={1.8} />
+                  {isAntigravityApp ? (
+                    <Sparkles className="h-4.5 w-4.5 text-[var(--color-monitoring)]" strokeWidth={1.8} />
+                  ) : (
+                    <AppWindow className="h-4.5 w-4.5" strokeWidth={1.8} />
+                  )}
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                      {t('standalone.emptyTitle')}
+                      {isAntigravityApp ? t('agyApp.emptyTitle') : t('standalone.emptyTitle')}
                     </h2>
                     <StatusLamp status={pane.status} unread={pane.unread} showLabel compact />
                   </div>
                   <p className="mt-1 text-[12px] leading-relaxed text-[var(--text-secondary)]">
-                    {transcriptSource === 'none'
-                      ? t('standalone.emptyHintNone')
-                      : t('standalone.emptyHintWaiting')}
+                    {isAntigravityApp
+                      ? t('agyApp.emptyHint')
+                      : transcriptSource === 'none'
+                        ? t('standalone.emptyHintNone')
+                        : t('standalone.emptyHintWaiting')}
                   </p>
                 </div>
               </div>
 
               <div className="divide-y divide-[var(--border-subtle)]/70 px-4 py-1 text-[12px]">
-                <div className="grid grid-cols-1 gap-x-6 gap-y-2 py-2.5 sm:grid-cols-2">
-                  <div className="flex items-baseline justify-between gap-3 sm:block">
-                    <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                      {t('standalone.fieldTerminal')}
-                    </div>
-                    <div className="mt-0.5 font-medium text-[var(--text-primary)]">
-                      {terminalLabel}
-                      {terminalApp && terminalApp.toLowerCase() !== terminalLabel.toLowerCase() && (
-                        <span className="ml-1.5 font-mono-code text-[11px] text-[var(--text-muted)]">
-                          ({terminalApp})
-                        </span>
+                {isAntigravityApp ? (
+                  <>
+                    <div className="grid grid-cols-1 gap-x-6 gap-y-2 py-2.5 sm:grid-cols-2">
+                      <div className="flex items-baseline justify-between gap-3 sm:block">
+                        <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                          {t('agyApp.fieldAppStatus')}
+                        </div>
+                        <div className="mt-0.5 font-medium text-[var(--text-primary)]">
+                          {isOpenInApp
+                            ? t('agyApp.openInApp')
+                            : isAppRunning
+                              ? t('agyApp.appRunning')
+                              : t('agyApp.appOffline')}
+                        </div>
+                      </div>
+
+                      {projectName && (
+                        <div className="flex items-baseline justify-between gap-3 sm:block">
+                          <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                            {t('agyApp.fieldProject')}
+                          </div>
+                          <div className="mt-0.5 font-medium text-[var(--text-primary)]">
+                            {projectName}
+                          </div>
+                        </div>
                       )}
                     </div>
-                  </div>
 
-                  <div className="flex items-baseline justify-between gap-3 sm:block">
-                    <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                      {t('standalone.fieldPid')} / {t('standalone.fieldTty')}
+                    <div className="py-2.5">
+                      <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                        {t('agyApp.fieldWorkspace')}
+                      </div>
+                      <div className="mt-0.5 break-all font-mono-code text-[12px] text-[var(--text-primary)]">
+                        {cwd || '—'}
+                      </div>
                     </div>
-                    <div className="mt-0.5 font-mono-code text-[var(--text-primary)] tabular-nums">
-                      {pid}
-                      {tty ? ` · ${tty}` : ''}
-                    </div>
-                  </div>
-                </div>
 
-                <div className="py-2.5">
-                  <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                    {t('standalone.fieldCwd')}
-                  </div>
-                  <div className="mt-0.5 break-all font-mono-code text-[12px] text-[var(--text-primary)]">
-                    {cwd || '—'}
-                  </div>
-                </div>
+                    {(agyMeta?.conversationId || pane.conversationId) && (
+                      <div className="py-2.5">
+                        <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                          {t('agyApp.fieldConversationId')}
+                        </div>
+                        <div className="mt-0.5 break-all font-mono-code text-[11.5px] text-[var(--text-secondary)]">
+                          {agyMeta?.conversationId || pane.conversationId}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-1 gap-x-6 gap-y-2 py-2.5 sm:grid-cols-2">
+                      <div className="flex items-baseline justify-between gap-3 sm:block">
+                        <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                          {t('standalone.fieldTerminal')}
+                        </div>
+                        <div className="mt-0.5 font-medium text-[var(--text-primary)]">
+                          {terminalLabel}
+                          {terminalApp && terminalApp.toLowerCase() !== terminalLabel.toLowerCase() && (
+                            <span className="ml-1.5 font-mono-code text-[11px] text-[var(--text-muted)]">
+                              ({terminalApp})
+                            </span>
+                          )}
+                        </div>
+                      </div>
 
-                {cmdline && (
-                  <div className="py-2.5">
-                    <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                      {t('standalone.fieldCmdline')}
+                      <div className="flex items-baseline justify-between gap-3 sm:block">
+                        <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                          {t('standalone.fieldPid')} / {t('standalone.fieldTty')}
+                        </div>
+                        <div className="mt-0.5 font-mono-code text-[var(--text-primary)] tabular-nums">
+                          {pid}
+                          {tty ? ` · ${tty}` : ''}
+                        </div>
+                      </div>
                     </div>
-                    <div className="mt-1 overflow-x-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-1.5 font-mono-code text-[11.5px] break-all text-[var(--text-secondary)]">
-                      {cmdline}
+
+                    <div className="py-2.5">
+                      <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                        {t('standalone.fieldCwd')}
+                      </div>
+                      <div className="mt-0.5 break-all font-mono-code text-[12px] text-[var(--text-primary)]">
+                        {cwd || '—'}
+                      </div>
                     </div>
-                  </div>
+
+                    {cmdline && (
+                      <div className="py-2.5">
+                        <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                          {t('standalone.fieldCmdline')}
+                        </div>
+                        <div className="mt-1 overflow-x-auto rounded-md border border-[var(--border-subtle)] bg-[var(--bg-inset)] px-2.5 py-1.5 font-mono-code text-[11.5px] break-all text-[var(--text-secondary)]">
+                          {cmdline}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="py-2.5">
+                      <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                        {t('standalone.fieldSource')}
+                      </div>
+                      <div className="mt-0.5 font-mono-code text-[12px] text-[var(--text-secondary)]">
+                        {transcriptSource === 'none' ? t('standalone.sourceNone') : transcriptSource}
+                      </div>
+                    </div>
+                  </>
                 )}
-
-                <div className="py-2.5">
-                  <div className="text-[11px] font-medium text-[var(--text-muted)]">
-                    {t('standalone.fieldSource')}
-                  </div>
-                  <div className="mt-0.5 font-mono-code text-[12px] text-[var(--text-secondary)]">
-                    {transcriptSource === 'none' ? t('standalone.sourceNone') : transcriptSource}
-                  </div>
-                </div>
 
                 {detectedProgress && (
                   <div className="py-2.5">
@@ -791,12 +996,20 @@ export function StandaloneConversationView({
         <div className="mx-auto flex max-w-4xl items-start gap-2 text-[11.5px] leading-snug text-[var(--text-muted)] sm:items-center">
           <span className="mt-0.5 inline-flex shrink-0 items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-1)] px-1.5 py-0.5 text-[10.5px] font-semibold text-[var(--text-secondary)] sm:mt-0">
             <Eye className="h-3 w-3 text-[var(--color-accent)]" />
-            <span>{t('standalone.readOnlyFooterTitle')}</span>
+            <span>
+              {isAntigravityApp
+                ? t('agyApp.readOnlyFooterTitle')
+                : t('standalone.readOnlyFooterTitle')}
+            </span>
           </span>
           <p className="m-0 min-w-0 flex-1 text-[var(--text-secondary)]">
-            {isMobile
-              ? t('standalone.readOnlyFooterCompact')
-              : t('standalone.readOnlyFooterDesc')}
+            {isAntigravityApp
+              ? isMobile
+                ? t('agyApp.readOnlyFooterCompact')
+                : t('agyApp.readOnlyFooterDesc')
+              : isMobile
+                ? t('standalone.readOnlyFooterCompact')
+                : t('standalone.readOnlyFooterDesc')}
           </p>
         </div>
       </div>

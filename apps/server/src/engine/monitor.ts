@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type {
+  AntigravityAppPaneMeta,
+  AntigravityAppTranscriptResponse,
   AppSettings,
   ConversationTranscriptResponse,
   CreateHostRequest,
@@ -18,6 +20,7 @@ import type {
   PaneCaptureResponse,
   PaneEventType,
   PaneInfo,
+  PaneSourceKind,
   RenameSessionRequest,
   SendFeishuMessageResponse,
   SshConfigHost,
@@ -27,19 +30,25 @@ import type {
   UpdateHostRequest,
 } from '@agent-monitor/shared';
 import {
+  ANTIGRAVITY_APP_SESSION_ID,
+  ANTIGRAVITY_APP_SESSION_NAME,
   KITTY_SESSION_ID,
   KITTY_SESSION_NAME,
   STANDALONE_SESSION_ID,
   STANDALONE_SESSION_NAME,
+  evaluateConversationArchive,
+  isAntigravityAppPaneId,
   isKittyPaneId,
+  isPersistentConversationSource,
   isStandalonePaneId,
   isVirtualSessionId,
   isVirtualSessionName,
   makePaneKey,
+  parseAntigravityAppPaneId,
   parsePaneKey,
   parseScopedTmuxPaneId,
 } from '@agent-monitor/shared';
-import type { AppDatabase, StoredHost } from '../db.js';
+import type { AppDatabase, PersistedPaneState, StoredHost } from '../db.js';
 import {
   LocalKittyDriver,
   type KittyListWindowsOptions,
@@ -60,6 +69,11 @@ import type {
 } from '../drivers/types.js';
 import { detectAgent } from '../enrichment/agent-detector.js';
 import { AgyEnricher } from '../enrichment/agy-enricher.js';
+import {
+  AntigravityAppMonitor,
+  type AntigravityAppSession,
+  type AntigravityAppTranscriptOptions,
+} from '../enrichment/antigravity-app.js';
 import { ClaudeCodexEnricher } from '../enrichment/claude-codex-enricher.js';
 import {
   FEISHU_SESSION_ID,
@@ -67,7 +81,6 @@ import {
   FEISHU_WINDOW_ID,
   FEISHU_WINDOW_NAME,
   FeishuAgentMonitor,
-  MAX_RECENT_FEISHU_SESSIONS,
   computeFeishuSessionSortTimestamp,
   isFeishuPaneId,
   resolveFeishuDisplayTitle,
@@ -86,6 +99,19 @@ import {
   type NativeEnrichmentSignal,
   type PaneRuntimeState,
 } from './state-machine.js';
+
+const MAX_ARCHIVED_PERSISTENT_PER_SOURCE = 120;
+
+export interface ArchiveStalePanesOptions {
+  olderThanDays: number;
+  sourceKind?: PaneSourceKind;
+  hostId?: string;
+}
+
+export interface ArchiveStalePanesResult {
+  archivedCount: number;
+  archivedKeys: string[];
+}
 
 export interface KittyDriverLike {
   listWindows(opts?: KittyListWindowsOptions): Promise<KittyRawWindow[]>;
@@ -126,6 +152,16 @@ export interface StandaloneMonitorLike {
   close?(): void;
 }
 
+export interface AntigravityAppMonitorLike {
+  isAvailable(): boolean;
+  listSessions(excludeConversationIds?: ReadonlySet<string>): AntigravityAppSession[];
+  getTranscript(
+    conversationId: string,
+    options?: AntigravityAppTranscriptOptions
+  ): AntigravityAppTranscriptResponse | null;
+  close?(): void;
+}
+
 export interface PaneTermStreamDriver {
   readonly isLocal: boolean;
   readonly paneId: string;
@@ -154,6 +190,7 @@ export interface MonitorEngineOptions {
   localDriver?: HostDriver;
   kittyDriver?: KittyDriverLike | null;
   standaloneMonitor?: StandaloneMonitorLike | null;
+  antigravityAppMonitor?: AntigravityAppMonitorLike | null;
   agyEnricher?: AgyEnricher;
   claudeCodexEnricher?: ClaudeCodexEnricher;
   feishuMonitor?: FeishuAgentMonitor | null;
@@ -198,6 +235,7 @@ export class MonitorEngine extends EventEmitter {
   private readonly localDriver: HostDriver;
   private readonly kittyDriver: KittyDriverLike | null;
   private readonly standaloneMonitor: StandaloneMonitorLike | null;
+  private readonly antigravityAppMonitor: AntigravityAppMonitorLike | null;
   private readonly sshDrivers = new Map<string, SshTmuxDriver>();
   private readonly agyEnricher: AgyEnricher;
   private readonly claudeCodexEnricher: ClaudeCodexEnricher;
@@ -237,6 +275,12 @@ export class MonitorEngine extends EventEmitter {
         : hasCustomLocalDriver
           ? null
           : new StandaloneAgentMonitor();
+    this.antigravityAppMonitor =
+      options.antigravityAppMonitor !== undefined
+        ? options.antigravityAppMonitor
+        : hasCustomLocalDriver
+          ? null
+          : new AntigravityAppMonitor();
     this.agyEnricher = options.agyEnricher ?? new AgyEnricher();
     this.claudeCodexEnricher = options.claudeCodexEnricher ?? new ClaudeCodexEnricher();
     this.feishuMonitor =
@@ -346,6 +390,7 @@ export class MonitorEngine extends EventEmitter {
     this.agyEnricher.close();
     this.feishuMonitor?.close();
     this.standaloneMonitor?.close?.();
+    this.antigravityAppMonitor?.close?.();
     await this.kittyDriver?.dispose?.();
     await this.localDriver.dispose();
     await Promise.all(Array.from(this.sshDrivers.values()).map((d) => d.dispose()));
@@ -564,9 +609,14 @@ export class MonitorEngine extends EventEmitter {
           now,
         });
 
+        const finalPane =
+          persisted?.archivedAt != null
+            ? this.applyPaneArchiveState(evaluated.pane, persisted, now)
+            : evaluated.pane;
+
         this.paneRuntime.set(paneKey, evaluated.runtime);
-        this.paneByKey.set(paneKey, evaluated.pane);
-        nextPanes.push(evaluated.pane);
+        this.paneByKey.set(paneKey, finalPane);
+        nextPanes.push(finalPane);
 
         if (evaluated.shouldPersist) {
           this.db.upsertPaneState(paneKey, {
@@ -580,10 +630,10 @@ export class MonitorEngine extends EventEmitter {
           });
         }
 
-        if (evaluated.emittedEvent) {
+        if (evaluated.emittedEvent && !finalPane.archived) {
           pendingEvents.push({
             event: evaluated.emittedEvent,
-            pane: evaluated.pane,
+            pane: finalPane,
             timestamp: now,
           });
         }
@@ -785,27 +835,16 @@ export class MonitorEngine extends EventEmitter {
           return a.fsess.chatId.localeCompare(b.fsess.chatId);
         });
 
-        const feishuEntries: typeof enrichedFeishu = [];
-        let idleKept = 0;
-        for (const entry of enrichedFeishu) {
-          const alwaysKeep =
-            entry.isRunning || entry.waitingForUser || entry.fsess.meta.activeGoals.length > 0;
-          if (alwaysKeep) {
-            feishuEntries.push(entry);
-          } else if (idleKept < MAX_RECENT_FEISHU_SESSIONS) {
-            feishuEntries.push(entry);
-            idleKept += 1;
-          }
-        }
+        const evaluatedFeishu: Array<{
+          fsess: (typeof allFeishuSessions)[number];
+          paneKey: string;
+          evaluated: ReturnType<typeof evaluatePaneTransition>;
+          pane: PaneInfo;
+          shouldClearPersistedArchive: boolean;
+        }> = [];
+        let archivedKept = 0;
 
-        if (feishuEntries.length > 0) {
-          rawSessionAttached.set(FEISHU_SESSION_ID, true);
-          rawWindowActive.set(FEISHU_WINDOW_ID, false);
-        }
-
-        feishuEntries.forEach(({ fsess, paneKey, agy, persisted, isRunning, waitingForUser }, idx) => {
-          seenKeys.add(paneKey);
-
+        for (const { fsess, paneKey, agy, persisted, isRunning, waitingForUser } of enrichedFeishu) {
           const raw: RawTmuxPane = {
             sessionId: FEISHU_SESSION_ID,
             sessionName: FEISHU_SESSION_NAME,
@@ -815,10 +854,10 @@ export class MonitorEngine extends EventEmitter {
             windowName: FEISHU_WINDOW_NAME,
             windowActive: false,
             paneId: fsess.paneId,
-            paneIndex: idx + 1,
+            paneIndex: evaluatedFeishu.length + 1,
             width: 120,
             height: 40,
-            windowPaneCount: feishuEntries.length,
+            windowPaneCount: 1,
             windowZoomed: false,
             active: false,
             dead: false,
@@ -885,37 +924,93 @@ export class MonitorEngine extends EventEmitter {
             now,
           });
 
+          const archiveEval = evaluateConversationArchive({
+            sourceKind: 'feishu',
+            status: evaluated.pane.status,
+            goalProgress: evaluated.pane.goalProgress,
+            pinned: evaluated.pane.pinned,
+            lastCompletedAt: evaluated.pane.lastCompletedAt,
+            lastPromptAt: evaluated.pane.lastPromptAt,
+            lastActivityAt: evaluated.pane.lastActivityAt,
+            latestReplyCapturedAt: evaluated.pane.latestReply?.capturedAt ?? null,
+            persistedArchivedAt: persisted?.archivedAt ?? null,
+            persistedUnarchivedAt: persisted?.unarchivedAt ?? null,
+            retentionDays: this.settings.conversationRetentionDays,
+            now,
+          });
+
+          if (archiveEval.archived) {
+            if (archivedKept >= MAX_ARCHIVED_PERSISTENT_PER_SOURCE) {
+              continue;
+            }
+            archivedKept += 1;
+          }
+
           const enrichedPane: PaneInfo = {
             ...evaluated.pane,
-            target: `feishu:${fsess.workspaceName}#${idx + 1}`,
             sourceKind: 'feishu',
             feishuMeta: fsess.meta,
+            ...(archiveEval.archived
+              ? {
+                  archived: true,
+                  archiveReason: archiveEval.archiveReason,
+                  archivedAt: archiveEval.archivedAt,
+                }
+              : {}),
           };
 
-          this.paneRuntime.set(paneKey, evaluated.runtime);
-          this.paneByKey.set(paneKey, enrichedPane);
-          nextPanes.push(enrichedPane);
+          evaluatedFeishu.push({
+            fsess,
+            paneKey,
+            evaluated,
+            pane: enrichedPane,
+            shouldClearPersistedArchive: archiveEval.shouldClearPersistedArchive,
+          });
+        }
 
-          if (evaluated.shouldPersist) {
-            this.db.upsertPaneState(paneKey, {
-              unread: evaluated.runtime.unread,
-              pinned: evaluated.runtime.pinned,
-              customAlias: evaluated.runtime.customAlias,
-              lastCompletedAt: evaluated.runtime.lastCompletedAt,
-              lastReadAt: evaluated.runtime.lastReadAt,
-              lastPromptAt: evaluated.runtime.lastPromptAt,
-              latestReply: evaluated.runtime.latestReply,
-            });
-          }
+        if (evaluatedFeishu.length > 0) {
+          rawSessionAttached.set(FEISHU_SESSION_ID, true);
+          rawWindowActive.set(FEISHU_WINDOW_ID, false);
+        }
 
-          if (evaluated.emittedEvent) {
-            pendingEvents.push({
-              event: evaluated.emittedEvent,
-              pane: enrichedPane,
-              timestamp: now,
-            });
+        evaluatedFeishu.forEach(
+          ({ fsess, paneKey, evaluated, pane, shouldClearPersistedArchive }, idx) => {
+            seenKeys.add(paneKey);
+            const finalPane: PaneInfo = {
+              ...pane,
+              paneIndex: idx + 1,
+              windowPaneCount: evaluatedFeishu.length,
+              target: `feishu:${fsess.workspaceName}#${idx + 1}`,
+            };
+
+            this.paneRuntime.set(paneKey, evaluated.runtime);
+            this.paneByKey.set(paneKey, finalPane);
+            nextPanes.push(finalPane);
+
+            if (evaluated.shouldPersist) {
+              this.db.upsertPaneState(paneKey, {
+                unread: evaluated.runtime.unread,
+                pinned: evaluated.runtime.pinned,
+                customAlias: evaluated.runtime.customAlias,
+                lastCompletedAt: evaluated.runtime.lastCompletedAt,
+                lastReadAt: evaluated.runtime.lastReadAt,
+                lastPromptAt: evaluated.runtime.lastPromptAt,
+                latestReply: evaluated.runtime.latestReply,
+              });
+            }
+            if (shouldClearPersistedArchive) {
+              this.db.clearPaneArchivedOnWake(paneKey, now);
+            }
+
+            if (evaluated.emittedEvent && !finalPane.archived) {
+              pendingEvents.push({
+                event: evaluated.emittedEvent,
+                pane: finalPane,
+                timestamp: now,
+              });
+            }
           }
-        });
+        );
       }
 
       // Append standalone non-tmux / non-managed-Kitty terminal agents under BOTH local host
@@ -978,6 +1073,9 @@ export class MonitorEngine extends EventEmitter {
             appSessions.forEach((sess, paneIdx) => {
               const paneKey = makePaneKey(hostId, sess.paneId);
               seenKeys.add(paneKey);
+              if (sess.conversationId) {
+                claimedConversationIds.add(sess.conversationId.toLowerCase());
+              }
 
               const raw: RawTmuxPane = {
                 sessionId: STANDALONE_SESSION_ID,
@@ -1078,6 +1176,259 @@ export class MonitorEngine extends EventEmitter {
         } catch (err) {
           this.logger?.warn(
             `Standalone agent monitor poll failed: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      }
+
+      // Append native Antigravity desktop App conversations under local host (`$antigravity-app` virtual group),
+      // strictly read-only, deduplicated against all claimed live conversations, grouped by project/workspace,
+      // and evaluated through the unified persistent conversation archive lifecycle.
+      if (driver.isLocal && this.antigravityAppMonitor?.isAvailable()) {
+        try {
+          const appSessions = this.antigravityAppMonitor.listSessions(claimedConversationIds);
+          const keptAppEntries: Array<{
+            sess: AntigravityAppSession;
+            paneKey: string;
+            groupName: string;
+            evaluated: ReturnType<typeof evaluatePaneTransition>;
+            pane: PaneInfo;
+            shouldClearPersistedArchive: boolean;
+            sortTs: number;
+          }> = [];
+          let archivedKept = 0;
+
+          for (const sess of appSessions) {
+            const paneKey = makePaneKey(hostId, sess.paneId);
+            const trimmedWorkspace =
+              sess.workspacePath && sess.workspacePath !== '[]'
+                ? sess.workspacePath.replace(/\/+$/, '')
+                : '';
+            const workspaceBase = trimmedWorkspace ? path.basename(trimmedWorkspace) : '';
+            const rawProject =
+              sess.projectName && sess.projectName.trim() && sess.projectName.trim() !== '[]'
+                ? sess.projectName.trim()
+                : '';
+            const normalizedProject =
+              rawProject && rawProject.includes('/')
+                ? path.basename(rawProject.replace(/\/+$/, ''))
+                : rawProject;
+            const rawGroup =
+              sess.groupName && sess.groupName.trim() && sess.groupName.trim() !== '[]'
+                ? sess.groupName.trim()
+                : '';
+            const groupName = normalizedProject || workspaceBase || rawGroup || 'default';
+            const windowId = `@agyapp:${groupName}`;
+
+            const raw: RawTmuxPane = {
+              sessionId: ANTIGRAVITY_APP_SESSION_ID,
+              sessionName: ANTIGRAVITY_APP_SESSION_NAME,
+              sessionAttached: sess.isAppRunning,
+              windowId,
+              windowIndex: 1,
+              windowName: groupName,
+              windowActive: sess.isOpenInApp,
+              paneId: sess.paneId,
+              paneIndex: 1,
+              width: 120,
+              height: 40,
+              windowPaneCount: 1,
+              windowZoomed: false,
+              active: sess.isOpenInApp,
+              dead: false,
+              currentCommand: 'antigravity-app',
+              paneTitle: sess.title || `Antigravity App · ${groupName}`,
+              currentPath: sess.workspacePath,
+              pid: sess.languageServerPid,
+            };
+
+            const native: NativeEnrichmentSignal = {
+              conversationTitle: sess.title,
+              status: sess.isRunning
+                ? 'CASCADE_RUN_STATUS_RUNNING'
+                : (sess.status || 'CASCADE_RUN_STATUS_IDLE'),
+              stepCount: sess.stepCount,
+              isRunning: sess.isRunning,
+              isMonitoring: sess.isMonitoring,
+              waitingForUser: sess.waitingForUser,
+              promptHint: sess.promptHint,
+              latestReply: sess.latestReply,
+              latestPrompt: sess.latestPrompt,
+              hasReplyForLatestPrompt: sess.isRunning ? false : sess.hasReplyForLatestPrompt,
+              currentProgress: sess.currentProgress,
+              goalProgress: sess.goalProgress,
+              lastModifiedMs:
+                Math.max(
+                  sess.latestReply?.capturedAt ?? 0,
+                  sess.lastModifiedMs ?? 0,
+                  sess.lastUserInputMs ?? 0
+                ) || sess.lastModifiedMs,
+              lastPromptAtMs: sess.lastPromptAtMs ?? sess.lastUserInputMs ?? null,
+              source: 'native',
+            };
+
+            const prevRuntime = this.paneRuntime.get(paneKey) ?? null;
+            const persisted = persistedMap.get(paneKey) ?? null;
+
+            const evaluated = evaluatePaneTransition({
+              hostId,
+              hostName: cache.hostInfo.name,
+              raw,
+              isAgent: true,
+              agentKind: sess.agentKind,
+              conversationId: sess.conversationId,
+              plainCapture: null,
+              native,
+              prev: prevRuntime,
+              persisted,
+              isInitialPoll,
+              silenceThresholdMs: this.settings.silenceThresholdMs,
+              now,
+            });
+
+            const archiveEval = evaluateConversationArchive({
+              sourceKind: 'antigravity_app',
+              status: evaluated.pane.status,
+              goalProgress: evaluated.pane.goalProgress,
+              pinned: evaluated.pane.pinned,
+              lastCompletedAt: evaluated.pane.lastCompletedAt,
+              lastPromptAt: evaluated.pane.lastPromptAt,
+              lastActivityAt: evaluated.pane.lastActivityAt,
+              latestReplyCapturedAt: evaluated.pane.latestReply?.capturedAt ?? null,
+              persistedArchivedAt: persisted?.archivedAt ?? null,
+              persistedUnarchivedAt: persisted?.unarchivedAt ?? null,
+              isOpenInApp: sess.meta.isOpenInApp === true,
+              isArchivedInApp: sess.meta.isArchivedInApp === true,
+              retentionDays: this.settings.conversationRetentionDays,
+              now,
+            });
+
+            if (archiveEval.archived) {
+              if (archivedKept >= MAX_ARCHIVED_PERSISTENT_PER_SOURCE) {
+                continue;
+              }
+              archivedKept += 1;
+            }
+
+            const enrichedPane: PaneInfo = {
+              ...evaluated.pane,
+              sourceKind: 'antigravity_app',
+              antigravityAppMeta: sess.meta,
+              ...(archiveEval.archived
+                ? {
+                    archived: true,
+                    archiveReason: archiveEval.archiveReason,
+                    archivedAt: archiveEval.archivedAt,
+                  }
+                : {}),
+            };
+
+            const sortTs = Math.max(
+              enrichedPane.lastCompletedAt ?? 0,
+              enrichedPane.latestReply?.capturedAt ?? 0,
+              enrichedPane.lastActivityAt ?? 0,
+              enrichedPane.lastPromptAt ?? 0,
+              sess.lastModifiedMs ?? 0
+            );
+
+            keptAppEntries.push({
+              sess,
+              paneKey,
+              groupName,
+              evaluated,
+              pane: enrichedPane,
+              shouldClearPersistedArchive: archiveEval.shouldClearPersistedArchive,
+              sortTs,
+            });
+          }
+
+          const grouped = new Map<string, typeof keptAppEntries>();
+          for (const entry of keptAppEntries) {
+            let list = grouped.get(entry.groupName);
+            if (!list) {
+              list = [];
+              grouped.set(entry.groupName, list);
+            }
+            list.push(entry);
+          }
+
+          const sortedGroups = Array.from(grouped.entries()).sort(([nameA, listA], [nameB, listB]) => {
+            const liveA = listA.some(
+              (e) =>
+                !e.pane.archived &&
+                (e.sess.isRunning || e.sess.waitingForUser || e.sess.isOpenInApp)
+            );
+            const liveB = listB.some(
+              (e) =>
+                !e.pane.archived &&
+                (e.sess.isRunning || e.sess.waitingForUser || e.sess.isOpenInApp)
+            );
+            if (liveA !== liveB) return liveA ? -1 : 1;
+
+            const activeA = listA.some((e) => !e.pane.archived);
+            const activeB = listB.some((e) => !e.pane.archived);
+            if (activeA !== activeB) return activeA ? -1 : 1;
+
+            const maxTsA = Math.max(...listA.map((e) => e.sortTs), 0);
+            const maxTsB = Math.max(...listB.map((e) => e.sortTs), 0);
+            if (maxTsB !== maxTsA) return maxTsB - maxTsA;
+
+            return nameA.localeCompare(nameB, undefined, { numeric: true, sensitivity: 'base' });
+          });
+
+          if (sortedGroups.length > 0) {
+            const anyAppRunning = keptAppEntries.some((e) => e.sess.isAppRunning);
+            rawSessionAttached.set(ANTIGRAVITY_APP_SESSION_ID, anyAppRunning);
+          }
+
+          sortedGroups.forEach(([groupName, groupEntries], groupIdx) => {
+            const windowId = `@agyapp:${groupName}`;
+            const windowIndex = groupIdx + 1;
+            const windowActive = groupEntries.some((e) => e.sess.isOpenInApp);
+            rawWindowActive.set(windowId, windowActive);
+
+            groupEntries.forEach((entry, paneIdx) => {
+              seenKeys.add(entry.paneKey);
+              const finalPane: PaneInfo = {
+                ...entry.pane,
+                windowId,
+                windowIndex,
+                windowName: groupName,
+                paneIndex: paneIdx + 1,
+                windowPaneCount: groupEntries.length,
+                target: `agyapp:${groupName}#${paneIdx + 1}`,
+              };
+
+              this.paneRuntime.set(entry.paneKey, entry.evaluated.runtime);
+              this.paneByKey.set(entry.paneKey, finalPane);
+              nextPanes.push(finalPane);
+
+              if (entry.evaluated.shouldPersist) {
+                this.db.upsertPaneState(entry.paneKey, {
+                  unread: entry.evaluated.runtime.unread,
+                  pinned: entry.evaluated.runtime.pinned,
+                  customAlias: entry.evaluated.runtime.customAlias,
+                  lastCompletedAt: entry.evaluated.runtime.lastCompletedAt,
+                  lastReadAt: entry.evaluated.runtime.lastReadAt,
+                  lastPromptAt: entry.evaluated.runtime.lastPromptAt,
+                  latestReply: entry.evaluated.runtime.latestReply,
+                });
+              }
+              if (entry.shouldClearPersistedArchive) {
+                this.db.clearPaneArchivedOnWake(entry.paneKey, now);
+              }
+
+              if (entry.evaluated.emittedEvent && !finalPane.archived) {
+                pendingEvents.push({
+                  event: entry.evaluated.emittedEvent,
+                  pane: finalPane,
+                  timestamp: now,
+                });
+              }
+            });
+          });
+        } catch (err) {
+          this.logger?.warn(
+            `Antigravity App monitor poll failed: ${err instanceof Error ? err.message : String(err)}`
           );
         }
       }
@@ -1297,6 +1648,7 @@ export class MonitorEngine extends EventEmitter {
 
     if (
       isStandalonePaneId(parsed.paneId) ||
+      isAntigravityAppPaneId(parsed.paneId) ||
       (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId))
     ) {
       return {
@@ -1366,11 +1718,18 @@ export class MonitorEngine extends EventEmitter {
     return isStandalonePaneId(paneId);
   }
 
+  private isAntigravityAppPane(paneId: string): boolean {
+    return isAntigravityAppPaneId(paneId);
+  }
+
   public async capturePane(paneKey: string, lines = 300): Promise<PaneCaptureResponse> {
     const parsed = parsePaneKey(paneKey);
     if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
     if (this.isStandalonePane(parsed.paneId)) {
       throw new Error('独立终端不支持终端截屏，请使用结构化对话记录接口');
+    }
+    if (this.isAntigravityAppPane(parsed.paneId)) {
+      throw new Error('Antigravity App 对话不支持终端截屏，请使用结构化对话记录接口');
     }
     if (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId)) {
       throw new Error('飞书会话不支持终端截屏，请使用对话记录接口');
@@ -1417,6 +1776,9 @@ export class MonitorEngine extends EventEmitter {
     if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
     if (this.isStandalonePane(parsed.paneId)) {
       throw new Error('独立终端仅支持只读监控，暂不支持直接发送输入');
+    }
+    if (this.isAntigravityAppPane(parsed.paneId)) {
+      throw new Error('Antigravity App 对话仅支持只读监控，暂不支持直接发送输入');
     }
     if (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId)) {
       await this.sendFeishuMessage(paneKey, text);
@@ -1498,6 +1860,31 @@ export class MonitorEngine extends EventEmitter {
     );
   }
 
+  public getAntigravityAppTranscript(
+    paneKey: string,
+    maxTurns = 40
+  ): AntigravityAppTranscriptResponse {
+    const parsed = parsePaneKey(paneKey);
+    if (!parsed || parsed.hostId !== 'local') {
+      throw new Error(`Invalid Antigravity App session paneKey: ${paneKey}`);
+    }
+    const parsedApp = parseAntigravityAppPaneId(parsed.paneId);
+    if (!parsedApp) {
+      throw new Error(`Invalid Antigravity App session paneKey: ${paneKey}`);
+    }
+    if (!this.antigravityAppMonitor) {
+      throw new Error('Antigravity App monitor unavailable');
+    }
+    const transcript = this.antigravityAppMonitor.getTranscript(parsedApp.conversationId, {
+      paneKey,
+      maxTurns,
+    });
+    if (!transcript) {
+      throw new Error(`Antigravity App conversation not found: ${paneKey}`);
+    }
+    return transcript;
+  }
+
   public getFeishuTranscript(paneKey: string, maxTurns = 40): ConversationTranscriptResponse {
     const parsed = parsePaneKey(paneKey);
     if (!parsed || parsed.hostId !== 'local' || !isFeishuPaneId(parsed.paneId)) {
@@ -1553,6 +1940,9 @@ export class MonitorEngine extends EventEmitter {
           await this.localDriver.sendText(tmuxParsed.paneId, text, true);
           this.setPaneRead(paneKey, false);
           this.setPaneRead(liveTmuxPane.key, false);
+          if (this.paneByKey.get(paneKey)?.archived) {
+            this.setPaneArchived(paneKey, false);
+          }
           setTimeout(() => void this.pollHost('local'), 250);
           return { ok: true, delivery: 'tmux', paneKey: liveTmuxPane.key };
         }
@@ -1562,6 +1952,9 @@ export class MonitorEngine extends EventEmitter {
     this.feishuMonitor.sendFollowUpMessage(parsed.paneId, text);
     if (this.paneByKey.has(paneKey)) {
       this.setPaneRead(paneKey, false);
+      if (this.paneByKey.get(paneKey)?.archived) {
+        this.setPaneArchived(paneKey, false);
+      }
     }
     setTimeout(() => void this.pollHost('local'), 180);
     return { ok: true, delivery: 'headless', paneKey };
@@ -1668,6 +2061,12 @@ export class MonitorEngine extends EventEmitter {
     if (targetName === STANDALONE_SESSION_NAME || targetName === STANDALONE_SESSION_ID) {
       throw new Error('standalone 虚拟分组不支持 tmux 会话改名');
     }
+    if (
+      targetName === ANTIGRAVITY_APP_SESSION_NAME ||
+      targetName === ANTIGRAVITY_APP_SESSION_ID
+    ) {
+      throw new Error('antigravity-app 虚拟分组不支持 tmux 会话改名');
+    }
     const driver = this.getDriver(req.hostId);
     if (!driver || !driver.renameSession) {
       throw new Error(`Session rename unsupported for host: ${req.hostId}`);
@@ -1681,6 +2080,9 @@ export class MonitorEngine extends EventEmitter {
     if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
     if (this.isStandalonePane(parsed.paneId)) {
       throw new Error('独立终端仅支持只读监控，暂不支持发送按键');
+    }
+    if (this.isAntigravityAppPane(parsed.paneId)) {
+      throw new Error('Antigravity App 对话仅支持只读监控，暂不支持发送按键');
     }
     if (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId)) {
       throw new Error('飞书会话不支持发送终端按键');
@@ -1711,6 +2113,9 @@ export class MonitorEngine extends EventEmitter {
     if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
     if (this.isStandalonePane(parsed.paneId)) {
       throw new Error('独立终端仅支持只读监控，暂不支持粘贴图片');
+    }
+    if (this.isAntigravityAppPane(parsed.paneId)) {
+      throw new Error('Antigravity App 对话仅支持只读监控，暂不支持粘贴图片');
     }
     if (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId)) {
       throw new Error('飞书会话请使用专用图片上传接口');
@@ -1752,6 +2157,7 @@ export class MonitorEngine extends EventEmitter {
     if (
       this.isLocalKittyPane(parsed.hostId, parsed.paneId) ||
       this.isStandalonePane(parsed.paneId) ||
+      this.isAntigravityAppPane(parsed.paneId) ||
       (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId))
     ) {
       throw new Error('仅 tmux 窗格支持缩放操作');
@@ -1801,6 +2207,7 @@ export class MonitorEngine extends EventEmitter {
     if (
       this.isLocalKittyPane(parsed.hostId, parsed.paneId) ||
       this.isStandalonePane(parsed.paneId) ||
+      this.isAntigravityAppPane(parsed.paneId) ||
       (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId))
     ) {
       throw new Error('仅 tmux 窗格支持临时调整窗口尺寸');
@@ -1856,18 +2263,224 @@ export class MonitorEngine extends EventEmitter {
     return updatedPane;
   }
 
+  private applyPaneArchiveState(
+    pane: PaneInfo,
+    persisted: PersistedPaneState | null,
+    now: number
+  ): PaneInfo {
+    const evalRes = evaluateConversationArchive({
+      sourceKind: pane.sourceKind ?? 'tmux',
+      status: pane.status,
+      goalProgress: pane.goalProgress,
+      pinned: pane.pinned,
+      lastCompletedAt: pane.lastCompletedAt,
+      lastPromptAt: pane.lastPromptAt,
+      lastActivityAt: pane.lastActivityAt,
+      latestReplyCapturedAt: pane.latestReply?.capturedAt ?? null,
+      persistedArchivedAt: persisted?.archivedAt ?? null,
+      persistedUnarchivedAt: persisted?.unarchivedAt ?? null,
+      isOpenInApp: pane.antigravityAppMeta?.isOpenInApp === true,
+      isArchivedInApp: pane.antigravityAppMeta?.isArchivedInApp === true,
+      retentionDays: this.settings.conversationRetentionDays,
+      now,
+    });
+
+    if (evalRes.shouldClearPersistedArchive) {
+      this.db.clearPaneArchivedOnWake(pane.key, now);
+    }
+
+    if (evalRes.archived) {
+      return {
+        ...pane,
+        archived: true,
+        archiveReason: evalRes.archiveReason,
+        archivedAt: evalRes.archivedAt,
+      };
+    }
+
+    if (
+      pane.archived !== undefined ||
+      pane.archiveReason !== undefined ||
+      pane.archivedAt !== undefined
+    ) {
+      const { archived: _a, archiveReason: _r, archivedAt: _t, ...clean } = pane;
+      return clean;
+    }
+    return pane;
+  }
+
+  private recomputeAllArchiveStates(now: number = Date.now()): void {
+    const persistedMap = this.db.getAllPaneStates();
+    let anyChanged = false;
+
+    for (const cache of this.hostCaches.values()) {
+      let hostChanged = false;
+      cache.panes = cache.panes.map((pane) => {
+        const persisted = persistedMap.get(pane.key) ?? null;
+        if (!isPersistentConversationSource(pane.sourceKind) && !pane.archived && !persisted?.archivedAt) {
+          return pane;
+        }
+        const nextPane = this.applyPaneArchiveState(pane, persisted, now);
+        if (
+          nextPane.archived !== pane.archived ||
+          nextPane.archiveReason !== pane.archiveReason ||
+          nextPane.archivedAt !== pane.archivedAt
+        ) {
+          hostChanged = true;
+          anyChanged = true;
+        }
+        this.paneByKey.set(nextPane.key, nextPane);
+        return nextPane;
+      });
+      if (hostChanged) {
+        cache.hostInfo = { ...cache.hostInfo, stats: computeHostStats(cache.panes) };
+      }
+    }
+
+    if (anyChanged) {
+      this.snapshot = this.rebuildSnapshot();
+      this.emit('snapshot', this.snapshot);
+    }
+  }
+
   public setPanePin(paneKey: string, pinned: boolean): PaneInfo | null {
     const pane = this.paneByKey.get(paneKey);
     const runtime = this.paneRuntime.get(paneKey);
+    const now = Date.now();
 
-    this.db.upsertPaneState(paneKey, { pinned });
+    const persisted = this.db.setPanePinned(paneKey, pinned, now);
 
     if (!pane || !runtime) return null;
 
     runtime.pinned = pinned;
-    const updatedPane: PaneInfo = { ...pane, pinned };
+    const updatedPane = this.applyPaneArchiveState({ ...pane, pinned }, persisted, now);
     this.updateCachedPane(updatedPane);
     return updatedPane;
+  }
+
+  public setPaneArchived(paneKey: string, archived: boolean): PaneInfo | null {
+    const pane = this.paneByKey.get(paneKey);
+    const runtime = this.paneRuntime.get(paneKey);
+    const now = Date.now();
+
+    if (pane) {
+      const isLive =
+        pane.status === 'running' ||
+        pane.status === 'needs_attention' ||
+        pane.status === 'monitoring' ||
+        Boolean(pane.goalProgress?.active);
+      if (archived && isLive) {
+        this.db.clearPaneArchivedOnWake(paneKey, now);
+        return pane;
+      }
+    }
+
+    const persisted = this.db.setPaneArchived(paneKey, archived, now);
+    if (!pane || !runtime) return null;
+
+    if (archived) {
+      runtime.pinned = false;
+      runtime.unread = false;
+      runtime.savedUnreadBeforeActive = false;
+      runtime.lastReadAt = now;
+      if (runtime.status === 'completed') {
+        runtime.status = 'idle';
+        runtime.statusReason = null;
+      }
+    }
+
+    const basePane: PaneInfo = {
+      ...pane,
+      pinned: runtime.pinned,
+      unread: runtime.unread,
+      lastReadAt: runtime.lastReadAt,
+      status: runtime.status,
+      statusReason: runtime.statusReason,
+    };
+
+    const updatedPane = this.applyPaneArchiveState(basePane, persisted, now);
+    this.updateCachedPane(updatedPane);
+    return updatedPane;
+  }
+
+  public archiveStalePanes(opts: ArchiveStalePanesOptions): ArchiveStalePanesResult {
+    const olderThanDays = Math.max(0, Math.min(365, Math.round(opts.olderThanDays)));
+    const now = Date.now();
+    const cutoffMs = olderThanDays === 0 ? Number.POSITIVE_INFINITY : now - olderThanDays * 86_400_000;
+
+    const candidateKeys: string[] = [];
+    for (const pane of this.paneByKey.values()) {
+      if (opts.hostId && pane.hostId !== opts.hostId) continue;
+      if (!isPersistentConversationSource(pane.sourceKind)) continue;
+      if (opts.sourceKind && pane.sourceKind !== opts.sourceKind) continue;
+      if (pane.archived) continue;
+      if (pane.pinned) continue;
+      if (pane.antigravityAppMeta?.isOpenInApp) continue;
+
+      const isLive =
+        pane.status === 'running' ||
+        pane.status === 'needs_attention' ||
+        pane.status === 'monitoring' ||
+        Boolean(pane.goalProgress?.active);
+      if (isLive) continue;
+
+      if (olderThanDays > 0) {
+        const recencyTs = Math.max(
+          pane.lastCompletedAt ?? 0,
+          pane.latestReply?.capturedAt ?? 0,
+          pane.lastActivityAt ?? 0,
+          pane.lastPromptAt ?? 0
+        );
+        if (recencyTs <= 0 || recencyTs >= cutoffMs) continue;
+      }
+
+      candidateKeys.push(pane.key);
+    }
+
+    const archivedKeys = this.db.archiveStalePanes(candidateKeys, now);
+    if (archivedKeys.length === 0) {
+      return { archivedCount: 0, archivedKeys: [] };
+    }
+
+    const archivedSet = new Set(archivedKeys);
+    for (const paneKey of archivedSet) {
+      const pane = this.paneByKey.get(paneKey);
+      const runtime = this.paneRuntime.get(paneKey);
+      if (!pane) continue;
+      if (runtime) {
+        runtime.pinned = false;
+        runtime.unread = false;
+        runtime.savedUnreadBeforeActive = false;
+        runtime.lastReadAt = now;
+        if (runtime.status === 'completed') {
+          runtime.status = 'idle';
+          runtime.statusReason = null;
+        }
+      }
+      const updatedPane: PaneInfo = {
+        ...pane,
+        pinned: false,
+        unread: false,
+        lastReadAt: now,
+        status: pane.status === 'completed' ? 'idle' : pane.status,
+        statusReason: pane.status === 'completed' ? null : pane.statusReason,
+        archived: true,
+        archiveReason: 'manual',
+        archivedAt: now,
+      };
+      this.paneByKey.set(paneKey, updatedPane);
+    }
+
+    for (const cache of this.hostCaches.values()) {
+      if (opts.hostId && cache.hostInfo.id !== opts.hostId) continue;
+      cache.panes = cache.panes.map((p) => this.paneByKey.get(p.key) ?? p);
+      cache.hostInfo = { ...cache.hostInfo, stats: computeHostStats(cache.panes) };
+    }
+
+    this.snapshot = this.rebuildSnapshot();
+    this.emit('snapshot', this.snapshot);
+
+    return { archivedCount: archivedKeys.length, archivedKeys };
   }
 
   public updatePaneMeta(paneKey: string, customAlias: string | null): PaneInfo | null {
@@ -1952,6 +2565,13 @@ export class MonitorEngine extends EventEmitter {
     ) {
       throw new Error('standalone 虚拟分组不支持直接创建 tmux 窗口或窗格');
     }
+    if (
+      targetSession === ANTIGRAVITY_APP_SESSION_NAME ||
+      targetSession === ANTIGRAVITY_APP_SESSION_ID ||
+      req.windowId?.startsWith('@agyapp:')
+    ) {
+      throw new Error('antigravity-app 虚拟分组不支持直接创建 tmux 窗口或窗格');
+    }
 
     let created: { paneId: string; sessionName: string; windowId: string; windowIndex: number };
     if (mode === 'pane') {
@@ -2033,6 +2653,9 @@ export class MonitorEngine extends EventEmitter {
     if (!parsed) throw new Error(`Invalid paneKey: ${paneKey}`);
     if (this.isStandalonePane(parsed.paneId)) {
       throw new Error('独立终端进程为只读监控对象，不支持从监控面板关闭');
+    }
+    if (this.isAntigravityAppPane(parsed.paneId)) {
+      throw new Error('Antigravity App 对话为只读监控对象，不支持关闭窗格，请使用归档功能');
     }
     if (parsed.hostId === 'local' && isFeishuPaneId(parsed.paneId)) {
       throw new Error('飞书虚拟会话不支持关闭窗格');
@@ -2205,7 +2828,14 @@ export class MonitorEngine extends EventEmitter {
   }
 
   public updateSettings(patch: Partial<AppSettings>): AppSettings {
+    const prevRetentionDays = this.settings.conversationRetentionDays;
     this.settings = this.db.updateSettings(patch);
+    if (
+      patch.conversationRetentionDays !== undefined ||
+      this.settings.conversationRetentionDays !== prevRetentionDays
+    ) {
+      this.recomputeAllArchiveStates(Date.now());
+    }
     if (this.running) {
       this.scheduleNextPoll();
     }

@@ -229,6 +229,7 @@ function buildHostSessionTrees(
     let sessMonitoring = 0;
     let sessAgents = 0;
     let sessTotal = 0;
+    let sessArchived = 0;
 
     for (const win of sess.windows.values()) {
       win.panes.sort((a, b) => a.paneIndex - b.paneIndex);
@@ -237,8 +238,15 @@ function buildHostSessionTrees(
       let runningCount = 0;
       let monitoringCount = 0;
       let agentPaneCount = 0;
+      let activePaneCount = 0;
+      let archivedCount = 0;
 
       for (const pane of win.panes) {
+        if (pane.archived) {
+          archivedCount++;
+          continue;
+        }
+        activePaneCount++;
         if (!isPaneActivelyWorkingShared(pane) && pane.status !== 'needs_attention' && pane.unread) {
           unreadCount++;
         }
@@ -260,7 +268,8 @@ function buildHostSessionTrees(
       sessRunning += runningCount;
       sessMonitoring += monitoringCount;
       sessAgents += agentPaneCount;
-      sessTotal += win.panes.length;
+      sessTotal += activePaneCount;
+      sessArchived += archivedCount;
 
       windows.push({
         windowId: win.windowId,
@@ -273,6 +282,7 @@ function buildHostSessionTrees(
         runningCount,
         monitoringCount,
         agentPaneCount,
+        ...(archivedCount > 0 ? { archivedCount } : {}),
       });
     }
 
@@ -290,6 +300,7 @@ function buildHostSessionTrees(
       monitoringCount: sessMonitoring,
       agentPaneCount: sessAgents,
       totalPaneCount: sessTotal,
+      ...(sessArchived > 0 ? { archivedCount: sessArchived } : {}),
     });
   }
 
@@ -327,7 +338,7 @@ export function materializeSnapshot(state: NormalizedSnapshot): MonitorSnapshot 
   const attentionQueue: AttentionItem[] = [];
   for (const item of state.attentionQueue) {
     const pane = state.panes[item.paneKey];
-    if (!pane) continue;
+    if (!pane || pane.archived) continue;
     attentionQueue.push({
       paneKey: item.paneKey,
       bucket: item.bucket,

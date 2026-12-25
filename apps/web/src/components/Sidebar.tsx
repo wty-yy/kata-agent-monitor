@@ -12,6 +12,8 @@ import { AnimatePresence, motion } from 'framer-motion';
 import clsx from 'clsx';
 import {
   AppWindow,
+  Archive,
+  ArchiveRestore,
   Check,
   CheckCheck,
   CheckCircle2,
@@ -24,25 +26,33 @@ import {
   History,
   LayoutGrid,
   MessageSquare,
+  MoreVertical,
   Pin,
   Plus,
   Search,
   Server,
+  Settings,
+  Sparkles,
   Terminal,
   X,
 } from 'lucide-react';
 import {
+  ANTIGRAVITY_APP_SESSION_ID,
+  DEFAULT_CONVERSATION_RETENTION_DAYS,
   KITTY_SESSION_ID,
   STANDALONE_SESSION_ID,
+  isPersistentConversationSource,
   isVirtualSessionId,
   renameSessionInOrder,
   reorderSessionNames,
   sortSessionsByOrder,
   wouldSessionReorderChange,
+  type ArchiveStaleRequest,
   type AttentionBucket,
   type AttentionItem,
   type HostTree,
   type PaneInfo,
+  type PaneSourceKind,
   type SessionDropPosition,
   type SessionOrderMap,
 } from '@agent-monitor/shared';
@@ -78,13 +88,129 @@ export interface PriorityQueueProps {
 
 type QueueTabKey = 'attention' | 'recent';
 
-type VirtualGroupKind = 'feishu' | 'kitty' | 'standalone';
+export type ArchiveViewFilter = 'active' | 'all' | 'archived';
+
+type VirtualGroupKind = 'feishu' | 'kitty' | 'standalone' | 'antigravity_app';
 
 function getVirtualGroupKind(sessionId: string): VirtualGroupKind | null {
   if (sessionId === '$feishu-agent') return 'feishu';
   if (sessionId === KITTY_SESSION_ID) return 'kitty';
   if (sessionId === STANDALONE_SESSION_ID) return 'standalone';
+  if (sessionId === ANTIGRAVITY_APP_SESSION_ID) return 'antigravity_app';
   return null;
+}
+
+function getPersistentGroupSourceKind(sessionId: string): PaneSourceKind | null {
+  if (sessionId === '$feishu-agent') return 'feishu';
+  if (sessionId === ANTIGRAVITY_APP_SESSION_ID) return 'antigravity_app';
+  return null;
+}
+
+function getPaneRecencyTs(pane: PaneInfo): number {
+  return Math.max(
+    pane.lastCompletedAt ?? 0,
+    pane.latestReply?.capturedAt ?? 0,
+    pane.lastActivityAt ?? 0,
+    pane.lastPromptAt ?? 0,
+  );
+}
+
+function isLiveConversationPane(pane: PaneInfo): boolean {
+  return (
+    pane.status === 'running' ||
+    pane.status === 'needs_attention' ||
+    pane.status === 'monitoring' ||
+    Boolean(pane.goalProgress?.active)
+  );
+}
+
+export function ArchiveFilterPills({
+  trees,
+  onlyAgents,
+  filter,
+  onChange,
+  className,
+}: {
+  trees: HostTree[];
+  onlyAgents: boolean;
+  filter: ArchiveViewFilter;
+  onChange: (next: ArchiveViewFilter) => void;
+  className?: string;
+}) {
+  const { t } = useI18n();
+  const { showFilter, archivedCount } = useMemo(() => {
+    let hasPersistentOrArchived = false;
+    let archived = 0;
+    for (const ht of trees) {
+      for (const s of ht.sessions) {
+        if (getPersistentGroupSourceKind(s.sessionId) !== null) {
+          hasPersistentOrArchived = true;
+        }
+        for (const w of s.windows) {
+          for (const p of w.panes) {
+            if (isPersistentConversationSource(p.sourceKind)) {
+              hasPersistentOrArchived = true;
+            }
+            if (p.archived) {
+              hasPersistentOrArchived = true;
+              if (!onlyAgents || p.isAgent) {
+                archived += 1;
+              }
+            }
+          }
+        }
+      }
+    }
+    return { showFilter: hasPersistentOrArchived, archivedCount: archived };
+  }, [onlyAgents, trees]);
+
+  if (!showFilter) return null;
+
+  const pills: Array<{ id: ArchiveViewFilter; label: string }> = [
+    { id: 'active', label: t('archive.filterActive') },
+    { id: 'all', label: t('archive.filterAll') },
+    {
+      id: 'archived',
+      label:
+        archivedCount > 0
+          ? t('archive.filterArchived', { count: archivedCount })
+          : t('archive.filterArchivedShort'),
+    },
+  ];
+
+  return (
+    <div
+      data-archive-filter-bar="true"
+      role="tablist"
+      aria-label={t('archive.filterAria')}
+      className={clsx(
+        'flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-inset)] p-0.5',
+        className,
+      )}
+    >
+      {pills.map((pill) => {
+        const active = filter === pill.id;
+        return (
+          <button
+            key={pill.id}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            data-archive-filter={pill.id}
+            onClick={() => onChange(pill.id)}
+            className={clsx(
+              'flex h-6 min-w-0 flex-1 items-center justify-center rounded-[4px] px-1.5 text-[11px] whitespace-nowrap transition-colors tabular-nums',
+              active
+                ? 'border border-[var(--border-hover)] bg-[var(--bg-surface-1)] font-semibold text-[var(--text-primary)] shadow-xs'
+                : 'border border-transparent font-medium text-[var(--text-muted)] hover:text-[var(--text-secondary)]',
+            )}
+          >
+            <span className="truncate">{pill.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
 }
 
 function PaneSourceTag({ pane }: { pane: PaneInfo }) {
@@ -121,6 +247,26 @@ function PaneSourceTag({ pane }: { pane: PaneInfo }) {
       >
         <MessageSquare className="h-2.5 w-2.5 shrink-0" />
         <span>{t('common.feishuTag')}</span>
+      </span>
+    );
+  }
+  if (pane.sourceKind === 'antigravity_app') {
+    return (
+      <span
+        data-source-tag="antigravity_app"
+        className="inline-flex shrink-0 items-center gap-0.5 rounded border border-[var(--border-monitoring)]/45 bg-[var(--bg-monitoring-tint)]/80 px-1 py-[1px] text-[10px] font-semibold leading-none text-[var(--color-monitoring)]"
+        title={
+          pane.antigravityAppMeta?.isOpenInApp ? t('agyApp.openInApp') : t('common.antigravityApp')
+        }
+      >
+        <Sparkles className="h-2.5 w-2.5 shrink-0" />
+        <span>{t('common.antigravityTag')}</span>
+        {pane.antigravityAppMeta?.isOpenInApp && (
+          <span
+            data-app-open-dot="true"
+            className="ml-0.5 h-1.5 w-1.5 rounded-full bg-[var(--color-completed)]"
+          />
+        )}
       </span>
     );
   }
@@ -890,7 +1036,13 @@ export interface HostTreeSectionProps {
   selectedPaneKey: string | null;
   onlyAgents: boolean;
   searchQuery: string;
+  archiveFilter?: ArchiveViewFilter;
+  conversationRetentionDays?: number;
   onSelectPane: (paneKey: string) => void;
+  onTogglePin?: (paneKey: string, pinned: boolean) => void;
+  onSetPaneArchived?: (paneKey: string, archived: boolean) => void;
+  onArchiveStale?: (req: ArchiveStaleRequest) => Promise<unknown> | void;
+  onOpenSettings?: () => void;
   onNewWindow: (hostId: string, sessionName: string) => void;
   onNewPane?: (
     hostId: string,
@@ -903,13 +1055,28 @@ export interface HostTreeSectionProps {
   onToggleSession?: (sessionKey: string) => void;
 }
 
+interface BatchMenuState {
+  sessionKey: string;
+  hostId: string;
+  sourceKind: PaneSourceKind;
+  sessionName: string;
+  top: number;
+  left: number;
+}
+
 export function HostTreeSection({
   trees,
   selectedHostId,
   selectedPaneKey,
   onlyAgents,
   searchQuery,
+  archiveFilter = 'active',
+  conversationRetentionDays = DEFAULT_CONVERSATION_RETENTION_DAYS,
   onSelectPane,
+  onTogglePin,
+  onSetPaneArchived,
+  onArchiveStale,
+  onOpenSettings,
   onNewWindow,
   onNewPane,
   onRenameSession,
@@ -928,12 +1095,17 @@ export function HostTreeSection({
   );
   const [collapsedWindows, setCollapsedWindows] = useState<Record<string, boolean>>({});
   const [searchCollapsedWindows, setSearchCollapsedWindows] = useState<Record<string, boolean>>({});
+  const [expandedArchivedDrawers, setExpandedArchivedDrawers] = useState<Record<string, boolean>>(
+    {},
+  );
+  const [openBatchMenu, setOpenBatchMenu] = useState<BatchMenuState | null>(null);
   const [renamingSessionKey, setRenamingSessionKey] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [renamingBusy, setRenamingBusy] = useState(false);
   const [activeDrag, setActiveDrag] = useState<ActiveSessionDrag | null>(null);
 
   const sectionRef = useRef<HTMLElement | null>(null);
+  const batchMenuRef = useRef<HTMLDivElement | null>(null);
   const sessionCardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const activeDragRef = useRef<ActiveSessionDrag | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
@@ -946,6 +1118,30 @@ export function HostTreeSection({
       dragCleanupRef.current?.();
     };
   }, []);
+
+  useEffect(() => {
+    if (!openBatchMenu) return;
+    const close = () => setOpenBatchMenu(null);
+    const onMouseDown = (ev: MouseEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (batchMenuRef.current?.contains(target)) return;
+      if (target?.closest('[data-persistent-group-menu]')) return;
+      close();
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') close();
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', close, true);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('scroll', close, true);
+    };
+  }, [openBatchMenu]);
 
   const commitSessionRename = useCallback(
     async (hostId: string, oldName: string) => {
@@ -992,21 +1188,60 @@ export function HostTreeSection({
     return sortedTrees.map((hostTree) => {
       const sessions = hostTree.sessions
         .map((session) => {
+          const drawerArchivedPanes: PaneInfo[] = [];
           const windows = session.windows
             .map((win) => {
-              const panes = win.panes.filter((p) => {
+              const matched = win.panes.filter((p) => {
                 if (onlyAgents && !p.isAgent) return false;
                 return matchesPaneSearch(p, searchQuery);
               });
-              return { ...win, panes };
+
+              if (searching) {
+                const ordered = [...matched].sort(
+                  (a, b) => Number(Boolean(a.archived)) - Number(Boolean(b.archived)),
+                );
+                return { ...win, panes: ordered };
+              }
+
+              if (archiveFilter === 'active') {
+                const activePanes: PaneInfo[] = [];
+                for (const p of matched) {
+                  if (p.archived) {
+                    drawerArchivedPanes.push(p);
+                  } else {
+                    activePanes.push(p);
+                  }
+                }
+                return { ...win, panes: activePanes };
+              }
+
+              if (archiveFilter === 'archived') {
+                return { ...win, panes: matched.filter((p) => Boolean(p.archived)) };
+              }
+
+              // archiveFilter === 'all'
+              const ordered = [...matched].sort(
+                (a, b) => Number(Boolean(a.archived)) - Number(Boolean(b.archived)),
+              );
+              return { ...win, panes: ordered };
             })
             .filter((w) => w.panes.length > 0);
-          return { ...session, windows };
+
+          drawerArchivedPanes.sort((a, b) => getPaneRecencyTs(b) - getPaneRecencyTs(a));
+
+          return { ...session, windows, drawerArchivedPanes };
         })
-        .filter((s) => s.windows.length > 0 || (!searching && !onlyAgents));
+        .filter((s) => {
+          if (searching) return s.windows.length > 0;
+          if (archiveFilter === 'archived') return s.windows.length > 0;
+          if (archiveFilter === 'active') {
+            return s.windows.length > 0 || s.drawerArchivedPanes.length > 0 || !onlyAgents;
+          }
+          return s.windows.length > 0 || !onlyAgents;
+        });
       return { ...hostTree, sessions };
     });
-  }, [onlyAgents, searchQuery, searching, sortedTrees]);
+  }, [archiveFilter, onlyAgents, searchQuery, searching, sortedTrees]);
 
   fullOrderedNamesByHostRef.current = useMemo(() => {
     const map: Record<string, string[]> = {};
@@ -1224,7 +1459,10 @@ export function HostTreeSection({
     (sum, ht) =>
       sum +
       ht.sessions.reduce(
-        (sSum, s) => sSum + s.windows.reduce((wSum, w) => wSum + w.panes.length, 0),
+        (sSum, s) =>
+          sSum +
+          s.windows.reduce((wSum, w) => wSum + w.panes.length, 0) +
+          s.drawerArchivedPanes.length,
         0,
       ),
     0,
@@ -1250,11 +1488,23 @@ export function HostTreeSection({
     setCollapsedWindows((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
+  const toggleArchivedDrawer = (sessionKey: string) => {
+    setExpandedArchivedDrawers((prev) => ({ ...prev, [sessionKey]: !prev[sessionKey] }));
+  };
+
+  const batchArchiveDays =
+    conversationRetentionDays > 0 ? conversationRetentionDays : DEFAULT_CONVERSATION_RETENTION_DAYS;
+
   return (
     <section ref={sectionRef} className="flex flex-col pb-3">
-      {filteredTrees.length === 0 || (totalMatchedPanes === 0 && searching) ? (
+      {filteredTrees.length === 0 ||
+      (totalMatchedPanes === 0 && (searching || archiveFilter === 'archived')) ? (
         <div className="px-3.5 py-6 text-center text-[12px] text-[var(--text-muted)]">
-          {searching ? t('tree.emptySearch') : t('tree.emptyScope')}
+          {searching
+            ? t('tree.emptySearch')
+            : archiveFilter === 'archived'
+              ? t('archive.emptyArchived')
+              : t('tree.emptyScope')}
         </div>
       ) : (
         <div className="space-y-2.5 p-2.5">
@@ -1299,9 +1549,17 @@ export function HostTreeSection({
                     const cardRefKey = `${hostTree.host.id}::${session.sessionName}`;
                     const isSessionCollapsed = Boolean(collapsedSessions[sessionKey]);
                     const virtualGroupKind = getVirtualGroupKind(session.sessionId);
+                    const persistentSourceKind = getPersistentGroupSourceKind(session.sessionId);
                     const isVirtualGroup = isVirtualSessionId(session.sessionId);
                     const isExternalSocketSession = Boolean(session.tmuxSocket);
                     const canMutateSession = !isVirtualGroup && !isExternalSocketSession;
+                    const drawerArchivedCount = session.drawerArchivedPanes.length;
+                    const hasZeroActiveOnlyArchived =
+                      !searching &&
+                      archiveFilter === 'active' &&
+                      session.windows.length === 0 &&
+                      drawerArchivedCount > 0;
+                    const isDrawerExpanded = Boolean(expandedArchivedDrawers[sessionKey]);
                     const isRenamingThis = renamingSessionKey === sessionKey;
                     const canReorder = hostTree.sessions.length > 1 && !isRenamingThis;
                     const isBeingDragged =
@@ -1446,12 +1704,22 @@ export function HostTreeSection({
                                   {virtualGroupKind === 'standalone' && (
                                     <AppWindow className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" />
                                   )}
+                                  {virtualGroupKind === 'antigravity_app' && (
+                                    <Sparkles className="h-3 w-3 shrink-0 text-[var(--color-monitoring)]" />
+                                  )}
                                   <span className="truncate font-mono-code text-[12px] font-semibold text-[var(--text-primary)]">
                                     {session.sessionName}
                                   </span>
                                   {virtualGroupKind === 'feishu' ? (
                                     <span className="shrink-0 rounded border border-[var(--border-accent)]/35 bg-[var(--bg-accent-tint)] px-1 py-[1px] text-[9.5px] font-semibold leading-none text-[var(--color-accent)]">
                                       {t('common.feishuTag')}
+                                    </span>
+                                  ) : virtualGroupKind === 'antigravity_app' ? (
+                                    <span
+                                      data-virtual-badge="antigravity_app"
+                                      className="shrink-0 rounded border border-[var(--border-monitoring)]/45 bg-[var(--bg-monitoring-tint)]/80 px-1 py-[1px] text-[9.5px] font-semibold leading-none text-[var(--color-monitoring)]"
+                                    >
+                                      {t('common.antigravityAppBadge')}
                                     </span>
                                   ) : virtualGroupKind === 'kitty' ? (
                                     <span
@@ -1498,6 +1766,16 @@ export function HostTreeSection({
                             )}
 
                             <div className="flex shrink-0 items-center gap-1 tabular-nums">
+                              {hasZeroActiveOnlyArchived && (
+                                <span
+                                  data-zero-active-summary="true"
+                                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-1)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-muted)]"
+                                >
+                                  {t('archive.groupSummaryZeroActive', {
+                                    count: drawerArchivedCount,
+                                  })}
+                                </span>
+                              )}
                               {sAttention > 0 && (
                                 <span className="rounded bg-[var(--bg-attention-tint)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--color-attention)]">
                                   {sAttention}
@@ -1520,6 +1798,50 @@ export function HostTreeSection({
                                 >
                                   {sMonitoring}
                                 </span>
+                              )}
+                              {persistentSourceKind && (onArchiveStale || onOpenSettings) && (
+                                <button
+                                  type="button"
+                                  data-session-no-drag="true"
+                                  data-persistent-group-menu={session.sessionName}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    const rect = e.currentTarget.getBoundingClientRect();
+                                    const menuWidth = 208;
+                                    const left = Math.max(
+                                      8,
+                                      Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - 8),
+                                    );
+                                    const top = Math.max(
+                                      8,
+                                      Math.min(rect.bottom + 4, window.innerHeight - 140),
+                                    );
+                                    setOpenBatchMenu((prev) =>
+                                      prev?.sessionKey === sessionKey
+                                        ? null
+                                        : {
+                                            sessionKey,
+                                            hostId: hostTree.host.id,
+                                            sourceKind: persistentSourceKind,
+                                            sessionName: session.sessionName,
+                                            top,
+                                            left,
+                                          },
+                                    );
+                                  }}
+                                  className={clsx(
+                                    'flex h-6 w-6 items-center justify-center rounded transition-colors',
+                                    openBatchMenu?.sessionKey === sessionKey
+                                      ? 'bg-[var(--bg-active)] text-[var(--text-primary)]'
+                                      : 'text-[var(--text-muted)] opacity-85 hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)] hover:opacity-100',
+                                  )}
+                                  title={t('archive.batchMenuTitle')}
+                                  aria-label={t('archive.batchMenuTitle')}
+                                  aria-haspopup="menu"
+                                  aria-expanded={openBatchMenu?.sessionKey === sessionKey}
+                                >
+                                  <MoreVertical className="h-3.5 w-3.5" />
+                                </button>
                               )}
                               {canMutateSession && onRenameSession && !isRenamingThis && (
                                 <button
@@ -1668,6 +1990,8 @@ export function HostTreeSection({
                                                     pane={pane}
                                                     selected={selectedPaneKey === pane.key}
                                                     onSelect={() => onSelectPane(pane.key)}
+                                                    onTogglePin={onTogglePin}
+                                                    onSetPaneArchived={onSetPaneArchived}
                                                   />
                                                 ))}
                                               </motion.div>
@@ -1677,6 +2001,67 @@ export function HostTreeSection({
                                       </div>
                                     );
                                   })}
+
+                                  {/* Per-group collapsed History / Archived footer drawer in Active mode */}
+                                  {!searching &&
+                                    archiveFilter === 'active' &&
+                                    drawerArchivedCount > 0 && (
+                                      <div
+                                        className={clsx(
+                                          session.windows.length > 0 &&
+                                            'mt-1 border-t border-[var(--border-subtle)]/80 pt-1',
+                                        )}
+                                      >
+                                        <button
+                                          type="button"
+                                          data-archived-drawer-toggle={session.sessionName}
+                                          aria-expanded={isDrawerExpanded}
+                                          onClick={() => toggleArchivedDrawer(sessionKey)}
+                                          className="flex h-7 w-full items-center justify-between gap-2 rounded-md px-2 text-left text-[11.5px] font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)]"
+                                        >
+                                          <span className="flex min-w-0 items-center gap-1.5">
+                                            <ChevronRight
+                                              className={clsx(
+                                                'h-3 w-3 shrink-0 transition-transform duration-150',
+                                                isDrawerExpanded && 'rotate-90',
+                                              )}
+                                            />
+                                            <Archive className="h-3 w-3 shrink-0 opacity-80" />
+                                            <span className="truncate tabular-nums">
+                                              {t('archive.drawerLabel', {
+                                                count: drawerArchivedCount,
+                                              })}
+                                            </span>
+                                          </span>
+                                        </button>
+
+                                        <AnimatePresence initial={false}>
+                                          {isDrawerExpanded && (
+                                            <motion.div
+                                              key="archived-drawer-body"
+                                              initial={{ height: 0, opacity: 0 }}
+                                              animate={{ height: 'auto', opacity: 1 }}
+                                              exit={{ height: 0, opacity: 0 }}
+                                              transition={{ duration: 0.16, ease: 'easeOut' }}
+                                              className="overflow-hidden"
+                                            >
+                                              <div className="mt-0.5 space-y-0.5 pl-1">
+                                                {session.drawerArchivedPanes.map((pane) => (
+                                                  <TreePaneRow
+                                                    key={pane.key}
+                                                    pane={pane}
+                                                    selected={selectedPaneKey === pane.key}
+                                                    onSelect={() => onSelectPane(pane.key)}
+                                                    onTogglePin={onTogglePin}
+                                                    onSetPaneArchived={onSetPaneArchived}
+                                                  />
+                                                ))}
+                                              </div>
+                                            </motion.div>
+                                          )}
+                                        </AnimatePresence>
+                                      </div>
+                                    )}
                                 </motion.div>
                               </motion.div>
                             )}
@@ -1725,12 +2110,19 @@ export function HostTreeSection({
             {activeDrag.virtualGroupKind === 'standalone' && (
               <AppWindow className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" />
             )}
+            {activeDrag.virtualGroupKind === 'antigravity_app' && (
+              <Sparkles className="h-3 w-3 shrink-0 text-[var(--color-monitoring)]" />
+            )}
             <span className="truncate font-mono-code text-[12px] font-semibold text-[var(--text-primary)]">
               {activeDrag.sessionName}
             </span>
             {activeDrag.virtualGroupKind === 'feishu' ? (
               <span className="shrink-0 rounded border border-[var(--border-accent)]/35 bg-[var(--bg-accent-tint)] px-1 py-[1px] text-[9.5px] font-semibold leading-none text-[var(--color-accent)]">
                 {t('common.feishuTag')}
+              </span>
+            ) : activeDrag.virtualGroupKind === 'antigravity_app' ? (
+              <span className="shrink-0 rounded border border-[var(--border-monitoring)]/45 bg-[var(--bg-monitoring-tint)]/80 px-1 py-[1px] text-[9.5px] font-semibold leading-none text-[var(--color-monitoring)]">
+                {t('common.antigravityAppBadge')}
               </span>
             ) : activeDrag.virtualGroupKind === 'kitty' ? (
               <span className="shrink-0 rounded border border-[var(--border-running)]/45 bg-[var(--bg-running-tint)]/80 px-1 py-[1px] text-[9.5px] font-semibold leading-none text-[var(--color-cyan)]">
@@ -1748,6 +2140,84 @@ export function HostTreeSection({
           </div>,
           document.body,
         )}
+
+      {/* Portal-anchored batch cleanup menu for persistent virtual groups */}
+      {openBatchMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={batchMenuRef}
+            role="menu"
+            data-persistent-batch-menu="true"
+            style={{
+              top: `${openBatchMenu.top}px`,
+              left: `${openBatchMenu.left}px`,
+            }}
+            className="fixed z-50 w-52 overflow-hidden rounded-lg border border-[var(--border-hover)] bg-[var(--bg-surface-1)] py-1 shadow-[var(--shadow-floating)]"
+          >
+            {onArchiveStale && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-batch-action="archive-older"
+                  onClick={() => {
+                    const req: ArchiveStaleRequest = {
+                      olderThanDays: batchArchiveDays,
+                      sourceKind: openBatchMenu.sourceKind,
+                      hostId: openBatchMenu.hostId,
+                    };
+                    setOpenBatchMenu(null);
+                    void onArchiveStale(req);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                >
+                  <Archive className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                  <span className="truncate">
+                    {t('archive.batchArchiveOlder', { days: batchArchiveDays })}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-batch-action="archive-all-idle"
+                  onClick={() => {
+                    const req: ArchiveStaleRequest = {
+                      olderThanDays: 0,
+                      sourceKind: openBatchMenu.sourceKind,
+                      hostId: openBatchMenu.hostId,
+                    };
+                    setOpenBatchMenu(null);
+                    void onArchiveStale(req);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)]"
+                >
+                  <Archive className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                  <span className="truncate">{t('archive.batchArchiveAllIdle')}</span>
+                </button>
+              </>
+            )}
+            {onOpenSettings && (
+              <>
+                {onArchiveStale && <div className="my-1 border-t border-[var(--border-subtle)]" />}
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-batch-action="open-settings"
+                  onClick={() => {
+                    setOpenBatchMenu(null);
+                    onOpenSettings();
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Settings className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                  <span className="truncate">{t('archive.batchOpenSettings')}</span>
+                </button>
+              </>
+            )}
+          </div>,
+          document.body,
+        )}
     </section>
   );
 }
@@ -1756,56 +2226,187 @@ function TreePaneRow({
   pane,
   selected,
   onSelect,
+  onTogglePin,
+  onSetPaneArchived,
 }: {
   pane: PaneInfo;
   selected: boolean;
   onSelect: () => void;
+  onTogglePin?: (paneKey: string, pinned: boolean) => void;
+  onSetPaneArchived?: (paneKey: string, archived: boolean) => void;
 }) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const title = getPaneDisplayTitle(pane, locale);
+  const isArchived = Boolean(pane.archived);
+  const isPersistent = isPersistentConversationSource(pane.sourceKind);
+  const isLive = isLiveConversationPane(pane);
   const isActive =
     pane.status === 'running' || pane.status === 'monitoring' || Boolean(pane.goalProgress?.active);
-  const effectiveUnread = isActive ? false : pane.unread;
+  const effectiveUnread = isActive || isArchived ? false : pane.unread;
+  const isOpenInApp =
+    pane.sourceKind === 'antigravity_app' && Boolean(pane.antigravityAppMeta?.isOpenInApp);
+  const showQuickActions =
+    (isArchived && Boolean(onSetPaneArchived || onTogglePin)) ||
+    (isPersistent && !isArchived && Boolean(onSetPaneArchived || onTogglePin));
+
   return (
-    <button
-      type="button"
+    <div
+      role="button"
+      tabIndex={0}
+      data-tree-pane-row={pane.key}
+      data-archived={isArchived ? 'true' : undefined}
       onClick={onSelect}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onSelect();
+        }
+      }}
       className={clsx(
-        'flex min-h-[34px] w-full items-center justify-between gap-2 rounded-md border px-2 py-1.5 text-left',
+        'group/row flex min-h-[34px] w-full cursor-pointer items-center justify-between gap-1.5 rounded-md border px-2 py-1.5 text-left transition-colors',
         selected
           ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--text-primary)]'
-          : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+          : isArchived
+            ? 'border-transparent text-[var(--text-muted)] opacity-80 hover:bg-[var(--bg-hover)] hover:text-[var(--text-secondary)] hover:opacity-100'
+            : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
       )}
-      title={`${pane.target} · ${pane.currentCommand} · ${pane.currentPath}`}
+      title={[
+        pane.target,
+        pane.sourceKind === 'antigravity_app'
+          ? pane.antigravityAppMeta?.projectName || t('common.antigravityApp')
+          : pane.currentCommand,
+        pane.currentPath,
+      ]
+        .filter(Boolean)
+        .join(' · ')}
     >
-      <span className="flex min-w-0 items-center gap-2">
-        <StatusLamp status={pane.status} unread={effectiveUnread} pinned={pane.pinned} />
+      <span className="flex min-w-0 flex-1 items-center gap-2">
+        {isArchived ? (
+          <Archive className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
+        ) : (
+          <StatusLamp status={pane.status} unread={effectiveUnread} pinned={pane.pinned} />
+        )}
         <span
           className={clsx(
             'truncate text-[12px]',
-            selected || effectiveUnread || pane.status === 'needs_attention'
-              ? 'font-medium text-[var(--text-primary)]'
-              : 'text-[var(--text-secondary)]',
+            isArchived
+              ? 'text-[var(--text-muted)]'
+              : selected || effectiveUnread || pane.status === 'needs_attention'
+                ? 'font-medium text-[var(--text-primary)]'
+                : 'text-[var(--text-secondary)]',
           )}
         >
           {title}
         </span>
+        {isOpenInApp && (
+          <span
+            data-app-open-dot="true"
+            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--color-completed)]"
+            title={t('agyApp.openInApp')}
+          />
+        )}
       </span>
 
-      <span className="flex shrink-0 items-center gap-1.5 tabular-nums">
-        {pane.goalProgress?.active && <GoalProgressChip progress={pane.goalProgress} />}
-        <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />
-        <span className="font-mono-code text-[10px] text-[var(--text-muted)]">
-          {pane.sourceKind === 'standalone'
-            ? `#${pane.pid}`
-            : pane.sourceKind === 'kitty'
-              ? `#${pane.kittyMeta?.windowId ?? pane.paneIndex}`
-              : pane.sourceKind === 'feishu'
-                ? `#${pane.paneIndex}`
-                : `.${pane.paneIndex}`}
+      <span className="flex shrink-0 items-center gap-1 tabular-nums">
+        {isArchived && (
+          <span
+            data-archived-badge="true"
+            className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-1 py-[1px] text-[9.5px] font-medium leading-none text-[var(--text-muted)]"
+          >
+            {t('archive.badge')}
+          </span>
+        )}
+        {!isArchived && pane.goalProgress?.active && (
+          <GoalProgressChip progress={pane.goalProgress} />
+        )}
+        {showQuickActions && (
+          <span
+            className="flex shrink-0 items-center gap-0.5 opacity-90 sm:hidden sm:group-hover/row:flex sm:group-focus-within/row:flex"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {isArchived ? (
+              <>
+                {onSetPaneArchived && (
+                  <button
+                    type="button"
+                    data-row-restore-btn="true"
+                    onClick={() => onSetPaneArchived(pane.key, false)}
+                    className="flex h-5 w-5 items-center justify-center rounded text-[var(--color-accent)] hover:bg-[var(--bg-active)]"
+                    title={t('archive.restoreAction')}
+                    aria-label={t('archive.restoreAction')}
+                  >
+                    <ArchiveRestore className="h-3 w-3" />
+                  </button>
+                )}
+                {onTogglePin && (
+                  <button
+                    type="button"
+                    data-row-pin-btn="true"
+                    onClick={() => onTogglePin(pane.key, true)}
+                    className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                    title={t('queue.pin')}
+                    aria-label={t('queue.pin')}
+                  >
+                    <Pin className="h-3 w-3" />
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                {onTogglePin && (
+                  <button
+                    type="button"
+                    data-row-pin-btn="true"
+                    onClick={() => onTogglePin(pane.key, !pane.pinned)}
+                    className={clsx(
+                      'flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-active)]',
+                      pane.pinned
+                        ? 'text-[var(--color-accent)]'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
+                    )}
+                    title={pane.pinned ? t('queue.unpin') : t('queue.pin')}
+                    aria-label={pane.pinned ? t('queue.unpin') : t('queue.pin')}
+                  >
+                    <Pin className="h-3 w-3" />
+                  </button>
+                )}
+                {onSetPaneArchived && !isLive && (
+                  <button
+                    type="button"
+                    data-row-archive-btn="true"
+                    onClick={() => onSetPaneArchived(pane.key, true)}
+                    className="flex h-5 w-5 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--text-primary)]"
+                    title={t('archive.archiveAction')}
+                    aria-label={t('archive.archiveAction')}
+                  >
+                    <Archive className="h-3 w-3" />
+                  </button>
+                )}
+              </>
+            )}
+          </span>
+        )}
+        <span
+          className={clsx(
+            'flex items-center gap-1.5',
+            showQuickActions && 'sm:group-hover/row:hidden sm:group-focus-within/row:hidden',
+          )}
+        >
+          {!isArchived && <AgentBadge kind={pane.agentKind} isAgent={pane.isAgent} />}
+          {pane.sourceKind !== 'antigravity_app' && (
+            <span className="font-mono-code text-[10px] text-[var(--text-muted)]">
+              {pane.sourceKind === 'standalone'
+                ? `#${pane.pid}`
+                : pane.sourceKind === 'kitty'
+                  ? `#${pane.kittyMeta?.windowId ?? pane.paneIndex}`
+                  : pane.sourceKind === 'feishu'
+                    ? `#${pane.paneIndex}`
+                    : `.${pane.paneIndex}`}
+            </span>
+          )}
         </span>
       </span>
-    </button>
+    </div>
   );
 }
 
@@ -1820,10 +2421,16 @@ interface SidebarProps {
   searchQuery: string;
   onChangeSearch: (q: string) => void;
   searchInputRef: RefObject<HTMLInputElement | null>;
+  archiveFilter?: ArchiveViewFilter;
+  onChangeArchiveFilter?: (next: ArchiveViewFilter) => void;
+  conversationRetentionDays?: number;
   onSelectOverview: () => void;
   onSelectPane: (paneKey: string) => void;
   onToggleRead: (paneKey: string, unread: boolean) => void;
   onTogglePin: (paneKey: string, pinned: boolean) => void;
+  onSetPaneArchived?: (paneKey: string, archived: boolean) => void;
+  onArchiveStale?: (req: ArchiveStaleRequest) => Promise<unknown> | void;
+  onOpenSettings?: () => void;
   onMarkAllRead: () => void;
   onNewWindow: (hostId: string, sessionName: string) => void;
   onNewPane?: (
@@ -1847,10 +2454,16 @@ export function Sidebar({
   searchQuery,
   onChangeSearch,
   searchInputRef,
+  archiveFilter: controlledArchiveFilter,
+  onChangeArchiveFilter: controlledOnChangeArchiveFilter,
+  conversationRetentionDays = DEFAULT_CONVERSATION_RETENTION_DAYS,
   onSelectOverview,
   onSelectPane,
   onToggleRead,
   onTogglePin,
+  onSetPaneArchived,
+  onArchiveStale,
+  onOpenSettings,
   onMarkAllRead,
   onNewWindow,
   onNewPane,
@@ -1858,6 +2471,9 @@ export function Sidebar({
   hasUnread,
 }: SidebarProps) {
   const { t } = useI18n();
+  const [internalArchiveFilter, setInternalArchiveFilter] = useState<ArchiveViewFilter>('active');
+  const archiveFilter = controlledArchiveFilter ?? internalArchiveFilter;
+  const setArchiveFilter = controlledOnChangeArchiveFilter ?? setInternalArchiveFilter;
   const [collapsedSessions, setCollapsedSessions] = usePersistedCollapsedSessions(
     SIDEBAR_COLLAPSED_STORAGE_KEY,
   );
@@ -1950,23 +2566,37 @@ export function Sidebar({
     const keys: string[] = [];
     for (const ht of trees) {
       for (const s of ht.sessions) {
-        let sessionHasPane = false;
+        let sessionHasActive = false;
+        let sessionHasArchived = false;
         for (const w of s.windows) {
           for (const p of w.panes) {
             if (onlyAgents && !p.isAgent) continue;
-            if (matchesPaneSearch(p, searchQuery)) {
-              n += 1;
-              sessionHasPane = true;
+            if (!matchesPaneSearch(p, searchQuery)) continue;
+            if (p.archived) {
+              sessionHasArchived = true;
+              if (searching || archiveFilter === 'all' || archiveFilter === 'archived') {
+                n += 1;
+              }
+            } else {
+              sessionHasActive = true;
+              if (searching || archiveFilter !== 'archived') {
+                n += 1;
+              }
             }
           }
         }
-        if (sessionHasPane || (!searching && !onlyAgents)) {
+        const includeSession = searching
+          ? sessionHasActive || sessionHasArchived
+          : archiveFilter === 'archived'
+            ? sessionHasArchived
+            : sessionHasActive || sessionHasArchived || !onlyAgents;
+        if (includeSession) {
           keys.push(getSidebarSessionKey(ht.host.id, s.sessionName, s.sessionId, s.tmuxSocket));
         }
       }
     }
     return { totalPaneCount: n, visibleSessionKeys: keys };
-  }, [onlyAgents, searchQuery, searching, trees]);
+  }, [archiveFilter, onlyAgents, searchQuery, searching, trees]);
 
   const allSessionsCollapsed =
     visibleSessionKeys.length > 0 &&
@@ -2118,8 +2748,8 @@ export function Sidebar({
           </div>
         </div>
 
-        {/* Search Input Row */}
-        <div className="shrink-0 border-b border-[var(--border-subtle)] px-2.5 py-2">
+        {/* Search Input Row + Compact Active/All/Archived Filter Pills */}
+        <div className="shrink-0 space-y-2 border-b border-[var(--border-subtle)] px-2.5 py-2">
           <div className="relative">
             <Search
               className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
@@ -2144,6 +2774,13 @@ export function Sidebar({
               </button>
             )}
           </div>
+
+          <ArchiveFilterPills
+            trees={trees}
+            onlyAgents={onlyAgents}
+            filter={archiveFilter}
+            onChange={setArchiveFilter}
+          />
         </div>
 
         {/* Tree Scroll Viewport */}
@@ -2154,7 +2791,13 @@ export function Sidebar({
             selectedPaneKey={selectedPaneKey}
             onlyAgents={onlyAgents}
             searchQuery={searchQuery}
+            archiveFilter={archiveFilter}
+            conversationRetentionDays={conversationRetentionDays}
             onSelectPane={onSelectPane}
+            onTogglePin={onTogglePin}
+            onSetPaneArchived={onSetPaneArchived}
+            onArchiveStale={onArchiveStale}
+            onOpenSettings={onOpenSettings}
             onNewWindow={onNewWindow}
             onNewPane={onNewPane}
             onRenameSession={onRenameSession}

@@ -13,6 +13,8 @@ import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
   AppWindow,
+  Archive,
+  ArchiveRestore,
   ArrowRight,
   ArrowUp,
   CheckCheck,
@@ -31,9 +33,11 @@ import {
   Plus,
   Radar,
   Server,
+  Sparkles,
   Terminal,
 } from 'lucide-react';
 import {
+  ANTIGRAVITY_APP_SESSION_ID,
   KITTY_SESSION_ID,
   STANDALONE_SESSION_ID,
   type AttentionItem,
@@ -74,6 +78,7 @@ interface SessionGroup {
   sessionId: string;
   sessionName: string;
   panes: PaneInfo[];
+  archivedPanes: PaneInfo[];
   attentionCount: number;
   unreadCount: number;
   runningCount: number;
@@ -84,10 +89,12 @@ interface OverviewStageProps {
   scopeLabel: string;
   hosts: HostInfo[];
   panes: PaneInfo[];
+  archivedPanes?: PaneInfo[];
   attentionQueue: AttentionItem[];
   onlyAgents: boolean;
   onToggleOnlyAgents: (only: boolean) => void;
   onSelectPane: (paneKey: string) => void;
+  onSetPaneArchived?: (paneKey: string, archived: boolean) => void;
   onJumpNextUnread: () => void;
   onMarkAllRead: () => void;
   onOpenHostManager: () => void;
@@ -456,6 +463,26 @@ function OverviewSourceTag({ pane }: { pane: PaneInfo }) {
       </span>
     );
   }
+  if (pane.sourceKind === 'antigravity_app') {
+    return (
+      <span
+        data-source-tag="antigravity_app"
+        className="inline-flex shrink-0 items-center gap-0.5 rounded border border-[var(--border-monitoring)]/45 bg-[var(--bg-monitoring-tint)]/80 px-1.5 py-[1px] text-[10px] font-semibold leading-none text-[var(--color-monitoring)]"
+        title={
+          pane.antigravityAppMeta?.isOpenInApp ? t('agyApp.openInApp') : t('common.antigravityApp')
+        }
+      >
+        <Sparkles className="h-2.5 w-2.5 shrink-0" />
+        <span>{t('common.antigravityTag')}</span>
+        {pane.antigravityAppMeta?.isOpenInApp && (
+          <span
+            data-app-open-dot="true"
+            className="ml-0.5 h-1.5 w-1.5 rounded-full bg-[var(--color-completed)]"
+          />
+        )}
+      </span>
+    );
+  }
   return null;
 }
 
@@ -553,19 +580,23 @@ function OverviewPaneCard({
   multiHost,
   variant = 'default',
   showWindowName = false,
+  mutedArchived = false,
   onSelect,
+  onRestoreArchived,
 }: {
   pane: PaneInfo;
   now: number;
   multiHost: boolean;
   variant?: OverviewCardVariant;
   showWindowName?: boolean;
+  mutedArchived?: boolean;
   onSelect: (paneKey: string) => void;
+  onRestoreArchived?: (paneKey: string) => void;
 }) {
   const { locale, t } = useI18n();
   const title = getPaneDisplayTitle(pane, locale);
   const activePane = isActivePane(pane);
-  const effectiveUnread = activePane ? false : pane.unread;
+  const effectiveUnread = activePane || mutedArchived ? false : pane.unread;
   const isAttentionVariant = variant === 'attention';
   const isRunningVariant = variant === 'running';
   const isMonitoringVariant = variant === 'monitoring';
@@ -585,6 +616,7 @@ function OverviewPaneCard({
     <div
       role="button"
       tabIndex={0}
+      data-archived-card={mutedArchived ? pane.key : undefined}
       onClick={() => onSelect(pane.key)}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
@@ -594,6 +626,7 @@ function OverviewPaneCard({
       }}
       className={clsx(
         'am-card group flex min-w-0 cursor-pointer flex-col justify-between overflow-hidden text-left active:scale-[0.995]',
+        mutedArchived && 'opacity-80 hover:opacity-100',
         isAttentionVariant && 'border-[var(--border-attention)]',
         isUnreadVariant && 'border-[var(--border-completed)]',
         isRunningVariant && 'border-[var(--border-running)]/75',
@@ -617,30 +650,59 @@ function OverviewPaneCard({
           )}
         >
           <div className="flex min-w-0 items-center gap-2">
-            <StatusLamp
-              status={pane.status}
-              unread={effectiveUnread}
-              pinned={pane.pinned}
-              bucket={lampBucket}
-            />
+            {mutedArchived ? (
+              <Archive className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+            ) : (
+              <StatusLamp
+                status={pane.status}
+                unread={effectiveUnread}
+                pinned={pane.pinned}
+                bucket={lampBucket}
+              />
+            )}
             <span
-              className="truncate text-[13px] font-semibold text-[var(--text-primary)]"
+              className={clsx(
+                'truncate text-[13px] font-semibold',
+                mutedArchived ? 'text-[var(--text-secondary)]' : 'text-[var(--text-primary)]',
+              )}
               title={title}
             >
               {title}
             </span>
-            {pane.pinned && (
+            {!mutedArchived && pane.pinned && (
               <Pin className="h-3 w-3 shrink-0 text-[var(--color-accent)]" />
             )}
           </div>
           <div className="flex shrink-0 items-center gap-2 tabular-nums">
-            <StatusLamp
-              status={pane.status}
-              unread={effectiveUnread}
-              bucket={lampBucket}
-              showLabel
-              compact
-            />
+            {mutedArchived ? (
+              <>
+                <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 text-[10px] font-medium leading-none text-[var(--text-muted)]">
+                  {t('archive.badge')}
+                </span>
+                {onRestoreArchived && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRestoreArchived(pane.key);
+                    }}
+                    className="inline-flex h-5 items-center gap-1 rounded border border-[var(--border-accent)]/50 bg-[var(--bg-accent-tint)] px-1.5 text-[10px] font-medium text-[var(--color-accent)] transition-colors hover:bg-[var(--color-accent)] hover:text-[var(--color-accent-fg)]"
+                    title={t('archive.restoreAction')}
+                  >
+                    <ArchiveRestore className="h-2.5 w-2.5" />
+                    <span>{t('archive.restoreShort')}</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              <StatusLamp
+                status={pane.status}
+                unread={effectiveUnread}
+                bucket={lampBucket}
+                showLabel
+                compact
+              />
+            )}
             <span className="text-[11px] whitespace-nowrap text-[var(--text-muted)]">
               {formatRelativeTime(ts, now, locale)}
             </span>
@@ -704,10 +766,12 @@ export function OverviewStage({
   scopeLabel,
   hosts,
   panes,
+  archivedPanes = [],
   attentionQueue,
   onlyAgents,
   onToggleOnlyAgents,
   onSelectPane,
+  onSetPaneArchived,
   onJumpNextUnread,
   onMarkAllRead,
   onOpenHostManager,
@@ -715,10 +779,33 @@ export function OverviewStage({
 }: OverviewStageProps) {
   const { locale, t } = useI18n();
   const [now, setNow] = useState(() => Date.now());
+  const [expandedOverviewArchived, setExpandedOverviewArchived] = useState<Record<string, boolean>>(
+    {},
+  );
   useEffect(() => {
     const id = window.setInterval(() => setNow(Date.now()), 5000);
     return () => window.clearInterval(id);
   }, []);
+
+  // Ensure active overview counters & primary sections strictly exclude archived panes
+  const activeOnlyPanes = useMemo(() => panes.filter((p) => !p.archived), [panes]);
+  const archivedOnlyPanes = useMemo(() => {
+    const seen = new Set<string>();
+    const list: PaneInfo[] = [];
+    for (const p of archivedPanes) {
+      if (p.archived && !seen.has(p.key)) {
+        seen.add(p.key);
+        list.push(p);
+      }
+    }
+    for (const p of panes) {
+      if (p.archived && !seen.has(p.key)) {
+        seen.add(p.key);
+        list.push(p);
+      }
+    }
+    return list;
+  }, [archivedPanes, panes]);
 
   const [collapsedSessions, setCollapsedSessions] = useState<Record<string, boolean>>(() =>
     readCollapsedSessions(),
@@ -862,22 +949,24 @@ export function OverviewStage({
   // Section 1: Needs Attention (priority ordered from attentionQueue + fallback safety)
   const { attentionPanes, attentionKeys } = useMemo(() => {
     const queueAttentionPanes = attentionQueue
-      .filter((i) => i.bucket === 'needs_attention')
+      .filter((i) => i.bucket === 'needs_attention' && !i.pane.archived)
       .map((i) => i.pane);
     const queueAttentionKeySet = new Set(queueAttentionPanes.map((p) => p.key));
     const list = [
       ...queueAttentionPanes,
-      ...panes.filter((p) => p.status === 'needs_attention' && !queueAttentionKeySet.has(p.key)),
+      ...activeOnlyPanes.filter(
+        (p) => p.status === 'needs_attention' && !queueAttentionKeySet.has(p.key),
+      ),
     ];
     return {
       attentionPanes: list,
       attentionKeys: new Set(list.map((p) => p.key)),
     };
-  }, [attentionQueue, panes]);
+  }, [activeOnlyPanes, attentionQueue]);
 
   // Section 2: Unread Completed (never include actively running or monitoring panes)
   const { unreadCompletedPanes, unreadKeys } = useMemo(() => {
-    const list = panes
+    const list = activeOnlyPanes
       .filter(
         (p) =>
           !attentionKeys.has(p.key) &&
@@ -895,11 +984,11 @@ export function OverviewStage({
       unreadCompletedPanes: list,
       unreadKeys: new Set(list.map((p) => p.key)),
     };
-  }, [attentionKeys, panes]);
+  }, [activeOnlyPanes, attentionKeys]);
 
   // Section 3: Unified Running & Continuous Supervision (Goal / Schedule / Swarm)
   const { activePanes, activeKeys } = useMemo(() => {
-    const list = panes
+    const list = activeOnlyPanes
       .filter((p) => !attentionKeys.has(p.key) && isActivePane(p))
       .sort((a, b) => {
         if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
@@ -915,11 +1004,11 @@ export function OverviewStage({
       activePanes: list,
       activeKeys: new Set(list.map((p) => p.key)),
     };
-  }, [attentionKeys, panes]);
+  }, [activeOnlyPanes, attentionKeys]);
 
   // Section 3.5: Recent Completed (chronological completed conversations, newest first)
   const recentCompletedPanes = useMemo(() => {
-    return panes
+    return activeOnlyPanes
       .filter(
         (p) =>
           !attentionKeys.has(p.key) &&
@@ -934,9 +1023,9 @@ export function OverviewStage({
         if (b.lastActivityAt !== a.lastActivityAt) return b.lastActivityAt - a.lastActivityAt;
         return a.key.localeCompare(b.key);
       });
-  }, [activeKeys, attentionKeys, panes, unreadKeys]);
+  }, [activeKeys, activeOnlyPanes, attentionKeys, unreadKeys]);
 
-  // Section 4: Structured Session Grouping for ALL scoped panes
+  // Section 4: Structured Session Grouping for active panes + per-group archived drawer
   const { sessionGroups, hasMultipleHostsInScope } = useMemo(() => {
     const sortedHosts = [...hosts].sort((a, b) => {
       if (a.isLocal !== b.isLocal) return a.isLocal ? -1 : 1;
@@ -949,7 +1038,7 @@ export function OverviewStage({
     const map = new Map<string, SessionGroup>();
     const hostSet = new Set<string>();
 
-    for (const pane of panes) {
+    const ensureGroup = (pane: PaneInfo): SessionGroup => {
       hostSet.add(pane.hostId);
       const groupKey = `${pane.hostId}::${pane.sessionName}`;
       let group = map.get(groupKey);
@@ -962,6 +1051,7 @@ export function OverviewStage({
           sessionId: pane.sessionId,
           sessionName: pane.sessionName,
           panes: [],
+          archivedPanes: [],
           attentionCount: 0,
           unreadCount: 0,
           runningCount: 0,
@@ -969,6 +1059,11 @@ export function OverviewStage({
         };
         map.set(groupKey, group);
       }
+      return group;
+    };
+
+    for (const pane of activeOnlyPanes) {
+      const group = ensureGroup(pane);
       group.panes.push(pane);
 
       if (pane.status === 'needs_attention') {
@@ -980,6 +1075,11 @@ export function OverviewStage({
       } else if (pane.unread) {
         group.unreadCount += 1;
       }
+    }
+
+    for (const pane of archivedOnlyPanes) {
+      const group = ensureGroup(pane);
+      group.archivedPanes.push(pane);
     }
 
     const groups = Array.from(map.values()).sort((a, b) => {
@@ -998,6 +1098,7 @@ export function OverviewStage({
         if (a.paneIndex !== b.paneIndex) return a.paneIndex - b.paneIndex;
         return a.key.localeCompare(b.key);
       });
+      group.archivedPanes.sort((a, b) => getCompletedTimestamp(b) - getCompletedTimestamp(a));
 
       const baseSlug = multipleHostsInScope
         ? `${toSafeSlug(group.hostId)}-${toSafeSlug(group.sessionName)}`
@@ -1016,7 +1117,7 @@ export function OverviewStage({
       sessionGroups: groups,
       hasMultipleHostsInScope: multipleHostsInScope,
     };
-  }, [hosts, locale, panes]);
+  }, [activeOnlyPanes, archivedOnlyPanes, hosts, locale]);
 
   const needsAttentionCount = attentionPanes.length;
   const unreadCompletedCount = unreadCompletedPanes.length;
@@ -1191,7 +1292,7 @@ export function OverviewStage({
   const computeActiveToc = useCallback(() => {
     if (Date.now() < tocLockUntilRef.current) return;
     const container = scrollViewportRef.current;
-    if (!container || panes.length === 0) {
+    if (!container || (activeOnlyPanes.length === 0 && archivedOnlyPanes.length === 0)) {
       setActiveTocId(null);
       return;
     }
@@ -1239,7 +1340,7 @@ export function OverviewStage({
       }
     }
     setActiveTocId(current);
-  }, [panes.length, recentCollapsed, recentCompletedCount, sessionGroups]);
+  }, [activeOnlyPanes.length, archivedOnlyPanes.length, recentCollapsed, recentCompletedCount, sessionGroups]);
 
   useEffect(() => {
     const container = scrollViewportRef.current;
@@ -1306,10 +1407,12 @@ export function OverviewStage({
     {
       id: 'sessions',
       label: t('overview.secSessions'),
-      count: panes.length,
+      count: activeOnlyPanes.length,
       dotClass: 'bg-[var(--color-accent)]',
     },
   ];
+
+  const isCompletelyEmpty = activeOnlyPanes.length === 0 && archivedOnlyPanes.length === 0;
 
   return (
     <main
@@ -1317,7 +1420,7 @@ export function OverviewStage({
       className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
       {/* Main Content Area: Scroll Viewport + Resizable/Collapsible Right Quick-Jump Outline Menu */}
-      {panes.length === 0 ? (
+      {isCompletelyEmpty ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto text-center">
           <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-1)] text-[var(--text-muted)]">
             <Terminal className="h-5 w-5" strokeWidth={1.6} />
@@ -1353,6 +1456,18 @@ export function OverviewStage({
           {/* Left/Center Scrollable Viewport */}
           <div ref={scrollViewportRef} className="min-h-0 flex-1 overflow-y-auto pr-1">
             <div className="mx-auto max-w-6xl space-y-5 px-2 pt-1 pb-6">
+              {activeOnlyPanes.length === 0 && archivedOnlyPanes.length > 0 && (
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-1)] px-4 py-3 text-[12px]">
+                  <div className="flex items-center gap-2 font-semibold text-[var(--text-primary)]">
+                    <Archive className="h-4 w-4 text-[var(--text-muted)]" />
+                    <span>{t('archive.overviewOnlyArchivedTitle')}</span>
+                  </div>
+                  <p className="mt-1 mb-0 text-[var(--text-secondary)]">
+                    {t('archive.overviewOnlyArchivedHint')}
+                  </p>
+                </div>
+              )}
+
               {/* Section 1: Needs Confirmation */}
               {attentionPanes.length > 0 && (
                 <section
@@ -1787,7 +1902,7 @@ export function OverviewStage({
                       {t('overview.secSessionsFull')}
                     </h2>
                     <span className="rounded-full bg-[var(--bg-surface-2)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] tabular-nums">
-                      {panes.length}
+                      {activeOnlyPanes.length}
                     </span>
                     <span className="text-[11px] text-[var(--text-muted)] tabular-nums">
                       {t('overview.sessionCount', { count: sessionGroups.length })}
@@ -1886,12 +2001,23 @@ export function OverviewStage({
                               {group.sessionId === STANDALONE_SESSION_ID && (
                                 <AppWindow className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" />
                               )}
+                              {group.sessionId === ANTIGRAVITY_APP_SESSION_ID && (
+                                <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--color-monitoring)]" />
+                              )}
                               <span className="truncate font-mono-code text-[13px] font-semibold text-[var(--text-primary)]">
                                 {group.sessionName}
                               </span>
                               {group.sessionId === '$feishu-agent' && (
                                 <span className="shrink-0 rounded border border-[var(--border-accent)]/35 bg-[var(--bg-accent-tint)] px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[var(--color-accent)]">
                                   {t('common.feishuTag')}
+                                </span>
+                              )}
+                              {group.sessionId === ANTIGRAVITY_APP_SESSION_ID && (
+                                <span
+                                  data-overview-virtual-badge="antigravity_app"
+                                  className="shrink-0 rounded border border-[var(--border-monitoring)]/45 bg-[var(--bg-monitoring-tint)]/80 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-[var(--color-monitoring)]"
+                                >
+                                  {t('common.antigravityApp')}
                                 </span>
                               )}
                               {group.sessionId === KITTY_SESSION_ID && (
@@ -1942,7 +2068,20 @@ export function OverviewStage({
                                   <span>{t('overview.badgeMonitoring', { count: group.monitoringCount })}</span>
                                 </span>
                               )}
-                              {isCollapsed && !hasLiveStatus && (
+                              {group.archivedPanes.length > 0 && (
+                                <span
+                                  data-overview-archived-pill={group.archivedPanes.length}
+                                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 py-0.5 text-[10.5px] font-medium text-[var(--text-muted)]"
+                                >
+                                  <Archive className="h-2.5 w-2.5 shrink-0 opacity-80" />
+                                  <span>
+                                    {t('archive.groupArchivedPill', {
+                                      count: group.archivedPanes.length,
+                                    })}
+                                  </span>
+                                </span>
+                              )}
+                              {isCollapsed && !hasLiveStatus && group.archivedPanes.length === 0 && (
                                 <span className="text-[11px] text-[var(--text-muted)]">
                                   {t('overview.collapsed')}
                                 </span>
@@ -1950,7 +2089,7 @@ export function OverviewStage({
                             </div>
                           </button>
 
-                          {/* Expanded Session Panes Grid */}
+                          {/* Expanded Session Panes Grid + Optional Collapsed Archived Drawer */}
                           <AnimatePresence initial={false}>
                             {!isCollapsed && (
                               <motion.div
@@ -1961,20 +2100,99 @@ export function OverviewStage({
                                 transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
                                 className="overflow-hidden"
                               >
-                                <div className="bg-[var(--bg-inset)]/45 p-3.5">
-                                  <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
-                                    {group.panes.map((pane) => (
-                                      <OverviewPaneCard
-                                        key={pane.key}
-                                        pane={pane}
-                                        now={now}
-                                        multiHost={multiHost}
-                                        variant={getPaneCardVariant(pane)}
-                                        showWindowName
-                                        onSelect={onSelectPane}
-                                      />
-                                    ))}
-                                  </div>
+                                <div className="space-y-3 bg-[var(--bg-inset)]/45 p-3.5">
+                                  {group.panes.length > 0 && (
+                                    <div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+                                      {group.panes.map((pane) => (
+                                        <OverviewPaneCard
+                                          key={pane.key}
+                                          pane={pane}
+                                          now={now}
+                                          multiHost={multiHost}
+                                          variant={getPaneCardVariant(pane)}
+                                          showWindowName
+                                          onSelect={onSelectPane}
+                                        />
+                                      ))}
+                                    </div>
+                                  )}
+
+                                  {group.archivedPanes.length > 0 && (
+                                    <div
+                                      className={clsx(
+                                        group.panes.length > 0 &&
+                                          'border-t border-[var(--border-subtle)] pt-2.5',
+                                      )}
+                                    >
+                                      <button
+                                        type="button"
+                                        data-overview-archived-toggle={group.groupKey}
+                                        aria-expanded={Boolean(
+                                          expandedOverviewArchived[group.groupKey],
+                                        )}
+                                        onClick={() =>
+                                          setExpandedOverviewArchived((prev) => ({
+                                            ...prev,
+                                            [group.groupKey]: !prev[group.groupKey],
+                                          }))
+                                        }
+                                        className="flex h-8 w-full items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-1)]/80 px-3 text-left text-[12px] font-medium text-[var(--text-muted)] transition-colors hover:border-[var(--border-hover)] hover:bg-[var(--bg-surface-1)] hover:text-[var(--text-secondary)]"
+                                      >
+                                        <span className="flex min-w-0 items-center gap-2">
+                                          <ChevronRight
+                                            className={clsx(
+                                              'h-3.5 w-3.5 shrink-0 transition-transform duration-150',
+                                              expandedOverviewArchived[group.groupKey] &&
+                                                'rotate-90',
+                                            )}
+                                          />
+                                          <Archive className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                                          <span className="truncate tabular-nums">
+                                            {expandedOverviewArchived[group.groupKey]
+                                              ? t('archive.overviewCollapseArchived', {
+                                                  count: group.archivedPanes.length,
+                                                })
+                                              : t('archive.overviewExpandArchived', {
+                                                  count: group.archivedPanes.length,
+                                                })}
+                                          </span>
+                                        </span>
+                                      </button>
+
+                                      <AnimatePresence initial={false}>
+                                        {expandedOverviewArchived[group.groupKey] && (
+                                          <motion.div
+                                            key={`archived-body-${group.groupKey}`}
+                                            initial={{ height: 0, opacity: 0 }}
+                                            animate={{ height: 'auto', opacity: 1 }}
+                                            exit={{ height: 0, opacity: 0 }}
+                                            transition={{ duration: 0.18, ease: 'easeOut' }}
+                                            className="overflow-hidden"
+                                          >
+                                            <div className="mt-3 grid grid-cols-1 gap-3.5 lg:grid-cols-2">
+                                              {group.archivedPanes.map((pane) => (
+                                                <OverviewPaneCard
+                                                  key={pane.key}
+                                                  pane={pane}
+                                                  now={now}
+                                                  multiHost={multiHost}
+                                                  variant="default"
+                                                  showWindowName
+                                                  mutedArchived
+                                                  onSelect={onSelectPane}
+                                                  onRestoreArchived={
+                                                    onSetPaneArchived
+                                                      ? (key) => onSetPaneArchived(key, false)
+                                                      : undefined
+                                                  }
+                                                />
+                                              ))}
+                                            </div>
+                                          </motion.div>
+                                        )}
+                                      </AnimatePresence>
+                                    </div>
+                                  )}
                                 </div>
                               </motion.div>
                             )}

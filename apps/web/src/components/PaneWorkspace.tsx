@@ -5,6 +5,8 @@ import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
   AppWindow,
+  Archive,
+  ArchiveRestore,
   ArrowDownToLine,
   ArrowLeft,
   Check,
@@ -26,7 +28,12 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { PaneInfo } from '@agent-monitor/shared';
+import {
+  DEFAULT_CONVERSATION_RETENTION_DAYS,
+  isAntigravityAppPaneId,
+  isPersistentConversationSource,
+  type PaneInfo,
+} from '@agent-monitor/shared';
 import type { TerminalThemeMode } from '../utils/ansi';
 import { api } from '../utils/api';
 import { formatRelativeTime, getGoalModeLabel, getPaneDisplayTitle, shortenPath } from '../utils/format';
@@ -153,6 +160,7 @@ const ReplyMarkdownBody = memo(function ReplyMarkdownBody({
 interface PaneWorkspaceProps {
   pane: PaneInfo;
   autoMarkReadDelayMs: number;
+  conversationRetentionDays?: number;
   holdUnread?: boolean;
   resolvedTheme: 'dark' | 'light';
   keepTerminalDark: boolean;
@@ -160,6 +168,7 @@ interface PaneWorkspaceProps {
   onSetKeepTerminalDark: (keep: boolean) => void;
   onSetRead: (paneKey: string, unread: boolean) => void;
   onSetPin: (paneKey: string, pinned: boolean) => void;
+  onSetArchived?: (paneKey: string, archived: boolean) => void;
   onUpdateAlias: (paneKey: string, customAlias: string | null) => void;
   onKillPane: (paneKey: string) => Promise<void>;
   onRefreshCapture: (paneKey: string) => void;
@@ -175,6 +184,7 @@ interface PaneWorkspaceProps {
 export function PaneWorkspace({
   pane,
   autoMarkReadDelayMs,
+  conversationRetentionDays = DEFAULT_CONVERSATION_RETENTION_DAYS,
   holdUnread = false,
   resolvedTheme,
   keepTerminalDark,
@@ -182,6 +192,7 @@ export function PaneWorkspace({
   onSetKeepTerminalDark,
   onSetRead,
   onSetPin,
+  onSetArchived,
   onUpdateAlias,
   onKillPane,
   onErrorToast,
@@ -196,9 +207,18 @@ export function PaneWorkspace({
   const isFeishu = pane.sourceKind === 'feishu';
   const isKitty = pane.sourceKind === 'kitty';
   const isStandalone = pane.sourceKind === 'standalone';
-  const isTmux = !isFeishu && !isKitty && !isStandalone;
+  const isAntigravityApp =
+    pane.sourceKind === 'antigravity_app' || isAntigravityAppPaneId(pane.paneId);
+  const isTmux = !isFeishu && !isKitty && !isStandalone && !isAntigravityApp;
   const isExternalTmuxSocket = isTmux && Boolean(pane.tmuxSocket);
-  const isConversationView = isFeishu || isStandalone;
+  const isConversationView = isFeishu || isStandalone || isAntigravityApp;
+  const isPersistentSource =
+    isPersistentConversationSource(pane.sourceKind) || isFeishu || isAntigravityApp;
+  const isLivePane =
+    pane.status === 'running' ||
+    pane.status === 'needs_attention' ||
+    pane.status === 'monitoring' ||
+    Boolean(pane.goalProgress?.active);
   // Default to Single-Pane interactive xterm.js (shows ONLY this pane, never sibling splits or resize side effects!)
   // Secondary 'window' mode attaches full tmux window PTY when desired (default-socket tmux panes only;
   // external named sockets such as Training Pulse stay in zero-interference single-pane mode).
@@ -1059,26 +1079,32 @@ export function PaneWorkspace({
 
   const mobileMetaLabel = isFeishu
     ? `${t('common.feishuTag')}·${pane.target.replace(/^feishu:/, '')}`
-    : isKitty
-      ? pane.kittyMeta
-        ? `Kitty#${pane.kittyMeta.windowId}`
-        : t('common.kittyTag')
-      : isStandalone
-        ? pane.standaloneMeta?.terminalLabel || t('common.standaloneTag')
-        : `${localizedHostName}·${pane.sessionName}:${pane.windowIndex}.${pane.paneIndex}`;
+    : isAntigravityApp
+      ? pane.antigravityAppMeta?.projectName
+        ? `App·${pane.antigravityAppMeta.projectName}`
+        : t('common.antigravityTag')
+      : isKitty
+        ? pane.kittyMeta
+          ? `Kitty#${pane.kittyMeta.windowId}`
+          : t('common.kittyTag')
+        : isStandalone
+          ? pane.standaloneMeta?.terminalLabel || t('common.standaloneTag')
+          : `${localizedHostName}·${pane.sessionName}:${pane.windowIndex}.${pane.paneIndex}`;
 
   const mobileMetaTooltip = isFeishu
     ? `${localizedHostName} / ${t('common.feishuAgent')} · ${pane.target}`
-    : isKitty
-      ? pane.kittyMeta?.tabTitle
-        ? `${localizedHostName} / ${t('workspace.kittyTabWindow', {
-            tab: pane.kittyMeta.tabTitle,
-            win: pane.kittyMeta.windowId,
-          })}`
-        : `${localizedHostName} / ${pane.target}`
-      : isStandalone
-        ? `${localizedHostName} / ${pane.standaloneMeta?.terminalLabel || t('common.standaloneTag')} · ${t('workspace.standalonePid', { pid: pane.standaloneMeta?.pid ?? pane.pid })}`
-        : `${localizedHostName} / ${pane.sessionName}:${pane.windowIndex}.${pane.paneIndex}`;
+    : isAntigravityApp
+      ? `${localizedHostName} / ${t('common.antigravityApp')}${pane.antigravityAppMeta?.projectName ? ` · ${pane.antigravityAppMeta.projectName}` : ''}`
+      : isKitty
+        ? pane.kittyMeta?.tabTitle
+          ? `${localizedHostName} / ${t('workspace.kittyTabWindow', {
+              tab: pane.kittyMeta.tabTitle,
+              win: pane.kittyMeta.windowId,
+            })}`
+          : `${localizedHostName} / ${pane.target}`
+        : isStandalone
+          ? `${localizedHostName} / ${pane.standaloneMeta?.terminalLabel || t('common.standaloneTag')} · ${t('workspace.standalonePid', { pid: pane.standaloneMeta?.pid ?? pane.pid })}`
+          : `${localizedHostName} / ${pane.sessionName}:${pane.windowIndex}.${pane.paneIndex}`;
 
   return (
     <main
@@ -1231,8 +1257,8 @@ export function PaneWorkspace({
                   <Pin className="h-3.5 w-3.5" />
                 </button>
 
-                {/* Close / Kill Pane (tmux & Kitty only) */}
-                {!isConversationView && (
+                {/* Close / Kill Pane (tmux & Kitty) OR Archive / Restore (persistent sources) */}
+                {!isConversationView ? (
                   <button
                     type="button"
                     onClick={() => setKillConfirmOpen(true)}
@@ -1243,6 +1269,38 @@ export function PaneWorkspace({
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
+                ) : (
+                  isPersistentSource &&
+                  onSetArchived && (
+                    <button
+                      type="button"
+                      disabled={!pane.archived && isLivePane}
+                      onClick={() => onSetArchived(pane.key, !pane.archived)}
+                      data-archive-pane-trigger="true"
+                      className={clsx(
+                        'inline-flex h-7 w-7 items-center justify-center rounded-lg border transition-all duration-150 active:scale-[0.95] disabled:opacity-40',
+                        pane.archived
+                          ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--color-accent)]'
+                          : 'border-[var(--border-panel)] bg-[var(--bg-surface-1)] text-[var(--text-muted)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]',
+                      )}
+                      title={
+                        pane.archived
+                          ? t('archive.restoreAction')
+                          : isLivePane
+                            ? t('archive.cannotArchiveLive')
+                            : t('archive.archiveAction')
+                      }
+                      aria-label={
+                        pane.archived ? t('archive.restoreAction') : t('archive.archiveAction')
+                      }
+                    >
+                      {pane.archived ? (
+                        <ArchiveRestore className="h-3.5 w-3.5" />
+                      ) : (
+                        <Archive className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  )
                 )}
               </div>
             )}
@@ -1387,6 +1445,27 @@ export function PaneWorkspace({
                         <span className="max-w-[130px] truncate font-mono-code font-medium text-[var(--text-secondary)] @[1280px]:max-w-[200px]">
                           {pane.target}
                         </span>
+                      </>
+                    ) : isAntigravityApp ? (
+                      <>
+                        <span
+                          data-agy-app-header-badge="true"
+                          className="inline-flex items-center gap-1 rounded border border-[var(--border-monitoring)]/45 bg-[var(--bg-monitoring-tint)]/80 px-1.5 py-0.5 text-[10px] leading-none font-semibold text-[var(--color-monitoring)]"
+                        >
+                          <Sparkles className="h-2.5 w-2.5 shrink-0" />
+                          <span>{t('common.antigravityApp')}</span>
+                          {pane.antigravityAppMeta?.isOpenInApp && (
+                            <span
+                              className="h-1.5 w-1.5 rounded-full bg-[var(--color-completed)]"
+                              title={t('agyApp.openInApp')}
+                            />
+                          )}
+                        </span>
+                        {pane.antigravityAppMeta?.projectName && (
+                          <span className="max-w-[140px] truncate font-mono-code font-medium text-[var(--text-secondary)] @[1280px]:max-w-[220px]">
+                            {pane.antigravityAppMeta.projectName}
+                          </span>
+                        )}
                       </>
                     ) : isKitty ? (
                       <>
@@ -1606,8 +1685,8 @@ export function PaneWorkspace({
                 <Pin className="h-3.5 w-3.5" />
               </button>
 
-              {/* Close / Kill Pane (2-step confirmation modal — tmux & Kitty panes only; hidden for Feishu & Standalone) */}
-              {!isConversationView && (
+              {/* Close / Kill Pane (tmux & Kitty) OR Archive / Restore (persistent sources) */}
+              {!isConversationView ? (
                 <button
                   type="button"
                   onClick={() => setKillConfirmOpen(true)}
@@ -1618,7 +1697,82 @@ export function PaneWorkspace({
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
+              ) : (
+                isPersistentSource &&
+                onSetArchived && (
+                  <button
+                    type="button"
+                    disabled={!pane.archived && isLivePane}
+                    onClick={() => onSetArchived(pane.key, !pane.archived)}
+                    data-archive-pane-trigger="true"
+                    className={clsx(
+                      'inline-flex h-7 w-7 items-center justify-center rounded-lg border transition-all duration-150 hover:shadow-xs active:scale-[0.96] disabled:opacity-40',
+                      pane.archived
+                        ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--color-accent)]'
+                        : 'border-[var(--border-panel)] bg-[var(--bg-surface-1)] text-[var(--text-muted)] hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]',
+                    )}
+                    title={
+                      pane.archived
+                        ? t('archive.restoreAction')
+                        : isLivePane
+                          ? t('archive.cannotArchiveLive')
+                          : t('archive.archiveAction')
+                    }
+                    aria-label={
+                      pane.archived ? t('archive.restoreAction') : t('archive.archiveAction')
+                    }
+                  >
+                    {pane.archived ? (
+                      <ArchiveRestore className="h-3.5 w-3.5" />
+                    ) : (
+                      <Archive className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                )
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Slim Archived Conversation Banner (when viewing an archived persistent chat) */}
+      {pane.archived && (
+        <div
+          data-archived-banner="true"
+          className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-2)]/80 px-3 py-1.5 sm:px-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+            <div className="flex min-w-0 items-center gap-2 text-[var(--text-secondary)]">
+              <Archive className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+              <span className="min-w-0 leading-snug">
+                {pane.archiveReason === 'stale'
+                  ? conversationRetentionDays > 0
+                    ? t('archive.bannerStale', { days: conversationRetentionDays })
+                    : t('archive.bannerStaleGeneric')
+                  : t('archive.bannerManual')}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {onSetArchived && (
+                <button
+                  type="button"
+                  data-archived-banner-restore="true"
+                  onClick={() => onSetArchived(pane.key, false)}
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-accent)] bg-[var(--bg-accent-tint)] px-2 text-[11px] font-medium text-[var(--color-accent)] transition-colors hover:bg-[var(--color-accent)] hover:text-[var(--color-accent-fg)]"
+                >
+                  <ArchiveRestore className="h-3 w-3" />
+                  <span>{t('archive.restoreAction')}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                data-archived-banner-pin="true"
+                onClick={() => onSetPin(pane.key, true)}
+                className="inline-flex h-6 items-center gap-1 rounded-md border border-[var(--border-panel)] bg-[var(--bg-surface-1)] px-2 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Pin className="h-3 w-3" />
+                <span>{t('archive.pinAction')}</span>
+              </button>
             </div>
           </div>
         </div>
@@ -1775,7 +1929,7 @@ export function PaneWorkspace({
         )}
       </AnimatePresence>
 
-      {/* Main Stage: Feishu / Standalone Conversation View OR Recessed Framed Terminal Well (tmux & Kitty) */}
+      {/* Main Stage: Feishu / Standalone / Antigravity App Conversation View OR Recessed Framed Terminal Well (tmux & Kitty) */}
       {isFeishu ? (
         <FeishuConversationView
           pane={pane}
@@ -1784,8 +1938,9 @@ export function PaneWorkspace({
           onErrorToast={onErrorToast}
           isMobile={isMobile}
         />
-      ) : isStandalone ? (
+      ) : isStandalone || isAntigravityApp ? (
         <StandaloneConversationView
+          key={pane.key}
           pane={pane}
           onErrorToast={onErrorToast}
           isMobile={isMobile}

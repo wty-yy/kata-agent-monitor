@@ -1,4 +1,6 @@
 import type {
+  AntigravityAppPaneMeta,
+  AntigravityAppTranscriptResponse,
   AppSettings,
   ConversationTranscriptResponse,
   FeishuSessionMeta,
@@ -8,6 +10,7 @@ import type {
   LatestReplySummary,
   MonitorSnapshot,
   NewTmuxTargetMode,
+  PaneArchiveReason,
   PaneCaptureResponse,
   PaneInfo,
   PaneSourceKind,
@@ -68,6 +71,22 @@ export interface SetReadRequest {
 
 export interface SetPinRequest {
   pinned: boolean;
+}
+
+export interface SetArchiveRequest {
+  archived: boolean;
+}
+
+export interface ArchiveStaleRequest {
+  olderThanDays: number;
+  sourceKind?: PaneSourceKind;
+  hostId?: string;
+}
+
+export interface ArchiveStaleResponse {
+  ok: true;
+  archivedCount: number;
+  archivedKeys: string[];
 }
 
 export interface UpdatePaneMetaRequest {
@@ -230,11 +249,14 @@ export type ClientPaneTermMessage =
   | { type: 'ping' };
 
 export type {
+  AntigravityAppPaneMeta,
+  AntigravityAppTranscriptResponse,
   ConversationTranscriptResponse,
   FeishuSessionMeta,
   HostPathsResponse,
   KittyPaneMeta,
   NewTmuxTargetMode,
+  PaneArchiveReason,
   PaneCaptureResponse,
   PaneSourceKind,
   PathSuggestionItem,

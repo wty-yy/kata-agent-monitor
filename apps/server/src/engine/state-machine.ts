@@ -887,13 +887,20 @@ export function buildPaneInfo(
 }
 
 export function computeHostStats(panes: PaneInfo[]): HostStats {
+  let totalPanes = 0;
   let agentPanes = 0;
   let needsAttention = 0;
   let unreadCompleted = 0;
   let running = 0;
   let monitoring = 0;
+  let archivedPanes = 0;
 
   for (const pane of panes) {
+    if (pane.archived) {
+      archivedPanes++;
+      continue;
+    }
+    totalPanes++;
     if (pane.isAgent) agentPanes++;
     if (pane.status === 'needs_attention') {
       needsAttention++;
@@ -911,12 +918,13 @@ export function computeHostStats(panes: PaneInfo[]): HostStats {
   }
 
   return {
-    totalPanes: panes.length,
+    totalPanes,
     agentPanes,
     needsAttention,
     unreadCompleted,
     running,
     monitoring,
+    ...(archivedPanes > 0 ? { archivedPanes } : {}),
   };
 }
 
@@ -983,6 +991,7 @@ export function buildSessionTrees(
     let sessMonitoring = 0;
     let sessAgents = 0;
     let sessTotal = 0;
+    let sessArchived = 0;
 
     for (const win of sess.windows.values()) {
       win.panes.sort((a, b) => a.paneIndex - b.paneIndex);
@@ -991,8 +1000,15 @@ export function buildSessionTrees(
       let runningCount = 0;
       let monitoringCount = 0;
       let agentPaneCount = 0;
+      let activePaneCount = 0;
+      let archivedCount = 0;
 
       for (const pane of win.panes) {
+        if (pane.archived) {
+          archivedCount++;
+          continue;
+        }
+        activePaneCount++;
         if (!isPaneActivelyWorking(pane) && pane.status !== 'needs_attention' && pane.unread) {
           unreadCount++;
         }
@@ -1014,7 +1030,8 @@ export function buildSessionTrees(
       sessRunning += runningCount;
       sessMonitoring += monitoringCount;
       sessAgents += agentPaneCount;
-      sessTotal += win.panes.length;
+      sessTotal += activePaneCount;
+      sessArchived += archivedCount;
 
       windows.push({
         windowId: win.windowId,
@@ -1027,6 +1044,7 @@ export function buildSessionTrees(
         runningCount,
         monitoringCount,
         agentPaneCount,
+        ...(archivedCount > 0 ? { archivedCount } : {}),
       });
     }
 
@@ -1044,6 +1062,7 @@ export function buildSessionTrees(
       monitoringCount: sessMonitoring,
       agentPaneCount: sessAgents,
       totalPaneCount: sessTotal,
+      ...(sessArchived > 0 ? { archivedCount: sessArchived } : {}),
     });
   }
 
@@ -1112,6 +1131,7 @@ export function buildAttentionQueue(allPanes: PaneInfo[]): AttentionItem[] {
   const items: AttentionItem[] = [];
 
   for (const pane of allPanes) {
+    if (pane.archived) continue;
     let bucket: AttentionBucket | null = null;
 
     if (pane.status === 'needs_attention') {

@@ -9,10 +9,13 @@ import {
 } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import clsx from 'clsx';
-import { ChevronLeft, ChevronRight, Loader2, Search, Terminal, X } from 'lucide-react';
+import { Archive, ChevronLeft, ChevronRight, Loader2, Search, Terminal, Undo2, X } from 'lucide-react';
 import {
+  DEFAULT_CONVERSATION_RETENTION_DAYS,
   isVirtualSessionId,
   type AppSettings,
+  type ArchiveStaleRequest,
+  type ArchiveStaleResponse,
   type AuthStatusResponse,
   type NewTmuxTargetMode,
   type NewWindowResponse,
@@ -39,7 +42,13 @@ import {
   type OverviewJumpSection,
   type SelectedHostScope,
 } from './components/TopBar';
-import { HostTreeSection, PriorityQueueSection, Sidebar } from './components/Sidebar';
+import {
+  ArchiveFilterPills,
+  HostTreeSection,
+  PriorityQueueSection,
+  Sidebar,
+  type ArchiveViewFilter,
+} from './components/Sidebar';
 import { OverviewStage } from './components/OverviewStage';
 import { PaneWorkspace } from './components/PaneWorkspace';
 import { MobileBottomTabs, type MobileTab } from './components/MobileBottomTabs';
@@ -57,6 +66,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   soundEnabled: true,
   browserNotificationsEnabled: false,
   autoMarkReadDelayMs: 0,
+  conversationRetentionDays: DEFAULT_CONVERSATION_RETENTION_DAYS,
 };
 
 const LEFT_SIDEBAR_WIDTH_STORAGE_KEY = 'am-left-sidebar-width-v1';
@@ -172,6 +182,13 @@ export function App() {
   const lastSelectedPaneRef = useRef<string | null>(initialRoute.pane);
   const [onlyAgents, setOnlyAgents] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
+  const [archiveFilter, setArchiveFilter] = useState<ArchiveViewFilter>('active');
+  const [archiveUndoToast, setArchiveUndoToast] = useState<{
+    paneKey: string;
+    title: string;
+    nonce: number;
+  } | null>(null);
+  const archiveUndoTimerRef = useRef<number | null>(null);
   const [mobileTab, setMobileTab] = useState<MobileTab>(initialRoute.tab);
   const [lastMobileListTab, setLastMobileListTab] = useState<'queue' | 'tree'>(
     initialRoute.tab === 'tree' ? 'tree' : 'queue',
@@ -212,6 +229,9 @@ export function App() {
   useEffect(() => {
     return () => {
       resizeCleanupRef.current?.();
+      if (archiveUndoTimerRef.current !== null) {
+        window.clearTimeout(archiveUndoTimerRef.current);
+      }
     };
   }, []);
 
@@ -473,7 +493,7 @@ export function App() {
     if (!isAuthenticated) return;
     api
       .getSettings()
-      .then((s) => setSettings(s))
+      .then((s) => setSettings({ ...DEFAULT_SETTINGS, ...s }))
       .catch(() => {
         // fallback to defaults
       });
@@ -566,6 +586,8 @@ export function App() {
     focusPane,
     setPaneRead: storeSetPaneRead,
     setPanePin: storeSetPanePin,
+    setPaneArchived: storeSetPaneArchived,
+    archiveStalePanes: storeArchiveStalePanes,
     updatePaneAlias: storeUpdatePaneAlias,
     killPane: storeKillPane,
     refreshCapture: storeRefreshCapture,
@@ -585,6 +607,16 @@ export function App() {
 
   const handleSetPanePin = useCallback(
     (paneKey: string, pinned: boolean) => {
+      if (pinned) {
+        setArchiveUndoToast((curr) => {
+          if (curr?.paneKey !== paneKey) return curr;
+          if (archiveUndoTimerRef.current !== null) {
+            window.clearTimeout(archiveUndoTimerRef.current);
+            archiveUndoTimerRef.current = null;
+          }
+          return null;
+        });
+      }
       void storeSetPanePin(paneKey, pinned);
     },
     [storeSetPanePin],
@@ -614,7 +646,7 @@ export function App() {
   const trees = store.snapshot?.trees ?? [];
   const allAttentionQueue = store.snapshot?.attentionQueue ?? [];
 
-  // Map every pane across all hosts by key
+  // Map every pane across all hosts by key (retains both active and archived panes for deep-linking)
   const paneMap = useMemo(() => {
     const map = new Map<string, PaneInfo>();
     for (const ht of trees) {
@@ -628,6 +660,74 @@ export function App() {
     }
     return map;
   }, [trees]);
+
+  const allPanesList = useMemo(() => Array.from(paneMap.values()), [paneMap]);
+
+  const dismissArchiveUndoToast = useCallback(() => {
+    if (archiveUndoTimerRef.current !== null) {
+      window.clearTimeout(archiveUndoTimerRef.current);
+      archiveUndoTimerRef.current = null;
+    }
+    setArchiveUndoToast(null);
+  }, []);
+
+  const handleSetPaneArchived = useCallback(
+    async (paneKey: string, archived: boolean) => {
+      const targetPane = paneMap.get(paneKey);
+      const title = targetPane ? getPaneDisplayTitle(targetPane, locale) : paneKey;
+      const ok = await storeSetPaneArchived(paneKey, archived);
+      if (!ok) return;
+
+      if (archived) {
+        if (archiveUndoTimerRef.current !== null) {
+          window.clearTimeout(archiveUndoTimerRef.current);
+        }
+        setArchiveUndoToast({ paneKey, title, nonce: Date.now() });
+        archiveUndoTimerRef.current = window.setTimeout(() => {
+          archiveUndoTimerRef.current = null;
+          setArchiveUndoToast(null);
+        }, 6500);
+      } else {
+        setArchiveUndoToast((curr) => {
+          if (curr?.paneKey !== paneKey) return curr;
+          if (archiveUndoTimerRef.current !== null) {
+            window.clearTimeout(archiveUndoTimerRef.current);
+            archiveUndoTimerRef.current = null;
+          }
+          return null;
+        });
+        pushToast({
+          kind: 'info',
+          title: t('archive.restoredToast', { title }),
+        });
+      }
+    },
+    [locale, paneMap, pushToast, storeSetPaneArchived, t],
+  );
+
+  const handleArchiveStalePanes = useCallback(
+    async (req: ArchiveStaleRequest): Promise<ArchiveStaleResponse> => {
+      try {
+        const res = await storeArchiveStalePanes(req);
+        pushToast({
+          kind: 'info',
+          title:
+            res.archivedCount > 0
+              ? t('archive.batchArchivedToast', { count: res.archivedCount })
+              : t('archive.batchArchivedNoneToast'),
+        });
+        return res;
+      } catch (err) {
+        pushToast({
+          kind: 'error',
+          title: t('archive.batchFailed'),
+          preview: err instanceof Error ? err.message : t('common.networkError'),
+        });
+        throw err;
+      }
+    },
+    [pushToast, storeArchiveStalePanes, t],
+  );
 
   // If a newly created pane is pending snapshot arrival, jump straight into it once hydrated
   useEffect(() => {
@@ -694,21 +794,26 @@ export function App() {
     );
   }, [selectedHostId, trees]);
 
-  // Scoped flat panes respecting onlyAgents & searchQuery
-  const scopedPanes = useMemo(() => {
-    const list: PaneInfo[] = [];
+  // Scoped flat active & archived panes respecting onlyAgents & searchQuery
+  const { scopedPanes, scopedArchivedPanes } = useMemo(() => {
+    const active: PaneInfo[] = [];
+    const archived: PaneInfo[] = [];
     for (const ht of scopedTrees) {
       for (const s of ht.sessions) {
         for (const w of s.windows) {
           for (const p of w.panes) {
             if (onlyAgents && !p.isAgent) continue;
             if (!matchesPaneSearch(p, searchQuery)) continue;
-            list.push(p);
+            if (p.archived) {
+              archived.push(p);
+            } else {
+              active.push(p);
+            }
           }
         }
       }
     }
-    return list;
+    return { scopedPanes: active, scopedArchivedPanes: archived };
   }, [onlyAgents, scopedTrees, searchQuery]);
 
   // Scoped Recent Completed Panes (chronological stream of latest finished conversations, both unread & read)
@@ -735,10 +840,11 @@ export function App() {
       .slice(0, 12);
   }, [scopedPanes]);
 
-  // Scoped Priority Queue (respects host scope, onlyAgents, and searchQuery)
+  // Scoped Priority Queue (respects host scope, onlyAgents, searchQuery, and excludes archived)
   const scopedAttentionQueue = useMemo(() => {
     return allAttentionQueue.filter((item) => {
       const p = item.pane;
+      if (p.archived) return false;
       if (selectedHostId !== 'all') {
         const matchesHost =
           selectedHostId === 'local'
@@ -756,6 +862,7 @@ export function App() {
   const actionRequiredItems = useMemo(() => {
     return allAttentionQueue.filter(
       (i) =>
+        !i.pane.archived &&
         (i.bucket === 'needs_attention' || i.bucket === 'unread_completed') &&
         (!onlyAgents || i.pane.isAgent),
     );
@@ -876,7 +983,7 @@ export function App() {
       const key = entries[i];
       if (!key || key === selectedPaneKey) continue;
       const found = paneMap.get(key);
-      if (found) {
+      if (found && !found.archived) {
         return { pane: found, historyIdx: i };
       }
     }
@@ -958,7 +1065,7 @@ export function App() {
         const key = entries[i];
         if (!key || key === selectedPaneKey) continue;
         const found = paneMap.get(key);
-        if (found) {
+        if (found && !found.archived) {
           return { pane: found, historyIdx: i, isUnread: false };
         }
       }
@@ -1369,7 +1476,7 @@ export function App() {
 
           {mobileTab === 'tree' && (
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-surface-1)]">
-              <div className="shrink-0 border-b border-[var(--border-subtle)] px-3 py-2">
+              <div className="shrink-0 space-y-2 border-b border-[var(--border-subtle)] px-3 py-2">
                 <div className="relative">
                   <Search
                     className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]"
@@ -1393,6 +1500,13 @@ export function App() {
                     </button>
                   )}
                 </div>
+
+                <ArchiveFilterPills
+                  trees={scopedTrees}
+                  onlyAgents={onlyAgents}
+                  filter={archiveFilter}
+                  onChange={setArchiveFilter}
+                />
               </div>
 
               <div className="min-h-0 flex-1 overflow-y-auto">
@@ -1402,7 +1516,13 @@ export function App() {
                   selectedPaneKey={selectedPaneKey}
                   onlyAgents={onlyAgents}
                   searchQuery={searchQuery}
+                  archiveFilter={archiveFilter}
+                  conversationRetentionDays={settings.conversationRetentionDays}
                   onSelectPane={handleSelectPane}
+                  onTogglePin={handleSetPanePin}
+                  onSetPaneArchived={(key, archived) => void handleSetPaneArchived(key, archived)}
+                  onArchiveStale={handleArchiveStalePanes}
+                  onOpenSettings={handleOpenSettingsModal}
                   onNewWindow={handleOpenNewWindowModal}
                   onNewPane={handleOpenNewPaneModal}
                   onRenameSession={handleRenameSession}
@@ -1419,6 +1539,7 @@ export function App() {
                 localSessionNames={localSessionNames}
                 onSelectPane={handleSelectPane}
                 autoMarkReadDelayMs={settings.autoMarkReadDelayMs}
+                conversationRetentionDays={settings.conversationRetentionDays}
                 holdUnread={heldUnreadPaneKey === selectedPane.key}
                 resolvedTheme={theme.resolvedTheme}
                 keepTerminalDark={theme.keepTerminalDark}
@@ -1426,6 +1547,7 @@ export function App() {
                 onSetKeepTerminalDark={theme.setKeepTerminalDark}
                 onSetRead={handleSetPaneRead}
                 onSetPin={handleSetPanePin}
+                onSetArchived={(key, archived) => void handleSetPaneArchived(key, archived)}
                 onUpdateAlias={handleUpdatePaneAlias}
                 onKillPane={storeKillPane}
                 onRefreshCapture={handleRefreshCapture}
@@ -1506,10 +1628,16 @@ export function App() {
                   searchQuery={searchQuery}
                   onChangeSearch={setSearchQuery}
                   searchInputRef={searchInputRef}
+                  archiveFilter={archiveFilter}
+                  onChangeArchiveFilter={setArchiveFilter}
+                  conversationRetentionDays={settings.conversationRetentionDays}
                   onSelectOverview={handleSelectOverview}
                   onSelectPane={handleSelectPane}
                   onToggleRead={handleSetPaneRead}
                   onTogglePin={handleSetPanePin}
+                  onSetPaneArchived={(key, archived) => void handleSetPaneArchived(key, archived)}
+                  onArchiveStale={handleArchiveStalePanes}
+                  onOpenSettings={handleOpenSettingsModal}
                   onMarkAllRead={handleMarkAllRead}
                   onNewWindow={handleOpenNewWindowModal}
                   onNewPane={handleOpenNewPaneModal}
@@ -1604,6 +1732,7 @@ export function App() {
                   localSessionNames={localSessionNames}
                   onSelectPane={handleSelectPane}
                   autoMarkReadDelayMs={settings.autoMarkReadDelayMs}
+                  conversationRetentionDays={settings.conversationRetentionDays}
                   holdUnread={heldUnreadPaneKey === selectedPane.key}
                   resolvedTheme={theme.resolvedTheme}
                   keepTerminalDark={theme.keepTerminalDark}
@@ -1611,6 +1740,7 @@ export function App() {
                   onSetKeepTerminalDark={theme.setKeepTerminalDark}
                   onSetRead={handleSetPaneRead}
                   onSetPin={handleSetPanePin}
+                  onSetArchived={(key, archived) => void handleSetPaneArchived(key, archived)}
                   onUpdateAlias={handleUpdatePaneAlias}
                   onKillPane={storeKillPane}
                   onRefreshCapture={handleRefreshCapture}
@@ -1632,10 +1762,12 @@ export function App() {
                   scopeLabel={scopeLabel}
                   hosts={hosts}
                   panes={scopedPanes}
+                  archivedPanes={scopedArchivedPanes}
                   attentionQueue={scopedAttentionQueue}
                   onlyAgents={onlyAgents}
                   onToggleOnlyAgents={setOnlyAgents}
                   onSelectPane={handleSelectPane}
+                  onSetPaneArchived={(key, archived) => void handleSetPaneArchived(key, archived)}
                   onJumpNextUnread={handleJumpNextUnread}
                   onMarkAllRead={handleMarkAllRead}
                   onOpenHostManager={handleOpenHostModal}
@@ -1655,6 +1787,60 @@ export function App() {
         onSelectPane={handleSelectPane}
       />
 
+      {/* Archive Undo Toast */}
+      <AnimatePresence>
+        {archiveUndoToast && (
+          <motion.div
+            key={archiveUndoToast.nonce}
+            data-archive-undo-toast="true"
+            initial={{ opacity: 0, y: isMobile ? -12 : 16, scale: 0.97 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: isMobile ? -8 : 10, scale: 0.96 }}
+            transition={{ type: 'spring', stiffness: 460, damping: 34 }}
+            className={clsx(
+              'fixed z-[55] overflow-hidden rounded-lg border border-[var(--border-hover)] bg-[var(--bg-surface-1)]',
+              isMobile ? 'inset-x-3 top-14' : 'bottom-4 left-1/2 w-[380px] max-w-[calc(100vw-2rem)] -translate-x-1/2',
+            )}
+            style={{ boxShadow: 'var(--shadow-floating)' }}
+            role="status"
+            aria-live="polite"
+          >
+            <div className="flex items-center gap-2.5 px-3.5 py-2.5">
+              <Archive className="h-4 w-4 shrink-0 text-[var(--color-accent)]" strokeWidth={1.8} />
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                  {t('archive.undoTitle', { title: archiveUndoToast.title })}
+                </div>
+                <div className="truncate text-[11px] text-[var(--text-muted)]">
+                  {t('archive.undoHint')}
+                </div>
+              </div>
+              <button
+                type="button"
+                data-archive-undo-btn="true"
+                onClick={() => {
+                  const key = archiveUndoToast.paneKey;
+                  dismissArchiveUndoToast();
+                  void handleSetPaneArchived(key, false);
+                }}
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[var(--border-accent)] bg-[var(--bg-accent-tint)] px-2.5 text-[11.5px] font-semibold text-[var(--color-accent)] transition-colors hover:bg-[var(--color-accent)] hover:text-[var(--color-accent-fg)]"
+              >
+                <Undo2 className="h-3.5 w-3.5" />
+                <span>{t('archive.undoBtn')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={dismissArchiveUndoToast}
+                className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                aria-label={t('toast.dismiss')}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Modals */}
       <HostManagerModal
         open={hostModalOpen}
@@ -1667,11 +1853,13 @@ export function App() {
       <SettingsModal
         open={settingsModalOpen}
         settings={settings}
+        allPanes={allPanesList}
         themeMode={theme.themeMode}
         keepTerminalDark={theme.keepTerminalDark}
         onSetThemeMode={theme.setThemeMode}
         onSetKeepTerminalDark={theme.setKeepTerminalDark}
         onSaveSettings={handleSaveSettings}
+        onArchiveStale={handleArchiveStalePanes}
         onClose={handleCloseSettingsModal}
       />
 

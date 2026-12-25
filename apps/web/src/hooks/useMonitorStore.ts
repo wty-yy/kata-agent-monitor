@@ -4,6 +4,8 @@ import {
   materializeSnapshot,
   normalizeSnapshot,
   type AppSettings,
+  type ArchiveStaleRequest,
+  type ArchiveStaleResponse,
   type ClientEventMessage,
   type HostInfo,
   type MonitorSnapshot,
@@ -100,6 +102,18 @@ function patchPaneInSnapshot(
   if (!prev) return prev;
   const applyPanePatch = (p: PaneInfo): PaneInfo => {
     const next: PaneInfo = { ...p, ...patch };
+    if (patch.archived === true) {
+      next.pinned = false;
+      next.unread = false;
+      if (next.status === 'completed') {
+        next.status = 'idle';
+        next.statusReason = null;
+      }
+    } else if (patch.pinned === true && next.archived) {
+      next.archived = false;
+      next.archiveReason = null;
+      next.archivedAt = null;
+    }
     if (patch.unread === false && next.status === 'completed') {
       next.status = 'idle';
       next.statusReason = null;
@@ -117,7 +131,11 @@ function patchPaneInSnapshot(
     })),
   }));
   const attentionQueue = prev.attentionQueue
-    .filter((item) => !(item.paneKey === paneKey && patch.unread === false && item.bucket === 'unread_completed'))
+    .filter(
+      (item) =>
+        !(item.paneKey === paneKey && patch.archived === true) &&
+        !(item.paneKey === paneKey && patch.unread === false && item.bucket === 'unread_completed'),
+    )
     .map((item) =>
       item.paneKey === paneKey ? { ...item, pane: applyPanePatch(item.pane) } : item,
     );
@@ -357,6 +375,7 @@ export function useMonitorStore({
   const handlePaneEvent = useCallback(
     (event: 'completed' | 'needs_attention' | 'running' | 'removed', pane: PaneInfo) => {
       if (event !== 'completed' && event !== 'needs_attention') return;
+      if (pane.archived) return;
 
       // Never nag the user with duplicate toasts/chimes or unread badges for the pane
       // they are already actively viewing on screen (e.g. pressing Esc or watching it finish).
@@ -584,6 +603,7 @@ export function useMonitorStore({
       ) => {
         const now = Date.now();
         for (const nextPane of Object.values(nextNorm.panes)) {
+          if (nextPane.archived) continue;
           const prevPane = prevNorm.panes[nextPane.key];
           if (prevPane === nextPane) continue;
 
@@ -872,7 +892,13 @@ export function useMonitorStore({
 
   const setPanePin = useCallback(
     async (paneKey: string, pinned: boolean) => {
-      setSnapshot((prev) => patchPaneInSnapshot(prev, paneKey, { pinned }));
+      setSnapshot((prev) =>
+        patchPaneInSnapshot(
+          prev,
+          paneKey,
+          pinned ? { pinned, archived: false, archiveReason: null, archivedAt: null } : { pinned },
+        ),
+      );
       try {
         await api.setPanePin(paneKey, { pinned });
       } catch (err) {
@@ -885,6 +911,59 @@ export function useMonitorStore({
       }
     },
     [pushToast, requestSnapshot],
+  );
+
+  const setPaneArchived = useCallback(
+    async (paneKey: string, archived: boolean): Promise<boolean> => {
+      const now = Date.now();
+      setSnapshot((prev) =>
+        patchPaneInSnapshot(
+          prev,
+          paneKey,
+          archived
+            ? {
+                archived: true,
+                archiveReason: 'manual',
+                archivedAt: now,
+                pinned: false,
+                unread: false,
+                lastReadAt: now,
+              }
+            : {
+                archived: false,
+                archiveReason: null,
+                archivedAt: null,
+              },
+        ),
+      );
+      try {
+        await api.setPaneArchived(paneKey, archived);
+        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+          void requestSnapshot();
+        }
+        return true;
+      } catch (err) {
+        pushToast({
+          kind: 'error',
+          title: tGlobal('archive.updateFailed'),
+          preview: err instanceof Error ? err.message : tGlobal('common.networkError'),
+        });
+        void requestSnapshot();
+        return false;
+      }
+    },
+    [pushToast, requestSnapshot],
+  );
+
+  const archiveStalePanes = useCallback(
+    async (req: ArchiveStaleRequest): Promise<ArchiveStaleResponse> => {
+      const res = await api.archiveStalePanes(req);
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+        await requestSnapshot();
+      }
+      return res;
+    },
+    [requestSnapshot],
   );
 
   const updatePaneAlias = useCallback(
@@ -946,6 +1025,8 @@ export function useMonitorStore({
     requestSnapshot,
     setPaneRead,
     setPanePin,
+    setPaneArchived,
+    archiveStalePanes,
     updatePaneAlias,
     markAllRead,
     killPane,
