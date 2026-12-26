@@ -182,6 +182,7 @@ export interface SendFeishuMessageResponse {
   queued?: boolean;
   queueLength?: number;
   steered?: boolean;
+  itemId?: string | null;
 }
 
 export type FeishuCardActionRequest =

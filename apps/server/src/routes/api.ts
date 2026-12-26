@@ -13,6 +13,7 @@ import {
 import type { AuthService } from '../auth.js';
 import { checkAndSetEtag, weakEtagFromText } from '../compression.js';
 import { AgySwitchError } from '../drivers/agy-switch.js';
+import { FeishuLocalBridgeError } from '../enrichment/feishu-agent.js';
 import type { MonitorEngine } from '../engine/monitor.js';
 
 const loginSchema = z.object({
@@ -511,7 +512,8 @@ export function registerApiRoutes(
       await monitor.sendText(request.params.paneKey, parsed.data.text, parsed.data.submit);
       return { ok: true };
     } catch (err) {
-      return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+      const status = err instanceof FeishuLocalBridgeError ? err.statusCode : 400;
+      return reply.code(status).send({ error: err instanceof Error ? err.message : String(err) });
     }
   });
 
@@ -745,7 +747,7 @@ export function registerApiRoutes(
       const rawMax = Number.parseInt(request.query?.maxTurns ?? '40', 10);
       const maxTurns = Number.isFinite(rawMax) ? Math.max(5, Math.min(120, rawMax)) : 40;
       try {
-        const transcript = monitor.getFeishuTranscript(request.params.paneKey, maxTurns);
+        const transcript = await monitor.getFeishuTranscript(request.params.paneKey, maxTurns);
         // Hash content excluding volatile `updatedAt` so polling unchanged chats returns 304 Not Modified
         const contentHashInput = JSON.stringify({
           paneKey: transcript.paneKey,
@@ -797,7 +799,13 @@ export function registerApiRoutes(
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        return reply.code(400).send({ error: msg });
+        const status =
+          err instanceof FeishuLocalBridgeError
+            ? err.statusCode
+            : /Invalid Feishu session|not found|未找到/.test(msg)
+              ? 404
+              : 400;
+        return reply.code(status).send({ error: msg });
       }
     }
   );
@@ -814,7 +822,12 @@ export function registerApiRoutes(
         return await monitor.handleFeishuCardAction(request.params.paneKey, parsed.data);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        const status = /Invalid Feishu session|not found|未找到/.test(msg) ? 404 : 400;
+        const status =
+          err instanceof FeishuLocalBridgeError
+            ? err.statusCode
+            : /Invalid Feishu session|not found|未找到/.test(msg)
+              ? 404
+              : 400;
         return reply.code(status).send({ error: msg });
       }
     }
@@ -866,10 +879,17 @@ export function registerApiRoutes(
     '/api/feishu/sessions/:paneKey/cancel',
     async (request, reply) => {
       try {
-        const cancelled = monitor.cancelFeishuTurn(request.params.paneKey);
+        const cancelled = await monitor.cancelFeishuTurn(request.params.paneKey);
         return { ok: true, cancelled };
       } catch (err) {
-        return reply.code(400).send({ error: err instanceof Error ? err.message : String(err) });
+        const msg = err instanceof Error ? err.message : String(err);
+        const status =
+          err instanceof FeishuLocalBridgeError
+            ? err.statusCode
+            : /Invalid Feishu session|not found|未找到/.test(msg)
+              ? 404
+              : 400;
+        return reply.code(status).send({ error: msg });
       }
     }
   );

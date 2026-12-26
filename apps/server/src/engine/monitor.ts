@@ -898,6 +898,7 @@ export class MonitorEngine extends EventEmitter {
       const feishuConversationIds = new Set<string>();
 
       if (driver.isLocal && this.feishuMonitor?.isAvailable()) {
+        await this.feishuMonitor.refreshLocalBridgeState();
         const allFeishuSessions = this.feishuMonitor.listSessions({ includeAll: true });
         for (const fsess of allFeishuSessions) {
           if (fsess.runningPid > 0) feishuPids.add(fsess.runningPid);
@@ -1997,7 +1998,10 @@ export class MonitorEngine extends EventEmitter {
     return transcript;
   }
 
-  public getFeishuTranscript(paneKey: string, maxTurns = 40): ConversationTranscriptResponse {
+  public async getFeishuTranscript(
+    paneKey: string,
+    maxTurns = 40
+  ): Promise<ConversationTranscriptResponse> {
     const parsed = parsePaneKey(paneKey);
     if (!parsed || parsed.hostId !== 'local' || !isFeishuPaneId(parsed.paneId)) {
       throw new Error(`Invalid Feishu session paneKey: ${paneKey}`);
@@ -2005,6 +2009,7 @@ export class MonitorEngine extends EventEmitter {
     if (!this.feishuMonitor) {
       throw new Error('Feishu Agent monitor unavailable');
     }
+    await this.feishuMonitor.refreshLocalBridgeState();
     return this.feishuMonitor.readTranscript(paneKey, parsed.paneId, this.agyEnricher, maxTurns);
   }
 
@@ -2042,8 +2047,10 @@ export class MonitorEngine extends EventEmitter {
       throw new Error(`Feishu session not found: ${paneKey}`);
     }
 
-    // If this conversation is already open in a live local tmux pane, route directly to that tmux pane
-    if (session.conversationId) {
+    // When the Feishu local bridge is enabled, ALWAYS route Feishu conversation sends through
+    // kata-feishu-agent first so both the user prompt card and the agent reply sync natively into
+    // Feishu mobile/desktop (never silently diverting into a background local tmux pane).
+    if (!this.feishuMonitor.isLocalBridgeEnabled() && session.conversationId) {
       const liveTmuxPane = (this.hostCaches.get('local')?.panes ?? []).find(
         (p) => (p.sourceKind ?? 'tmux') === 'tmux' && p.conversationId === session.conversationId
       );
@@ -2062,21 +2069,23 @@ export class MonitorEngine extends EventEmitter {
       }
     }
 
-    const result = this.feishuMonitor.sendFollowUpMessage(parsed.paneId, text, options);
+    const result = await this.feishuMonitor.sendFollowUpMessage(parsed.paneId, text, options);
     if (this.paneByKey.has(paneKey)) {
       this.setPaneRead(paneKey, false);
       if (this.paneByKey.get(paneKey)?.archived) {
         this.setPaneArchived(paneKey, false);
       }
     }
-    setTimeout(() => void this.pollHost('local'), 180);
+    void this.pollHost('local').catch(() => {});
+    setTimeout(() => void this.pollHost('local'), 250);
     return {
       ok: true,
-      delivery: 'headless',
+      delivery: result.delivery,
       paneKey,
       queued: result.queued,
       queueLength: result.queueLength,
       steered: result.steered,
+      ...(result.itemId !== undefined ? { itemId: result.itemId } : {}),
     };
   }
 
@@ -2096,14 +2105,14 @@ export class MonitorEngine extends EventEmitter {
     return result;
   }
 
-  public cancelFeishuTurn(paneKey: string): boolean {
+  public async cancelFeishuTurn(paneKey: string): Promise<boolean> {
     const parsed = parsePaneKey(paneKey);
     if (!parsed || parsed.hostId !== 'local' || !isFeishuPaneId(parsed.paneId)) {
       throw new Error(`Invalid Feishu session paneKey: ${paneKey}`);
     }
     if (!this.feishuMonitor) return false;
-    const cancelled = this.feishuMonitor.cancelWebTurn(parsed.paneId);
-    setTimeout(() => void this.pollHost('local'), 200);
+    const cancelled = await this.feishuMonitor.cancelWebTurn(parsed.paneId);
+    await this.pollHost('local').catch(() => {});
     return cancelled;
   }
 

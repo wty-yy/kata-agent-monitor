@@ -50,6 +50,54 @@ const DEFAULT_QUEUE_WATCH_INTERVAL_MS = 1500;
 const STEER_INIT_WAIT_FALLBACK_MS = 2000;
 const PYTHON_APPROVAL_TIMEOUT_MS = 25_000;
 const PYTHON_CARD_PATCH_TIMEOUT_MS = 8_000;
+const DEFAULT_LOCAL_BRIDGE_HOST = '127.0.0.1';
+const DEFAULT_LOCAL_BRIDGE_PORT = 8766;
+const LOCAL_BRIDGE_SEND_TIMEOUT_MS = 15_000;
+const LOCAL_BRIDGE_QUEUE_TIMEOUT_MS = 10_000;
+const LOCAL_BRIDGE_CANCEL_TIMEOUT_MS = 5_000;
+const LOCAL_BRIDGE_STATE_TIMEOUT_MS = 1_500;
+const DEFAULT_LOCAL_BRIDGE_STATE_TTL_MS = 1_000;
+
+export class FeishuLocalBridgeError extends Error {
+  public readonly statusCode: number;
+  public readonly upstreamStatus?: number;
+
+  constructor(message: string, statusCode = 503, upstreamStatus?: number) {
+    super(message);
+    this.name = 'FeishuLocalBridgeError';
+    this.statusCode = statusCode;
+    this.upstreamStatus = upstreamStatus;
+  }
+}
+
+export function computeFeishuLocalBridgeToken(appSecret: string): string {
+  return crypto
+    .createHash('sha256')
+    .update(`feishu-local-bridge:${appSecret}`, 'utf8')
+    .digest('hex');
+}
+
+export function normalizeLocalBridgeBaseUrl(host: string, port: number): string {
+  const trimmed = host.trim();
+  const normalizedHost =
+    !trimmed ||
+    trimmed === '0.0.0.0' ||
+    trimmed === '::' ||
+    trimmed === '[::]' ||
+    trimmed === '::0' ||
+    trimmed === '*'
+      ? DEFAULT_LOCAL_BRIDGE_HOST
+      : trimmed;
+  const formattedHost =
+    normalizedHost.includes(':') && !normalizedHost.startsWith('[')
+      ? `[${normalizedHost}]`
+      : normalizedHost;
+  const validPort =
+    Number.isFinite(port) && port >= 1 && port <= 65535
+      ? Math.trunc(port)
+      : DEFAULT_LOCAL_BRIDGE_PORT;
+  return `http://${formattedHost}:${validPort}`;
+}
 
 export function normalizeFeishuAutoApproveMode(raw: string | null | undefined): string | null {
   if (raw == null) return null;
@@ -626,10 +674,14 @@ export interface ParsedFeishuConfig {
   workspaces: FeishuWorkspaceOption[];
   agyBinary: string;
   accountBinaries: Record<string, string>;
+  mcpHost: string;
+  mcpPort: number;
+  mcpEmbedInRun: boolean;
+  localBridgeBaseUrl: string | null;
 }
 
 /**
- * Lightweight zero-dependency parser for the workspaces/db_path/feishu/agy sections of `feishu_agent/config.yaml`.
+ * Lightweight zero-dependency parser for the workspaces/db_path/feishu/agy/mcp sections of `feishu_agent/config.yaml`.
  */
 export function parseFeishuConfigYaml(yamlText: string, baseDir: string): ParsedFeishuConfig {
   let dbPath = path.join(baseDir, 'data', 'feishu_agent.db');
@@ -637,6 +689,9 @@ export function parseFeishuConfigYaml(yamlText: string, baseDir: string): Parsed
   let queueMergeMessages = true;
   let defaultWorkspace = 'notes';
   let agyBinary = 'agy';
+  let mcpHost = DEFAULT_LOCAL_BRIDGE_HOST;
+  let mcpPort = DEFAULT_LOCAL_BRIDGE_PORT;
+  let mcpEmbedInRun = true;
   const workspacesMap = new Map<string, { path: string; description?: string }>();
   const accountBinaries: Record<string, string> = {};
 
@@ -683,6 +738,33 @@ export function parseFeishuConfigYaml(yamlText: string, baseDir: string): Parsed
           queueMergeMessages = false;
         } else if (val === 'true' || val === '1' || val === 'yes' || val === 'on') {
           queueMergeMessages = true;
+        }
+      }
+      continue;
+    }
+
+    if (topSection === 'mcp' && indent === 2) {
+      const hm = trimmed.match(/^host:\s*(.+)$/);
+      if (hm) {
+        const val = unquoteYamlScalar(hm[1]);
+        if (val) mcpHost = val;
+        continue;
+      }
+      const pm = trimmed.match(/^port:\s*(.+)$/);
+      if (pm) {
+        const parsedPort = Number.parseInt(unquoteYamlScalar(pm[1]), 10);
+        if (Number.isFinite(parsedPort) && parsedPort >= 1 && parsedPort <= 65535) {
+          mcpPort = parsedPort;
+        }
+        continue;
+      }
+      const em = trimmed.match(/^embed_in_run:\s*(.+)$/);
+      if (em) {
+        const val = unquoteYamlScalar(em[1]).toLowerCase();
+        if (val === 'false' || val === '0' || val === 'no' || val === 'off') {
+          mcpEmbedInRun = false;
+        } else if (val === 'true' || val === '1' || val === 'yes' || val === 'on') {
+          mcpEmbedInRun = true;
         }
       }
       continue;
@@ -774,6 +856,10 @@ export function parseFeishuConfigYaml(yamlText: string, baseDir: string): Parsed
     });
   }
 
+  const localBridgeBaseUrl = mcpEmbedInRun
+    ? normalizeLocalBridgeBaseUrl(mcpHost, mcpPort)
+    : null;
+
   return {
     dbPath,
     feishuDomain,
@@ -782,6 +868,10 @@ export function parseFeishuConfigYaml(yamlText: string, baseDir: string): Parsed
     workspaces,
     agyBinary,
     accountBinaries,
+    mcpHost,
+    mcpPort,
+    mcpEmbedInRun,
+    localBridgeBaseUrl,
   };
 }
 
@@ -924,9 +1014,26 @@ export interface SendFollowUpMessageOptions {
 
 export interface SendFollowUpMessageResult {
   pid: number;
+  delivery: 'feishu_bridge' | 'headless';
   queued: boolean;
   queueLength: number;
   steered: boolean;
+  itemId?: string | null;
+}
+
+interface LocalBridgeStateSnapshot {
+  fetchedAt: number;
+  runningChatIds: Set<string>;
+  swarmChatIds: Set<string>;
+  queuesByChatId: Map<string, FeishuQueuedMessageItem[]>;
+}
+
+interface LocalBridgeHttpResponse {
+  ok: boolean;
+  status: number;
+  body: Record<string, unknown> | null;
+  rawText: string;
+  networkError: string | null;
 }
 
 export interface FeishuCardActionHelperPayload {
@@ -959,6 +1066,12 @@ export interface FeishuAgentMonitorOptions {
   topicTitleCachePath?: string | null;
   /** Enable background Feishu Open API `GET /im/v1/messages/:id` lookup for topics missing `chat_sessions.topic_title`. */
   enableFeishuApiLookup?: boolean;
+  /** Explicit loopback bridge base URL override (`null` disables local bridge routing). */
+  localBridgeUrl?: string | null;
+  /** Enable routing send/cancel/queue/state through `kata-feishu-agent`'s loopback bridge (defaults to `true` in production and `false` when custom `feishuDir`/`spawnImpl` is passed without `localBridgeUrl`). */
+  enableLocalBridge?: boolean;
+  /** Cache TTL (ms) for `GET /api/local/sessions/state` polling (default 1000). */
+  bridgeStateTtlMs?: number;
   /** Optional custom `fetch` implementation for deterministic unit testing. */
   fetchImpl?: typeof fetch;
   /** Optional custom `spawn` implementation for deterministic unit testing of queued/steered web turns. */
@@ -979,6 +1092,9 @@ export class FeishuAgentMonitor {
   private readonly onActivity?: () => void;
   private readonly topicTitleCachePath: string | null;
   private readonly enableFeishuApiLookup: boolean;
+  private readonly localBridgeUrlOverride?: string | null;
+  private readonly enableLocalBridge: boolean;
+  private readonly bridgeStateTtlMs: number;
   private readonly fetchImpl: typeof fetch | null;
   private readonly spawnImpl: typeof spawn;
   private readonly queueWatchIntervalMs: number;
@@ -987,7 +1103,7 @@ export class FeishuAgentMonitor {
   ) => Promise<FeishuCardActionHelperResult>;
 
   private configCache: { mtimeMs: number; parsed: ParsedFeishuConfig } | null = null;
-  private envCredsCache: { mtimeMs: number; creds: FeishuApiCredentials | null } | null = null;
+  private envCredsCache: { mtimeMs: number; size: number; creds: FeishuApiCredentials | null } | null = null;
   private readonlyDb: Database.Database | null = null;
   private readonlyDbPath: string | null = null;
   private readonlyDbHasTopicTitle = false;
@@ -1005,6 +1121,14 @@ export class FeishuAgentMonitor {
   private readonly queueDrainTimers = new Map<string, NodeJS.Timeout>();
   private readonly paneIdToChatId = new Map<string, string>();
 
+  private bridgeAvailable = false;
+  private bridgeStateCache: LocalBridgeStateSnapshot | null = null;
+  private bridgeStateInFlight: Promise<boolean> | null = null;
+  private bridgeStateLastAttemptAt = 0;
+  private bridgeStateFetchSeq = 0;
+  private bridgeStateAppliedSeq = 0;
+  private bridgeStateSignature = '';
+
   private readonly rootTitleCache = new Map<string, RootMessageTitleCacheEntry>();
   private rootTitleCacheLoaded = false;
   private readonly inFlightRootFetches = new Set<string>();
@@ -1018,6 +1142,7 @@ export class FeishuAgentMonitor {
     const currentFileDir = path.dirname(fileURLToPath(import.meta.url));
     const repoRoot = path.resolve(currentFileDir, '../../../..');
     const isCustomFeishuDir = options.feishuDir !== undefined;
+    const hasCustomSpawn = options.spawnImpl !== undefined;
     this.feishuDir =
       options.feishuDir ??
       process.env.FEISHU_AGENT_DIR ??
@@ -1037,6 +1162,23 @@ export class FeishuAgentMonitor {
       options.enableFeishuApiLookup !== undefined
         ? options.enableFeishuApiLookup
         : options.fetchImpl !== undefined || !isCustomFeishuDir;
+    this.localBridgeUrlOverride = options.localBridgeUrl;
+    if (options.enableLocalBridge !== undefined) {
+      this.enableLocalBridge = Boolean(options.enableLocalBridge);
+    } else if (options.localBridgeUrl === null) {
+      this.enableLocalBridge = false;
+    } else if (
+      typeof options.localBridgeUrl === 'string' &&
+      options.localBridgeUrl.trim().length > 0
+    ) {
+      this.enableLocalBridge = true;
+    } else {
+      this.enableLocalBridge = !isCustomFeishuDir && !hasCustomSpawn;
+    }
+    this.bridgeStateTtlMs = Math.max(
+      50,
+      options.bridgeStateTtlMs ?? DEFAULT_LOCAL_BRIDGE_STATE_TTL_MS
+    );
     this.fetchImpl =
       options.fetchImpl ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
     this.spawnImpl = options.spawnImpl ?? spawn;
@@ -1201,16 +1343,350 @@ export class FeishuAgentMonitor {
     try {
       if (!fs.existsSync(this.envPath)) return null;
       const stat = fs.statSync(this.envPath);
-      if (this.envCredsCache && this.envCredsCache.mtimeMs === stat.mtimeMs) {
+      if (
+        this.envCredsCache &&
+        this.envCredsCache.mtimeMs === stat.mtimeMs &&
+        this.envCredsCache.size === stat.size
+      ) {
         return this.envCredsCache.creds;
       }
       const raw = fs.readFileSync(this.envPath, 'utf8');
       const creds = parseDotEnvCredentials(raw);
-      this.envCredsCache = { mtimeMs: stat.mtimeMs, creds };
+      this.envCredsCache = { mtimeMs: stat.mtimeMs, size: stat.size, creds };
       return creds;
     } catch {
       return null;
     }
+  }
+
+  private loadFeishuBridgeSecret(): string | null {
+    const creds = this.loadFeishuApiCredentials();
+    if (creds?.appSecret) return creds.appSecret;
+    const envAppSecret = process.env.FEISHU_APP_SECRET?.trim();
+    if (envAppSecret && !envAppSecret.startsWith('xxxx')) {
+      return envAppSecret;
+    }
+    try {
+      if (!fs.existsSync(this.envPath)) return null;
+      const raw = fs.readFileSync(this.envPath, 'utf8');
+      for (const rawLine of raw.split(/\r?\n/)) {
+        const trimmed = rawLine.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const withoutExport = trimmed.startsWith('export ') ? trimmed.slice(7).trim() : trimmed;
+        const eqIdx = withoutExport.indexOf('=');
+        if (eqIdx <= 0) continue;
+        if (withoutExport.slice(0, eqIdx).trim() === 'FEISHU_APP_SECRET') {
+          const val = unquoteYamlScalar(withoutExport.slice(eqIdx + 1));
+          if (val && !val.startsWith('xxxx')) return val;
+        }
+      }
+    } catch {
+      // Ignore read errors
+    }
+    return null;
+  }
+
+  public getLocalBridgeBaseUrl(): string | null {
+    if (!this.enableLocalBridge) return null;
+    if (this.localBridgeUrlOverride === null) return null;
+    if (typeof this.localBridgeUrlOverride === 'string') {
+      const cleaned = this.localBridgeUrlOverride.trim().replace(/\/+$/, '');
+      return cleaned || null;
+    }
+    const cfg = this.getConfig();
+    if (cfg) return cfg.localBridgeBaseUrl;
+    return normalizeLocalBridgeBaseUrl(DEFAULT_LOCAL_BRIDGE_HOST, DEFAULT_LOCAL_BRIDGE_PORT);
+  }
+
+  public isLocalBridgeEnabled(): boolean {
+    return this.getLocalBridgeBaseUrl() !== null;
+  }
+
+  public isLocalBridgeAvailable(): boolean {
+    return this.isLocalBridgeEnabled() && this.bridgeAvailable;
+  }
+
+  public getLocalBridgeToken(): string | null {
+    const secret = this.loadFeishuBridgeSecret();
+    if (!secret) return null;
+    return computeFeishuLocalBridgeToken(secret);
+  }
+
+  private async callLocalBridge(
+    endpointPath: string,
+    init: RequestInit,
+    timeoutMs: number
+  ): Promise<LocalBridgeHttpResponse> {
+    const baseUrl = this.getLocalBridgeBaseUrl();
+    if (!baseUrl) {
+      return { ok: false, status: 0, body: null, rawText: '', networkError: 'bridge_disabled' };
+    }
+    const token = this.getLocalBridgeToken();
+    if (!token) {
+      return { ok: false, status: 0, body: null, rawText: '', networkError: 'missing_secret' };
+    }
+    if (!this.fetchImpl || this.closed) {
+      return { ok: false, status: 0, body: null, rawText: '', networkError: 'fetch_unavailable' };
+    }
+
+    const headers = new Headers(init.headers);
+    headers.set('X-Feishu-Agent-Token', token);
+    if (init.body !== undefined && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json; charset=utf-8');
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    timer.unref?.();
+
+    try {
+      const resp = await this.fetchImpl(`${baseUrl}${endpointPath}`, {
+        ...init,
+        headers,
+        signal: controller.signal,
+      });
+      const rawText = await resp.text().catch(() => '');
+      let body: Record<string, unknown> | null = null;
+      if (rawText.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(rawText);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            body = parsed as Record<string, unknown>;
+          }
+        } catch {
+          body = null;
+        }
+      }
+      return {
+        ok: resp.ok,
+        status: resp.status,
+        body,
+        rawText,
+        networkError: null,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        status: 0,
+        body: null,
+        rawText: '',
+        networkError: msg || 'network_error',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private buildLocalBridgeError(res: LocalBridgeHttpResponse): FeishuLocalBridgeError {
+    if (res.networkError === 'missing_secret') {
+      return new FeishuLocalBridgeError(
+        '未读取到 FEISHU_APP_SECRET，无法鉴权连接飞书本地桥接，请检查 kata-feishu-agent/.env',
+        503
+      );
+    }
+    if (res.status === 0 || res.networkError) {
+      return new FeishuLocalBridgeError(
+        '飞书机器人服务未运行或本地桥接不可达，请检查 feishu-agent.service',
+        503
+      );
+    }
+
+    const detail =
+      (typeof res.body?.error === 'string' && res.body.error.trim()) ||
+      (typeof res.body?.message === 'string' && res.body.message.trim()) ||
+      (res.rawText.trim() && res.rawText.trim().length <= 240 ? res.rawText.trim() : '');
+
+    if (res.status === 401 || res.status === 403) {
+      // Never propagate upstream 401 directly to Agent Monitor browser clients (which treat 401 as session logout)
+      return new FeishuLocalBridgeError(
+        `飞书本地桥接鉴权失败（HTTP ${res.status}），请检查 FEISHU_APP_SECRET 配置或重启 feishu-agent.service`,
+        502,
+        res.status
+      );
+    }
+    if (res.status === 503) {
+      return new FeishuLocalBridgeError(
+        detail
+          ? `飞书机器人服务暂不可用（HTTP 503）：${detail}`
+          : '飞书机器人服务暂不可用（HTTP 503），请检查 feishu-agent.service',
+        503,
+        503
+      );
+    }
+    if (res.status >= 500) {
+      return new FeishuLocalBridgeError(
+        detail
+          ? `飞书本地桥接服务错误（HTTP ${res.status}）：${detail}`
+          : `飞书本地桥接服务错误（HTTP ${res.status}），请检查 feishu-agent.service`,
+        502,
+        res.status
+      );
+    }
+    if (res.status >= 400) {
+      return new FeishuLocalBridgeError(
+        detail || `飞书本地桥接拒绝请求（HTTP ${res.status}）`,
+        res.status,
+        res.status
+      );
+    }
+    return new FeishuLocalBridgeError(
+      detail || '飞书本地桥接返回了无效响应，请检查 feishu-agent.service',
+      502,
+      res.status
+    );
+  }
+
+  private parseBridgeStateSnapshot(
+    body: Record<string, unknown>,
+    now: number
+  ): LocalBridgeStateSnapshot {
+    const runningChatIds = new Set<string>();
+    if (Array.isArray(body.running_chat_ids)) {
+      for (const item of body.running_chat_ids) {
+        if (typeof item === 'string' && item.trim()) {
+          runningChatIds.add(item.trim());
+        }
+      }
+    }
+
+    const swarmChatIds = new Set<string>();
+    if (Array.isArray(body.swarm_chat_ids)) {
+      for (const item of body.swarm_chat_ids) {
+        if (typeof item === 'string' && item.trim()) {
+          swarmChatIds.add(item.trim());
+        }
+      }
+    }
+
+    const queuesByChatId = new Map<string, FeishuQueuedMessageItem[]>();
+    const rawQueues = body.queues;
+    if (rawQueues && typeof rawQueues === 'object' && !Array.isArray(rawQueues)) {
+      for (const [chatId, rawList] of Object.entries(rawQueues as Record<string, unknown>)) {
+        if (!chatId || !Array.isArray(rawList)) continue;
+        const mapped: FeishuQueuedMessageItem[] = [];
+        for (let idx = 0; idx < rawList.length; idx++) {
+          const entry = rawList[idx];
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+          const rec = entry as Record<string, unknown>;
+          const text = typeof rec.text === 'string' ? rec.text : '';
+          if (!text.trim()) continue;
+          const id =
+            typeof rec.id === 'string' && rec.id.trim()
+              ? rec.id.trim()
+              : `bridge_q_${idx}`;
+          const queuedAt =
+            typeof rec.queued_at === 'string'
+              ? (parseAgyTimestamp(rec.queued_at) ?? now)
+              : typeof rec.queuedAt === 'number' && Number.isFinite(rec.queuedAt)
+                ? rec.queuedAt
+                : now;
+          const source: 'feishu' | 'web' = rec.source === 'web' ? 'web' : 'feishu';
+          const removable = rec.removable !== false;
+          mapped.push({ id, text, queuedAt, source, removable });
+        }
+        if (mapped.length > 0) {
+          queuesByChatId.set(chatId, mapped);
+        }
+      }
+    }
+
+    return {
+      fetchedAt: now,
+      runningChatIds,
+      swarmChatIds,
+      queuesByChatId,
+    };
+  }
+
+  private computeBridgeStateSignature(
+    available: boolean,
+    snapshot: LocalBridgeStateSnapshot | null
+  ): string {
+    if (!available || !snapshot) return 'unavailable';
+    const running = Array.from(snapshot.runningChatIds).sort();
+    const swarm = Array.from(snapshot.swarmChatIds).sort();
+    const queues = Array.from(snapshot.queuesByChatId.entries())
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([chatId, items]) => [
+        chatId,
+        items.map((it) => `${it.id}:${it.source}:${it.removable ? 1 : 0}:${it.text}`),
+      ]);
+    return JSON.stringify({ running, swarm, queues });
+  }
+
+  public async refreshLocalBridgeState(force = false): Promise<boolean> {
+    if (!this.isLocalBridgeEnabled() || this.closed) {
+      this.bridgeAvailable = false;
+      this.bridgeStateCache = null;
+      return false;
+    }
+
+    const now = Date.now();
+    if (!force) {
+      if (this.bridgeStateInFlight) {
+        return await this.bridgeStateInFlight;
+      }
+      if (
+        this.bridgeStateLastAttemptAt > 0 &&
+        now - this.bridgeStateLastAttemptAt < this.bridgeStateTtlMs
+      ) {
+        return this.bridgeAvailable;
+      }
+    }
+
+    this.bridgeStateLastAttemptAt = now;
+    const seq = ++this.bridgeStateFetchSeq;
+
+    const run = (async (): Promise<boolean> => {
+      const res = await this.callLocalBridge(
+        '/api/local/sessions/state',
+        { method: 'GET' },
+        LOCAL_BRIDGE_STATE_TIMEOUT_MS
+      );
+      if (this.closed || seq < this.bridgeStateAppliedSeq) {
+        return this.bridgeAvailable;
+      }
+      this.bridgeStateAppliedSeq = seq;
+      const doneAt = Date.now();
+      this.bridgeStateLastAttemptAt = doneAt;
+
+      if (res.ok && res.body?.ok === true) {
+        const snapshot = this.parseBridgeStateSnapshot(res.body, doneAt);
+        const nextSig = this.computeBridgeStateSignature(true, snapshot);
+        const changed = nextSig !== this.bridgeStateSignature;
+        this.bridgeAvailable = true;
+        this.bridgeStateCache = snapshot;
+        this.bridgeStateSignature = nextSig;
+        if (changed && !force && !this.closed) {
+          this.onActivity?.();
+        }
+        return true;
+      }
+
+      const changed = this.bridgeAvailable || this.bridgeStateCache !== null;
+      this.bridgeAvailable = false;
+      this.bridgeStateCache = null;
+      this.bridgeStateSignature = 'unavailable';
+      if (changed && !force && !this.closed) {
+        this.onActivity?.();
+      }
+      return false;
+    })();
+
+    this.bridgeStateInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.bridgeStateInFlight === run) {
+        this.bridgeStateInFlight = null;
+      }
+    }
+  }
+
+  public async waitForPendingBridgeStateRefresh(): Promise<boolean> {
+    if (!this.bridgeStateInFlight) return this.bridgeAvailable;
+    return await this.bridgeStateInFlight;
   }
 
   private async fetchJsonWithTimeout(
@@ -1582,6 +2058,7 @@ export class FeishuAgentMonitor {
   public listSessions(options?: {
     includeAll?: boolean;
     agyEnricher?: AgyEnricher;
+    skipBackgroundBridgeRefresh?: boolean;
   }): FeishuSessionSnapshot[] {
     const db = this.getReadonlyDb();
     const cfg = this.getConfig();
@@ -1595,6 +2072,20 @@ export class FeishuAgentMonitor {
     );
 
     this.ensureRootTitleCacheLoaded();
+
+    const bridgeEnabled = this.isLocalBridgeEnabled();
+    if (
+      bridgeEnabled &&
+      !options?.skipBackgroundBridgeRefresh &&
+      !this.closed &&
+      !this.bridgeStateInFlight &&
+      (this.bridgeStateLastAttemptAt === 0 ||
+        now - this.bridgeStateLastAttemptAt >= this.bridgeStateTtlMs)
+    ) {
+      void this.refreshLocalBridgeState(false);
+    }
+    const bridgeState =
+      bridgeEnabled && this.bridgeAvailable ? this.bridgeStateCache : null;
 
     try {
       const topicSelectCols = [
@@ -1726,13 +2217,18 @@ export class FeishuAgentMonitor {
         this.paneIdToChatId.set(paneId, row.chat_id);
 
         const convId = row.agy_conversation_id?.trim() || null;
-        const isFeishuActiveTurn = activeTurnChats.has(row.chat_id);
+        const isBridgeRunning = Boolean(bridgeState?.runningChatIds.has(row.chat_id));
+        const isBridgeSwarm = Boolean(bridgeState?.swarmChatIds.has(row.chat_id));
+        const isFeishuActiveTurn =
+          activeTurnChats.has(row.chat_id) || isBridgeRunning || isBridgeSwarm;
         const webTurn = this.runningWebTurns.get(paneId) ?? null;
         const isWebRunningTurn = Boolean(webTurn && webTurn.child.exitCode === null);
         const procPid = convId ? procMap.get(convId) ?? 0 : 0;
         const pendingApprovals = approvalsByChat.get(row.chat_id) ?? [];
         const activeGoals = goalsByChat.get(row.chat_id) ?? [];
-        const queuedMessages = this.getQueuedMessages(paneId);
+        const queuedMessages = bridgeEnabled
+          ? (bridgeState?.queuesByChatId.get(row.chat_id) ?? []).map((item) => ({ ...item }))
+          : this.getQueuedMessages(paneId);
 
         const updatedAtMs = parseAgyTimestamp(row.updated_at) ?? now;
         const recentlyTouched = now - updatedAtMs < 30 * 60_000;
@@ -1809,8 +2305,12 @@ export class FeishuAgentMonitor {
           availableAccounts,
           queuedMessages,
           queueMergeEnabled: cfg.queueMergeMessages,
-          canCancelTurn: Boolean(isWebRunningTurn),
-          canSteerQueue: queuedMessages.length > 0 && !isFeishuActiveTurn,
+          canCancelTurn: Boolean(
+            isWebRunningTurn || (bridgeEnabled && this.bridgeAvailable && isFeishuActiveTurn)
+          ),
+          canSteerQueue:
+            queuedMessages.length > 0 &&
+            (bridgeEnabled ? this.bridgeAvailable : !isFeishuActiveTurn),
         };
 
         snapshots.push({
@@ -1907,7 +2407,7 @@ export class FeishuAgentMonitor {
   }
 
   public findSessionByPaneId(paneId: string): FeishuSessionSnapshot | null {
-    const list = this.listSessions({ includeAll: true });
+    const list = this.listSessions({ includeAll: true, skipBackgroundBridgeRefresh: true });
     return list.find((s) => s.paneId === paneId) ?? null;
   }
 
@@ -2085,6 +2585,14 @@ export class FeishuAgentMonitor {
   }
 
   public getQueuedMessages(paneId: string): FeishuQueuedMessageItem[] {
+    if (this.isLocalBridgeEnabled()) {
+      if (!this.bridgeAvailable || !this.bridgeStateCache) return [];
+      const chatId = this.paneIdToChatId.get(paneId) ?? this.findSessionByPaneId(paneId)?.chatId;
+      if (!chatId) return [];
+      const list = this.bridgeStateCache.queuesByChatId.get(chatId);
+      if (!list || list.length === 0) return [];
+      return list.map((item) => ({ ...item }));
+    }
     const list = this.pendingWebQueue.get(paneId);
     if (!list || list.length === 0) return [];
     return list.map((item) => ({ ...item }));
@@ -2328,11 +2836,11 @@ export class FeishuAgentMonitor {
     return { started: true, pid: spawned.pid };
   }
 
-  public sendFollowUpMessage(
+  public async sendFollowUpMessage(
     paneId: string,
     text: string,
     options?: SendFollowUpMessageOptions
-  ): SendFollowUpMessageResult {
+  ): Promise<SendFollowUpMessageResult> {
     const trimmed = text.trim();
     if (!trimmed) {
       throw new Error('消息内容不能为空');
@@ -2344,6 +2852,48 @@ export class FeishuAgentMonitor {
     }
 
     const mode = options?.mode ?? 'queue';
+
+    if (this.isLocalBridgeEnabled()) {
+      const res = await this.callLocalBridge(
+        '/api/local/sessions/send',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            chat_id: session.chatId,
+            text: trimmed,
+            mode,
+          }),
+        },
+        LOCAL_BRIDGE_SEND_TIMEOUT_MS
+      );
+      if (!res.ok || res.body?.ok !== true) {
+        if (
+          res.status === 0 ||
+          res.status === 401 ||
+          res.status === 403 ||
+          res.status === 503
+        ) {
+          this.bridgeAvailable = false;
+          this.bridgeStateCache = null;
+        }
+        throw this.buildLocalBridgeError(res);
+      }
+
+      await this.refreshLocalBridgeState(true).catch(() => false);
+      this.onActivity?.();
+      return {
+        pid: 0,
+        delivery: 'feishu_bridge',
+        queued: Boolean(res.body.queued),
+        queueLength:
+          typeof res.body.queue_length === 'number' && Number.isFinite(res.body.queue_length)
+            ? res.body.queue_length
+            : 0,
+        steered: Boolean(res.body.steered),
+        itemId: typeof res.body.item_id === 'string' ? res.body.item_id : null,
+      };
+    }
+
     const webTurn = this.runningWebTurns.get(paneId) ?? null;
     const isWebRunningTurn = Boolean(webTurn && webTurn.child.exitCode === null);
     const isBusy = isWebRunningTurn || session.meta.isFeishuActiveTurn || session.isRunning;
@@ -2362,9 +2912,10 @@ export class FeishuAgentMonitor {
       this.pendingWebQueue.set(paneId, queue);
 
       if (mode === 'steer' && isWebRunningTurn) {
-        this.steerQueuedMessages(paneId);
+        await this.steerQueuedMessages(paneId);
         return {
           pid: webTurn?.child.pid ?? 0,
+          delivery: 'headless',
           queued: true,
           queueLength: this.getQueuedMessages(paneId).length,
           steered: true,
@@ -2377,6 +2928,7 @@ export class FeishuAgentMonitor {
       this.onActivity?.();
       return {
         pid: 0,
+        delivery: 'headless',
         queued: true,
         queueLength: queue.length,
         steered: false,
@@ -2396,6 +2948,7 @@ export class FeishuAgentMonitor {
       const drained = this.drainNextQueuedBatch(paneId, session.conversationId);
       return {
         pid: drained.pid,
+        delivery: 'headless',
         queued: false,
         queueLength: this.getQueuedMessages(paneId).length,
         steered: mode === 'steer',
@@ -2405,13 +2958,65 @@ export class FeishuAgentMonitor {
     const spawned = this.spawnWebTurn(session, trimmed, session.conversationId);
     return {
       pid: spawned.pid,
+      delivery: 'headless',
       queued: false,
       queueLength: 0,
       steered: false,
     };
   }
 
-  public steerQueuedMessages(paneId: string): FeishuCardActionResponse {
+  public async steerQueuedMessages(paneId: string): Promise<FeishuCardActionResponse> {
+    if (this.isLocalBridgeEnabled()) {
+      const chatId = this.findSessionByPaneId(paneId)?.chatId ?? this.paneIdToChatId.get(paneId);
+      if (!chatId) {
+        return {
+          ok: false,
+          toastType: 'error',
+          message: '未找到对应的飞书会话。',
+        };
+      }
+      const res = await this.callLocalBridge(
+        '/api/local/sessions/queue',
+        {
+          method: 'POST',
+          body: JSON.stringify({ chat_id: chatId, action: 'steer' }),
+        },
+        LOCAL_BRIDGE_QUEUE_TIMEOUT_MS
+      );
+      if (!res.ok || res.body?.ok !== true) {
+        if (
+          res.status === 0 ||
+          res.status === 401 ||
+          res.status === 403 ||
+          res.status === 503
+        ) {
+          this.bridgeAvailable = false;
+          this.bridgeStateCache = null;
+        }
+        const err = this.buildLocalBridgeError(res);
+        return {
+          ok: false,
+          toastType: 'error',
+          message: err.message,
+        };
+      }
+      await this.refreshLocalBridgeState(true).catch(() => false);
+      this.onActivity?.();
+      if (res.body.steered === true) {
+        return {
+          ok: true,
+          toastType: 'success',
+          message: '已触发立刻插话，正在切入排队消息执行。',
+          updatedStatus: 'steering',
+        };
+      }
+      return {
+        ok: false,
+        toastType: 'info',
+        message: '待执行队列为空。',
+      };
+    }
+
     const queue = this.pendingWebQueue.get(paneId);
     if (!queue || queue.length === 0) {
       return {
@@ -2495,7 +3100,63 @@ export class FeishuAgentMonitor {
         };
   }
 
-  public clearQueuedMessages(paneId: string): FeishuCardActionResponse {
+  public async clearQueuedMessages(paneId: string): Promise<FeishuCardActionResponse> {
+    if (this.isLocalBridgeEnabled()) {
+      const chatId = this.findSessionByPaneId(paneId)?.chatId ?? this.paneIdToChatId.get(paneId);
+      if (!chatId) {
+        return {
+          ok: false,
+          toastType: 'error',
+          message: '未找到对应的飞书会话。',
+        };
+      }
+      const res = await this.callLocalBridge(
+        '/api/local/sessions/queue',
+        {
+          method: 'POST',
+          body: JSON.stringify({ chat_id: chatId, action: 'clear' }),
+        },
+        LOCAL_BRIDGE_QUEUE_TIMEOUT_MS
+      );
+      if (!res.ok || res.body?.ok !== true) {
+        if (
+          res.status === 0 ||
+          res.status === 401 ||
+          res.status === 403 ||
+          res.status === 503
+        ) {
+          this.bridgeAvailable = false;
+          this.bridgeStateCache = null;
+        }
+        const err = this.buildLocalBridgeError(res);
+        return {
+          ok: false,
+          toastType: 'error',
+          message: err.message,
+        };
+      }
+      await this.refreshLocalBridgeState(true).catch(() => false);
+      this.onActivity?.();
+      const cleared =
+        typeof res.body.cleared === 'number' && Number.isFinite(res.body.cleared)
+          ? res.body.cleared
+          : 0;
+      if (cleared === 0) {
+        return {
+          ok: true,
+          toastType: 'info',
+          message: '待执行队列已为空。',
+          updatedStatus: 'empty',
+        };
+      }
+      return {
+        ok: true,
+        toastType: 'success',
+        message: `已清空 ${cleared} 条待执行消息。`,
+        updatedStatus: 'cleared',
+      };
+    }
+
     const queue = this.pendingWebQueue.get(paneId);
     const count = queue?.length ?? 0;
     this.pendingWebQueue.delete(paneId);
@@ -2517,7 +3178,10 @@ export class FeishuAgentMonitor {
     };
   }
 
-  public removeQueuedMessage(paneId: string, itemId?: string): FeishuCardActionResponse {
+  public async removeQueuedMessage(
+    paneId: string,
+    itemId?: string
+  ): Promise<FeishuCardActionResponse> {
     const cleanId = itemId?.trim();
     if (!cleanId) {
       return {
@@ -2526,6 +3190,67 @@ export class FeishuAgentMonitor {
         message: '缺少要移除的排队消息 ID。',
       };
     }
+
+    if (this.isLocalBridgeEnabled()) {
+      const chatId = this.findSessionByPaneId(paneId)?.chatId ?? this.paneIdToChatId.get(paneId);
+      if (!chatId) {
+        return {
+          ok: false,
+          toastType: 'error',
+          message: '未找到对应的飞书会话。',
+        };
+      }
+      const res = await this.callLocalBridge(
+        '/api/local/sessions/queue',
+        {
+          method: 'POST',
+          body: JSON.stringify({ chat_id: chatId, action: 'remove', item_id: cleanId }),
+        },
+        LOCAL_BRIDGE_QUEUE_TIMEOUT_MS
+      );
+      if (res.status === 404) {
+        await this.refreshLocalBridgeState(true).catch(() => false);
+        this.onActivity?.();
+        return {
+          ok: false,
+          toastType: 'info',
+          message: '该排队消息不存在或已开始执行。',
+        };
+      }
+      if (!res.ok || res.body?.ok !== true) {
+        if (
+          res.status === 0 ||
+          res.status === 401 ||
+          res.status === 403 ||
+          res.status === 503
+        ) {
+          this.bridgeAvailable = false;
+          this.bridgeStateCache = null;
+        }
+        const err = this.buildLocalBridgeError(res);
+        return {
+          ok: false,
+          toastType: 'error',
+          message: err.message,
+        };
+      }
+      await this.refreshLocalBridgeState(true).catch(() => false);
+      this.onActivity?.();
+      if (res.body.removed === false) {
+        return {
+          ok: false,
+          toastType: 'info',
+          message: '该排队消息不存在或已开始执行。',
+        };
+      }
+      return {
+        ok: true,
+        toastType: 'success',
+        message: '已移除该条排队消息。',
+        updatedStatus: 'removed',
+      };
+    }
+
     const queue = this.pendingWebQueue.get(paneId);
     if (!queue || queue.length === 0) {
       return {
@@ -2556,7 +3281,35 @@ export class FeishuAgentMonitor {
     };
   }
 
-  public cancelWebTurn(paneId: string): boolean {
+  public async cancelWebTurn(paneId: string): Promise<boolean> {
+    if (this.isLocalBridgeEnabled()) {
+      const chatId = this.findSessionByPaneId(paneId)?.chatId ?? this.paneIdToChatId.get(paneId);
+      if (!chatId) return false;
+      const res = await this.callLocalBridge(
+        '/api/local/sessions/cancel',
+        {
+          method: 'POST',
+          body: JSON.stringify({ chat_id: chatId }),
+        },
+        LOCAL_BRIDGE_CANCEL_TIMEOUT_MS
+      );
+      if (!res.ok || res.body?.ok !== true) {
+        if (
+          res.status === 0 ||
+          res.status === 401 ||
+          res.status === 403 ||
+          res.status === 503
+        ) {
+          this.bridgeAvailable = false;
+          this.bridgeStateCache = null;
+        }
+        throw this.buildLocalBridgeError(res);
+      }
+      await this.refreshLocalBridgeState(true).catch(() => false);
+      this.onActivity?.();
+      return Boolean(res.body.cancelled);
+    }
+
     const turn = this.runningWebTurns.get(paneId);
     if (!turn) return false;
     turn.cancelledByUser = true;
@@ -2578,8 +3331,8 @@ export class FeishuAgentMonitor {
     return true;
   }
 
-  public cancelRunningTurn(paneId: string): boolean {
-    return this.cancelWebTurn(paneId);
+  public async cancelRunningTurn(paneId: string): Promise<boolean> {
+    return await this.cancelWebTurn(paneId);
   }
 
   private resolveFeishuVenvPython(): string {
@@ -2755,9 +3508,9 @@ export class FeishuAgentMonitor {
     req: FeishuCardActionRequest
   ): Promise<FeishuCardActionResponse> {
     if (req.kind === 'queue') {
-      if (req.action === 'queue_steer') return this.steerQueuedMessages(paneId);
-      if (req.action === 'queue_clear') return this.clearQueuedMessages(paneId);
-      if (req.action === 'queue_remove') return this.removeQueuedMessage(paneId, req.itemId);
+      if (req.action === 'queue_steer') return await this.steerQueuedMessages(paneId);
+      if (req.action === 'queue_clear') return await this.clearQueuedMessages(paneId);
+      if (req.action === 'queue_remove') return await this.removeQueuedMessage(paneId, req.itemId);
       return { ok: false, toastType: 'warning', message: '不支持的队列操作。' };
     }
 
@@ -2927,7 +3680,7 @@ export class FeishuAgentMonitor {
     }
 
     if (shouldCancelWebTurn) {
-      this.cancelWebTurn(paneId);
+      await this.cancelWebTurn(paneId).catch(() => false);
     }
 
     if (cardMessageId && action !== 'goal_now' && this.isCardActionHelperAvailable()) {
@@ -3461,6 +4214,8 @@ export class FeishuAgentMonitor {
 
   public close(): void {
     this.closed = true;
+    this.bridgeAvailable = false;
+    this.bridgeStateCache = null;
     for (const timer of this.queueDrainTimers.values()) {
       clearInterval(timer);
     }

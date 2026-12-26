@@ -845,22 +845,17 @@ export function FeishuConversationView({
         return;
       }
 
-      if (res.queued || res.steered) {
-        if (activePaneKeyRef.current === targetPaneKey) {
-          void loadTranscript(true);
-        }
-        window.setTimeout(() => {
-          if (activePaneKeyRef.current === targetPaneKey) {
-            void loadTranscript(true);
-          }
-        }, 350);
-      } else {
-        window.setTimeout(() => {
-          if (activePaneKeyRef.current === targetPaneKey) {
-            void loadTranscript(true);
-          }
-        }, 250);
+      if (activePaneKeyRef.current === targetPaneKey) {
+        void loadTranscript(true);
       }
+      window.setTimeout(
+        () => {
+          if (activePaneKeyRef.current === targetPaneKey) {
+            void loadTranscript(true);
+          }
+        },
+        res.queued || res.steered ? 350 : 250,
+      );
     } catch (err) {
       const code = err instanceof Error ? err.message : '';
       const msg =

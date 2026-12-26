@@ -1,4 +1,5 @@
 import type { ChildProcess, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -8,18 +9,21 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AuthService, SESSION_COOKIE_NAME } from '../auth.js';
 import { AppDatabase } from '../db.js';
-import type { HostDriver } from '../drivers/types.js';
+import type { HostDriver, RawTmuxPane } from '../drivers/types.js';
 import { AgyEnricher } from '../enrichment/agy-enricher.js';
 import {
   FeishuAgentMonitor,
+  FeishuLocalBridgeError,
   type FeishuCardActionHelperPayload,
   type FeishuCardActionHelperResult,
+  computeFeishuLocalBridgeToken,
   computeFeishuSessionSortTimestamp,
   extractFeishuMessageTitle,
   formatMergedQueuedMessages,
   makeFeishuPaneId,
   normalizeFeishuAutoApproveMode,
   normalizeFeishuTopicTitle,
+  normalizeLocalBridgeBaseUrl,
   parseAgyTranscriptTurns,
   parseFeishuConfigYaml,
   resolveFeishuDisplayTitle,
@@ -1391,7 +1395,7 @@ describe('Feishu queued/stacked input, instant steer & interactive card actions'
     }
   });
 
-  it('queues messages while running, merges consecutive plain messages (stopping before slash commands), drains on normal exit, and preserves queue on manual cancel', () => {
+  it('queues messages while running, merges consecutive plain messages (stopping before slash commands), drains on normal exit, and preserves queue on manual cancel', async () => {
     const { feishuDir, agyBaseDir, dbPath } = createFullFeishuFixture({ queueMergeMessages: true });
     const chatId = 'oc_q::thread::om_q1';
     const paneId = makeFeishuPaneId(chatId);
@@ -1415,7 +1419,7 @@ describe('Feishu queued/stacked input, instant steer & interactive card actions'
 
     try {
       // Turn 1 starts immediately
-      const r1 = monitor.sendFollowUpMessage(paneId, '首轮任务');
+      const r1 = await monitor.sendFollowUpMessage(paneId, '首轮任务');
       expect(r1.queued).toBe(false);
       expect(r1.queueLength).toBe(0);
       expect(r1.steered).toBe(false);
@@ -1424,10 +1428,10 @@ describe('Feishu queued/stacked input, instant steer & interactive card actions'
       expect(spawns[0].conversationId).toBe(convId);
 
       // While Turn 1 is running, follow-ups queue cleanly (NO error)
-      const r2 = monitor.sendFollowUpMessage(paneId, '补充点 A');
-      const r3 = monitor.sendFollowUpMessage(paneId, '补充点 B');
-      const r4 = monitor.sendFollowUpMessage(paneId, '/compact 保留关键结论');
-      const r5 = monitor.sendFollowUpMessage(paneId, '压缩后再查 GPU');
+      const r2 = await monitor.sendFollowUpMessage(paneId, '补充点 A');
+      const r3 = await monitor.sendFollowUpMessage(paneId, '补充点 B');
+      const r4 = await monitor.sendFollowUpMessage(paneId, '/compact 保留关键结论');
+      const r5 = await monitor.sendFollowUpMessage(paneId, '压缩后再查 GPU');
       expect(r2).toMatchObject({ queued: true, queueLength: 1, steered: false });
       expect(r3).toMatchObject({ queued: true, queueLength: 2, steered: false });
       expect(r4).toMatchObject({ queued: true, queueLength: 3, steered: false });
@@ -1465,7 +1469,7 @@ describe('Feishu queued/stacked input, instant steer & interactive card actions'
       expect(monitor.getQueuedMessages(paneId).map((q) => q.text)).toEqual(['压缩后再查 GPU']);
 
       // Manual cancel on Turn 3 MUST NOT auto-drain the remaining queued message!
-      const cancelled = monitor.cancelRunningTurn(paneId);
+      const cancelled = await monitor.cancelRunningTurn(paneId);
       expect(cancelled).toBe(true);
       expect(spawns[2].child.killSignals).toEqual(['SIGTERM']);
       expect(spawns).toHaveLength(3);
@@ -1477,7 +1481,7 @@ describe('Feishu queued/stacked input, instant steer & interactive card actions'
       expect(afterCancelSnap.meta.queuedMessages.map((q) => q.text)).toEqual(['压缩后再查 GPU']);
 
       // Explicit queue_steer while idle drains the preserved queue cleanly
-      const steerRes = monitor.steerQueuedMessages(paneId);
+      const steerRes = await monitor.steerQueuedMessages(paneId);
       expect(steerRes.ok).toBe(true);
       expect(spawns).toHaveLength(4);
       expect(spawns[3].prompt).toBe('压缩后再查 GPU');
@@ -1488,7 +1492,7 @@ describe('Feishu queued/stacked input, instant steer & interactive card actions'
     }
   });
 
-  it('drains queued messages one-by-one when queue_merge_messages is false', () => {
+  it('drains queued messages one-by-one when queue_merge_messages is false', async () => {
     const { feishuDir, agyBaseDir, dbPath } = createFullFeishuFixture({ queueMergeMessages: false });
     const chatId = 'oc_nomerge::thread::om_nm';
     const paneId = makeFeishuPaneId(chatId);
@@ -1509,9 +1513,9 @@ describe('Feishu queued/stacked input, instant steer & interactive card actions'
       spawnImpl,
     });
     try {
-      monitor.sendFollowUpMessage(paneId, 't1');
-      monitor.sendFollowUpMessage(paneId, 't2');
-      monitor.sendFollowUpMessage(paneId, 't3');
+      await monitor.sendFollowUpMessage(paneId, 't1');
+      await monitor.sendFollowUpMessage(paneId, 't2');
+      await monitor.sendFollowUpMessage(paneId, 't3');
       expect(monitor.findSessionByPaneId(paneId)?.meta.queueMergeEnabled).toBe(false);
 
       spawns[0].child.finish(0);
@@ -1551,12 +1555,12 @@ describe('Feishu queued/stacked input, instant steer & interactive card actions'
     });
 
     try {
-      monitor.sendFollowUpMessage(paneId, '初始任务');
+      await monitor.sendFollowUpMessage(paneId, '初始任务');
       expect(spawns).toHaveLength(1);
       expect(spawns[0].conversationId).toBeNull();
 
-      monitor.sendFollowUpMessage(paneId, '不要这条');
-      monitor.sendFollowUpMessage(paneId, '插话目标');
+      await monitor.sendFollowUpMessage(paneId, '不要这条');
+      await monitor.sendFollowUpMessage(paneId, '插话目标');
       const queued = monitor.getQueuedMessages(paneId);
       expect(queued).toHaveLength(2);
 
@@ -1586,7 +1590,7 @@ describe('Feishu queued/stacked input, instant steer & interactive card actions'
       expect(spawns[1].prompt).toBe('插话目标');
 
       // Direct mode: 'steer' on running turn with known conversationId interrupts immediately
-      const directSteer = monitor.sendFollowUpMessage(paneId, '立即改查 B', { mode: 'steer' });
+      const directSteer = await monitor.sendFollowUpMessage(paneId, '立即改查 B', { mode: 'steer' });
       expect(directSteer.steered).toBe(true);
       expect(spawns[1].child.killSignals).toEqual(['SIGTERM']);
       expect(spawns).toHaveLength(3);
@@ -1594,8 +1598,8 @@ describe('Feishu queued/stacked input, instant steer & interactive card actions'
       expect(spawns[2].prompt).toBe('立即改查 B');
 
       // Enqueue two items and clear queue
-      monitor.sendFollowUpMessage(paneId, '待清空 1');
-      monitor.sendFollowUpMessage(paneId, '待清空 2');
+      await monitor.sendFollowUpMessage(paneId, '待清空 1');
+      await monitor.sendFollowUpMessage(paneId, '待清空 2');
       expect(monitor.getQueuedMessages(paneId)).toHaveLength(2);
 
       const clearRes = await monitor.handleCardAction(paneId, {
@@ -1638,8 +1642,8 @@ describe('Feishu queued/stacked input, instant steer & interactive card actions'
     });
 
     try {
-      const r1 = monitor.sendFollowUpMessage(paneId, '等飞书说完看这个');
-      const r2 = monitor.sendFollowUpMessage(paneId, '再补一句');
+      const r1 = await monitor.sendFollowUpMessage(paneId, '等飞书说完看这个');
+      const r2 = await monitor.sendFollowUpMessage(paneId, '再补一句');
       expect(r1).toMatchObject({ queued: true, queueLength: 1, steered: false });
       expect(r2).toMatchObject({ queued: true, queueLength: 2, steered: false });
       expect(spawns).toHaveLength(0);
@@ -1861,7 +1865,7 @@ describe('Feishu queued/stacked input, instant steer & interactive card actions'
       expect((afterNowB.meta.activeGoals[0].nextRunAt ?? 0) <= Date.now() + 2000).toBe(true);
 
       // goal_stop cancels active web turn cleanly and removes goal from activeGoals (DB status = 'cancelled')
-      monitor.sendFollowUpMessage(paneA, '巡检中');
+      await monitor.sendFollowUpMessage(paneA, '巡检中');
       expect(spawns).toHaveLength(1);
       const stopRes = await monitor.handleCardAction(paneA, {
         kind: 'goal',
@@ -2408,6 +2412,882 @@ describe('Feishu queued/stacked input, instant steer & interactive card actions'
         payload: { kind: 'queue', action: 'queue_clear' },
       });
       expect(badPane.statusCode).toBe(404);
+    } finally {
+      await bundle.cleanupWs();
+      await bundle.app.close();
+      await monitor.stop();
+      appDb.close();
+    }
+  });
+});
+
+interface MockBridgeCall {
+  method: string;
+  url: string;
+  token: string | null;
+  body: Record<string, unknown> | null;
+}
+
+interface MockBridgeQueuedEntry {
+  id: string;
+  text: string;
+  queued_at: string;
+  source: 'feishu' | 'web';
+  removable: boolean;
+}
+
+function createMockLocalBridgeFetch(opts: {
+  expectedToken: string;
+  initialRunning?: string[];
+  initialSwarm?: string[];
+  initialQueues?: Record<string, MockBridgeQueuedEntry[]>;
+}): {
+  calls: MockBridgeCall[];
+  runningChatIds: Set<string>;
+  swarmChatIds: Set<string>;
+  queues: Map<string, MockBridgeQueuedEntry[]>;
+  setFailureMode: (mode: null | 'network' | 'http500' | 'http503' | 'http401') => void;
+  fetchImpl: typeof fetch;
+} {
+  const calls: MockBridgeCall[] = [];
+  const runningChatIds = new Set<string>(opts.initialRunning ?? []);
+  const swarmChatIds = new Set<string>(opts.initialSwarm ?? []);
+  const queues = new Map<string, MockBridgeQueuedEntry[]>();
+  for (const [k, v] of Object.entries(opts.initialQueues ?? {})) {
+    queues.set(
+      k,
+      v.map((item) => ({ ...item }))
+    );
+  }
+  let failureMode: null | 'network' | 'http500' | 'http503' | 'http401' = null;
+  let itemSeq = 0;
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url =
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const headers = new Headers(init?.headers);
+    const token = headers.get('x-feishu-agent-token');
+    let body: Record<string, unknown> | null = null;
+    if (typeof init?.body === 'string' && init.body.trim().startsWith('{')) {
+      body = JSON.parse(init.body) as Record<string, unknown>;
+    }
+    calls.push({ method, url, token, body });
+
+    if (failureMode === 'network') {
+      throw new Error('connect ECONNREFUSED 127.0.0.1:8766');
+    }
+    if (failureMode === 'http500') {
+      return new Response(JSON.stringify({ ok: false, error: 'orchestrator loop unavailable' }), {
+        status: 500,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (failureMode === 'http503') {
+      return new Response(JSON.stringify({ ok: false, error: 'bridge starting' }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (failureMode === 'http401' || token !== opts.expectedToken) {
+      return new Response(JSON.stringify({ ok: false, error: 'Invalid token' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    const parsedUrl = new URL(url);
+
+    if (method === 'GET' && parsedUrl.pathname === '/api/local/sessions/state') {
+      const queuesObj: Record<string, MockBridgeQueuedEntry[]> = {};
+      for (const [chatId, list] of queues.entries()) {
+        if (list.length > 0) queuesObj[chatId] = list.map((it) => ({ ...it }));
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          running_chat_ids: Array.from(runningChatIds),
+          swarm_chat_ids: Array.from(swarmChatIds),
+          queues: queuesObj,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (method === 'POST' && parsedUrl.pathname === '/api/local/sessions/send') {
+      const chatId = String(body?.chat_id ?? '');
+      const text = String(body?.text ?? '');
+      const mode = String(body?.mode ?? 'queue');
+      if (!chatId || !text.trim()) {
+        return new Response(JSON.stringify({ ok: false, error: 'chat_id and text required' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      const isBusy = runningChatIds.has(chatId) || swarmChatIds.has(chatId);
+      if (isBusy) {
+        const list = queues.get(chatId) ?? [];
+        itemSeq += 1;
+        const itemId = `web_item_${itemSeq}`;
+        list.push({
+          id: itemId,
+          text,
+          queued_at: new Date().toISOString(),
+          source: 'web',
+          removable: true,
+        });
+        queues.set(chatId, list);
+        const steered = mode === 'steer';
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            chat_id: chatId,
+            delivery: 'feishu_bridge',
+            queued: true,
+            queue_length: list.length,
+            steered,
+            item_id: itemId,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      runningChatIds.add(chatId);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          chat_id: chatId,
+          delivery: 'feishu_bridge',
+          queued: false,
+          queue_length: (queues.get(chatId) ?? []).length,
+          steered: false,
+          item_id: null,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (method === 'POST' && parsedUrl.pathname === '/api/local/sessions/cancel') {
+      const chatId = String(body?.chat_id ?? '');
+      const wasRunning = runningChatIds.delete(chatId) || swarmChatIds.delete(chatId);
+      return new Response(JSON.stringify({ ok: true, cancelled: wasRunning }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    if (method === 'POST' && parsedUrl.pathname === '/api/local/sessions/queue') {
+      const chatId = String(body?.chat_id ?? '');
+      const action = String(body?.action ?? '');
+      const list = queues.get(chatId) ?? [];
+      if (action === 'steer') {
+        const steered = list.length > 0;
+        if (steered) {
+          queues.delete(chatId);
+          runningChatIds.add(chatId);
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            action: 'steer',
+            steered,
+            cleared: 0,
+            removed: false,
+            queue_length: (queues.get(chatId) ?? []).length,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (action === 'clear') {
+        const cleared = list.length;
+        queues.delete(chatId);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            action: 'clear',
+            steered: false,
+            cleared,
+            removed: false,
+            queue_length: 0,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (action === 'remove') {
+        const itemId = String(body?.item_id ?? '');
+        const idx = list.findIndex((it) => it.id === itemId);
+        if (idx < 0) {
+          return new Response(JSON.stringify({ ok: false, error: 'Queued message not found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        list.splice(idx, 1);
+        if (list.length === 0) queues.delete(chatId);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            action: 'remove',
+            steered: false,
+            cleared: 0,
+            removed: true,
+            queue_length: list.length,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ ok: false, error: 'invalid action' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+
+    return new Response(JSON.stringify({ ok: false, error: 'not found' }), {
+      status: 404,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  return {
+    calls,
+    runningChatIds,
+    swarmChatIds,
+    queues,
+    setFailureMode: (mode) => {
+      failureMode = mode;
+    },
+    fetchImpl,
+  };
+}
+
+describe('Feishu local bridge delegation & unified live state', () => {
+  it('parses mcp.host, mcp.port, mcp.embed_in_run and computes X-Feishu-Agent-Token accurately', () => {
+    const defaultCfg = parseFeishuConfigYaml('feishu:\n  domain: "feishu"\n', '/tmp/f');
+    expect(defaultCfg.mcpHost).toBe('127.0.0.1');
+    expect(defaultCfg.mcpPort).toBe(8766);
+    expect(defaultCfg.mcpEmbedInRun).toBe(true);
+    expect(defaultCfg.localBridgeBaseUrl).toBe('http://127.0.0.1:8766');
+
+    const wildcardCfg = parseFeishuConfigYaml(
+      `mcp:\n  embed_in_run: true\n  host: "0.0.0.0"\n  port: 9123 # custom port\n`,
+      '/tmp/f'
+    );
+    expect(wildcardCfg.mcpHost).toBe('0.0.0.0');
+    expect(wildcardCfg.mcpPort).toBe(9123);
+    expect(wildcardCfg.mcpEmbedInRun).toBe(true);
+    expect(wildcardCfg.localBridgeBaseUrl).toBe('http://127.0.0.1:9123');
+
+    expect(normalizeLocalBridgeBaseUrl('::', 8766)).toBe('http://127.0.0.1:8766');
+    expect(normalizeLocalBridgeBaseUrl('::1', 8766)).toBe('http://[::1]:8766');
+
+    const disabledCfg = parseFeishuConfigYaml(
+      `mcp:\n  embed_in_run: false\n  host: "127.0.0.1"\n  port: 8766\n`,
+      '/tmp/f'
+    );
+    expect(disabledCfg.mcpEmbedInRun).toBe(false);
+    expect(disabledCfg.localBridgeBaseUrl).toBeNull();
+
+    const secret = 'sec_bridge_token_verify_999';
+    const expectedHash = crypto
+      .createHash('sha256')
+      .update(`feishu-local-bridge:${secret}`, 'utf8')
+      .digest('hex');
+    expect(computeFeishuLocalBridgeToken(secret)).toBe(expectedHash);
+    expect(expectedHash).toMatch(/^[0-9a-f]{64}$/);
+
+    const { feishuDir, agyBaseDir } = createFullFeishuFixture();
+    fs.writeFileSync(
+      path.join(feishuDir, '.env'),
+      `FEISHU_APP_ID=cli_bridge_1\nFEISHU_APP_SECRET=${secret}\n`
+    );
+    fs.writeFileSync(
+      path.join(feishuDir, 'config.yaml'),
+      `app:\n  db_path: "./data/feishu_agent.db"\nmcp:\n  embed_in_run: true\n  host: "0.0.0.0"\n  port: 9876\n`
+    );
+
+    const enabledMonitor = new FeishuAgentMonitor({
+      feishuDir,
+      agyBaseDir,
+      enableFeishuApiLookup: false,
+      enableLocalBridge: true,
+    });
+    const defaultCustomDirMonitor = new FeishuAgentMonitor({
+      feishuDir,
+      agyBaseDir,
+      enableFeishuApiLookup: false,
+    });
+    try {
+      expect(enabledMonitor.isLocalBridgeEnabled()).toBe(true);
+      expect(enabledMonitor.getLocalBridgeBaseUrl()).toBe('http://127.0.0.1:9876');
+      expect(enabledMonitor.getLocalBridgeToken()).toBe(expectedHash);
+
+      // Existing tests passing custom feishuDir without enableLocalBridge/localBridgeUrl stay on legacy path
+      expect(defaultCustomDirMonitor.isLocalBridgeEnabled()).toBe(false);
+    } finally {
+      enabledMonitor.close();
+      defaultCustomDirMonitor.close();
+    }
+
+    // embed_in_run: false disables local bridge even when enableLocalBridge is true (without explicit URL)
+    fs.writeFileSync(
+      path.join(feishuDir, 'config.yaml'),
+      `app:\n  db_path: "./data/feishu_agent.db"\nmcp:\n  embed_in_run: false\n  host: "127.0.0.1"\n  port: 8766\n`
+    );
+    const embedDisabledMonitor = new FeishuAgentMonitor({
+      feishuDir,
+      agyBaseDir,
+      enableFeishuApiLookup: false,
+      enableLocalBridge: true,
+    });
+    try {
+      expect(embedDisabledMonitor.isLocalBridgeEnabled()).toBe(false);
+      expect(embedDisabledMonitor.getLocalBridgeBaseUrl()).toBeNull();
+    } finally {
+      embedDisabledMonitor.close();
+    }
+  });
+
+  it('delegates sendFollowUpMessage (queue/steer), cancelWebTurn, steerQueuedMessages, clearQueuedMessages, and removeQueuedMessage to the local bridge', async () => {
+    const { feishuDir, agyBaseDir, dbPath } = createFullFeishuFixture();
+    const secret = 'sec_delegate_test_abc';
+    const expectedToken = computeFeishuLocalBridgeToken(secret);
+    fs.writeFileSync(
+      path.join(feishuDir, '.env'),
+      `FEISHU_APP_ID=cli_delegate\nFEISHU_APP_SECRET=${secret}\n`
+    );
+
+    const chatId = 'oc_bridge::thread::om_b1';
+    const paneId = makeFeishuPaneId(chatId);
+    const nowIso = new Date().toISOString();
+    const db = new Database(dbPath);
+    db.prepare(
+      `INSERT INTO chat_sessions (chat_id, workspace_name, doc_alias, agy_conversation_id, topic_title, updated_at)
+       VALUES (?, 'notes', '', 'conv-b1', '桥接测试', ?)`
+    ).run(chatId, nowIso);
+    db.close();
+
+    const bridge = createMockLocalBridgeFetch({ expectedToken });
+    const { spawns, spawnImpl } = createMockSpawner(true);
+    const monitor = new FeishuAgentMonitor({
+      feishuDir,
+      agyBaseDir,
+      enableFeishuApiLookup: false,
+      enableLocalBridge: true,
+      localBridgeUrl: 'http://127.0.0.1:18766',
+      fetchImpl: bridge.fetchImpl,
+      spawnImpl,
+    });
+
+    try {
+      // 1. Send on idle session -> starts immediately via bridge & refreshes state
+      const r1 = await monitor.sendFollowUpMessage(paneId, '帮我看下训练日志');
+      expect(r1).toMatchObject({
+        pid: 0,
+        delivery: 'feishu_bridge',
+        queued: false,
+        queueLength: 0,
+        steered: false,
+        itemId: null,
+      });
+      expect(spawns).toHaveLength(0);
+
+      const sendCall1 = bridge.calls.find((c) => c.url.endsWith('/api/local/sessions/send'));
+      expect(sendCall1).toMatchObject({
+        method: 'POST',
+        url: 'http://127.0.0.1:18766/api/local/sessions/send',
+        token: expectedToken,
+        body: { chat_id: chatId, text: '帮我看下训练日志', mode: 'queue' },
+      });
+
+      const snapAfterSend1 = monitor.findSessionByPaneId(paneId)!;
+      expect(snapAfterSend1.isRunning).toBe(true);
+      expect(snapAfterSend1.meta.isFeishuActiveTurn).toBe(true);
+      expect(snapAfterSend1.meta.canCancelTurn).toBe(true);
+
+      // 2. Send while busy (mode=queue) -> queued in bridge & immediately visible in snapshot
+      const r2 = await monitor.sendFollowUpMessage(paneId, '补充看下 GPU 温度', { mode: 'queue' });
+      expect(r2).toMatchObject({
+        delivery: 'feishu_bridge',
+        queued: true,
+        queueLength: 1,
+        steered: false,
+        itemId: 'web_item_1',
+      });
+      const r3 = await monitor.sendFollowUpMessage(paneId, '顺便改一下脚本', { mode: 'steer' });
+      expect(r3).toMatchObject({
+        delivery: 'feishu_bridge',
+        queued: true,
+        queueLength: 2,
+        steered: true,
+        itemId: 'web_item_2',
+      });
+      expect(monitor.getQueuedMessages(paneId).map((q) => q.id)).toEqual([
+        'web_item_1',
+        'web_item_2',
+      ]);
+
+      // 3. Remove queued item (200) and non-existent item (404 -> clean info response)
+      const rmOk = await monitor.removeQueuedMessage(paneId, 'web_item_1');
+      expect(rmOk).toMatchObject({ ok: true, toastType: 'success', updatedStatus: 'removed' });
+      expect(monitor.getQueuedMessages(paneId).map((q) => q.id)).toEqual(['web_item_2']);
+
+      const rmMissing = await monitor.removeQueuedMessage(paneId, 'non_existent_id');
+      expect(rmMissing).toMatchObject({ ok: false, toastType: 'info' });
+
+      // 4. Clear queued messages
+      const clearRes = await monitor.clearQueuedMessages(paneId);
+      expect(clearRes).toMatchObject({ ok: true, toastType: 'success', updatedStatus: 'cleared' });
+      expect(monitor.getQueuedMessages(paneId)).toEqual([]);
+
+      // 5. Enqueue another item & steer immediately via bridge
+      await monitor.sendFollowUpMessage(paneId, '立刻切到这个任务');
+      expect(monitor.getQueuedMessages(paneId)).toHaveLength(1);
+      const steerRes = await monitor.steerQueuedMessages(paneId);
+      expect(steerRes).toMatchObject({ ok: true, toastType: 'success', updatedStatus: 'steering' });
+      expect(monitor.getQueuedMessages(paneId)).toEqual([]);
+
+      // 6. Cancel running turn via bridge & verify snapshot updates immediately
+      const cancelled = await monitor.cancelWebTurn(paneId);
+      expect(cancelled).toBe(true);
+      const snapAfterCancel = monitor.findSessionByPaneId(paneId)!;
+      expect(snapAfterCancel.isRunning).toBe(false);
+      expect(snapAfterCancel.meta.isFeishuActiveTurn).toBe(false);
+      expect(snapAfterCancel.meta.canCancelTurn).toBe(false);
+
+      // Verify ZERO bare local agy subprocesses were ever spawned
+      expect(spawns).toHaveLength(0);
+    } finally {
+      monitor.close();
+    }
+  });
+
+  it('merges GET /api/local/sessions/state into FeishuSessionSnapshot (running_chat_ids, swarm_chat_ids, unified queues) and degrades safely offline', async () => {
+    const { feishuDir, agyBaseDir, dbPath } = createFullFeishuFixture();
+    const secret = 'sec_state_merge_123';
+    const expectedToken = computeFeishuLocalBridgeToken(secret);
+    fs.writeFileSync(
+      path.join(feishuDir, '.env'),
+      `FEISHU_APP_ID=cli_state\nFEISHU_APP_SECRET=${secret}\n`
+    );
+
+    const chatRunning = 'oc_st::thread::om_run';
+    const chatSwarm = 'oc_st::thread::om_swarm';
+    const chatIdle = 'oc_st::thread::om_idle';
+    const paneRunning = makeFeishuPaneId(chatRunning);
+    const paneSwarm = makeFeishuPaneId(chatSwarm);
+    const paneIdle = makeFeishuPaneId(chatIdle);
+    const nowIso = new Date().toISOString();
+
+    const db = new Database(dbPath);
+    db.prepare(
+      `INSERT INTO chat_sessions (chat_id, workspace_name, doc_alias, agy_conversation_id, topic_title, updated_at)
+       VALUES (?, 'notes', '', 'conv-run', '飞书手机发起', ?)`
+    ).run(chatRunning, nowIso);
+    db.prepare(
+      `INSERT INTO chat_sessions (chat_id, workspace_name, doc_alias, agy_conversation_id, topic_title, updated_at)
+       VALUES (?, 'notes', '', 'conv-swarm', 'Swarm 协作', ?)`
+    ).run(chatSwarm, nowIso);
+    db.prepare(
+      `INSERT INTO chat_sessions (chat_id, workspace_name, doc_alias, agy_conversation_id, topic_title, updated_at)
+       VALUES (?, 'notes', '', 'conv-idle', '空闲会话', ?)`
+    ).run(chatIdle, nowIso);
+    db.close();
+
+    const queuedAtFeishu = '2026-12-26T04:55:00Z';
+    const queuedAtWeb = '2026-12-26T04:55:10Z';
+    const bridge = createMockLocalBridgeFetch({
+      expectedToken,
+      initialRunning: [chatRunning],
+      initialSwarm: [chatSwarm],
+      initialQueues: {
+        [chatRunning]: [
+          {
+            id: 'fq_1',
+            text: '手机端补充消息',
+            queued_at: queuedAtFeishu,
+            source: 'feishu',
+            removable: false,
+          },
+          {
+            id: 'wq_2',
+            text: 'Web 端补充消息',
+            queued_at: queuedAtWeb,
+            source: 'web',
+            removable: true,
+          },
+        ],
+      },
+    });
+
+    const monitor = new FeishuAgentMonitor({
+      feishuDir,
+      agyBaseDir,
+      enableFeishuApiLookup: false,
+      enableLocalBridge: true,
+      localBridgeUrl: 'http://127.0.0.1:18766',
+      bridgeStateTtlMs: 5000,
+      fetchImpl: bridge.fetchImpl,
+    });
+
+    try {
+      const ok = await monitor.refreshLocalBridgeState(true);
+      expect(ok).toBe(true);
+      expect(monitor.isLocalBridgeAvailable()).toBe(true);
+
+      // TTL cache hit does NOT trigger a duplicate HTTP GET
+      const callsBeforeCachedRefresh = bridge.calls.length;
+      await monitor.refreshLocalBridgeState(false);
+      expect(bridge.calls.length).toBe(callsBeforeCachedRefresh);
+
+      const list = monitor.listSessions({ includeAll: true });
+      const byPane = new Map(list.map((s) => [s.paneId, s]));
+
+      const snapRun = byPane.get(paneRunning)!;
+      expect(snapRun.isRunning).toBe(true);
+      expect(snapRun.meta.isFeishuActiveTurn).toBe(true);
+      expect(snapRun.meta.canCancelTurn).toBe(true);
+      expect(snapRun.meta.canSteerQueue).toBe(true);
+      expect(snapRun.meta.queuedMessages).toEqual([
+        {
+          id: 'fq_1',
+          text: '手机端补充消息',
+          queuedAt: Date.parse(queuedAtFeishu),
+          source: 'feishu',
+          removable: false,
+        },
+        {
+          id: 'wq_2',
+          text: 'Web 端补充消息',
+          queuedAt: Date.parse(queuedAtWeb),
+          source: 'web',
+          removable: true,
+        },
+      ]);
+
+      // Swarm session (even with zero SQLite active_turns rows) is marked running & cancellable
+      const snapSwarm = byPane.get(paneSwarm)!;
+      expect(snapSwarm.isRunning).toBe(true);
+      expect(snapSwarm.meta.isFeishuActiveTurn).toBe(true);
+      expect(snapSwarm.meta.canCancelTurn).toBe(true);
+      expect(snapSwarm.meta.canSteerQueue).toBe(false);
+
+      const snapIdle = byPane.get(paneIdle)!;
+      expect(snapIdle.isRunning).toBe(false);
+      expect(snapIdle.meta.canCancelTurn).toBe(false);
+      expect(snapIdle.meta.canSteerQueue).toBe(false);
+
+      // Bridge goes unreachable -> refresh degrades safely without crashing listSessions()
+      bridge.setFailureMode('network');
+      const okOffline = await monitor.refreshLocalBridgeState(true);
+      expect(okOffline).toBe(false);
+      expect(monitor.isLocalBridgeAvailable()).toBe(false);
+
+      const offlineSnap = monitor.findSessionByPaneId(paneRunning)!;
+      expect(offlineSnap.meta.queuedMessages).toEqual([]);
+      expect(offlineSnap.meta.canCancelTurn).toBe(false);
+      expect(offlineSnap.meta.canSteerQueue).toBe(false);
+    } finally {
+      monitor.close();
+    }
+  });
+
+  it('fails loudly (NEVER falling back to spawnWebTurn) when local bridge is unreachable, returns 5xx/401, or lacks FEISHU_APP_SECRET', async () => {
+    const { feishuDir, agyBaseDir, dbPath } = createFullFeishuFixture();
+    const secret = 'sec_fail_loud_test';
+    const expectedToken = computeFeishuLocalBridgeToken(secret);
+    const envPath = path.join(feishuDir, '.env');
+    fs.writeFileSync(envPath, `FEISHU_APP_ID=cli_fail\nFEISHU_APP_SECRET=${secret}\n`);
+
+    const chatId = 'oc_fail::thread::om_f1';
+    const paneId = makeFeishuPaneId(chatId);
+    const nowIso = new Date().toISOString();
+    const db = new Database(dbPath);
+    db.prepare(
+      `INSERT INTO chat_sessions (chat_id, workspace_name, doc_alias, agy_conversation_id, updated_at)
+       VALUES (?, 'notes', '', 'conv-fail-1', ?)`
+    ).run(chatId, nowIso);
+    db.close();
+
+    const bridge = createMockLocalBridgeFetch({ expectedToken });
+    const { spawns, spawnImpl } = createMockSpawner(true);
+    const monitor = new FeishuAgentMonitor({
+      feishuDir,
+      agyBaseDir,
+      enableFeishuApiLookup: false,
+      enableLocalBridge: true,
+      localBridgeUrl: 'http://127.0.0.1:18766',
+      fetchImpl: bridge.fetchImpl,
+      spawnImpl,
+    });
+
+    try {
+      // 1. Unreachable / ECONNREFUSED -> 503 + clear Chinese guidance, zero spawns
+      bridge.setFailureMode('network');
+      await expect(monitor.sendFollowUpMessage(paneId, '测试断连')).rejects.toMatchObject({
+        name: 'FeishuLocalBridgeError',
+        statusCode: 503,
+      });
+      await expect(monitor.sendFollowUpMessage(paneId, '测试断连')).rejects.toThrow(
+        /feishu-agent\.service/
+      );
+      await expect(monitor.cancelWebTurn(paneId)).rejects.toMatchObject({
+        name: 'FeishuLocalBridgeError',
+        statusCode: 503,
+      });
+      const steerOffline = await monitor.steerQueuedMessages(paneId);
+      expect(steerOffline).toMatchObject({ ok: false, toastType: 'error' });
+      expect(steerOffline.message).toContain('feishu-agent.service');
+      const clearOffline = await monitor.clearQueuedMessages(paneId);
+      expect(clearOffline).toMatchObject({ ok: false, toastType: 'error' });
+      const removeOffline = await monitor.removeQueuedMessage(paneId, 'item_1');
+      expect(removeOffline).toMatchObject({ ok: false, toastType: 'error' });
+      expect(spawns).toHaveLength(0);
+
+      // 2. Upstream 500 -> 502 with status & detail, zero spawns
+      bridge.setFailureMode('http500');
+      await expect(monitor.sendFollowUpMessage(paneId, '测试 500')).rejects.toMatchObject({
+        name: 'FeishuLocalBridgeError',
+        statusCode: 502,
+        upstreamStatus: 500,
+      });
+      await expect(monitor.sendFollowUpMessage(paneId, '测试 500')).rejects.toThrow(
+        /orchestrator loop unavailable/
+      );
+      expect(spawns).toHaveLength(0);
+
+      // 3. Upstream 401 -> 502 (NEVER 401 so web UI session is not logged out!), zero spawns
+      bridge.setFailureMode('http401');
+      await expect(monitor.sendFollowUpMessage(paneId, '测试 401')).rejects.toMatchObject({
+        name: 'FeishuLocalBridgeError',
+        statusCode: 502,
+        upstreamStatus: 401,
+      });
+      await expect(monitor.sendFollowUpMessage(paneId, '测试 401')).rejects.toThrow(
+        /FEISHU_APP_SECRET/
+      );
+      expect(spawns).toHaveLength(0);
+
+      // 4. Missing .env / FEISHU_APP_SECRET -> 503, zero spawns
+      bridge.setFailureMode(null);
+      fs.unlinkSync(envPath);
+      await expect(monitor.sendFollowUpMessage(paneId, '测试缺少密钥')).rejects.toMatchObject({
+        name: 'FeishuLocalBridgeError',
+        statusCode: 503,
+      });
+      await expect(monitor.sendFollowUpMessage(paneId, '测试缺少密钥')).rejects.toThrow(
+        /FEISHU_APP_SECRET/
+      );
+      expect(spawns).toHaveLength(0);
+    } finally {
+      monitor.close();
+    }
+  });
+
+  it('routes /api/feishu/sessions/:paneKey/send and /api/panes/:paneKey/send through local bridge FIRST (even when a live tmux pane shares conversationId) and surfaces bridge HTTP status codes', async () => {
+    const { feishuDir, agyBaseDir, dbPath } = createFullFeishuFixture();
+    const appDataDir = makeTempDir('am-bridge-route-data-');
+    const secret = 'sec_route_bridge_777';
+    const expectedToken = computeFeishuLocalBridgeToken(secret);
+    fs.writeFileSync(
+      path.join(feishuDir, '.env'),
+      `FEISHU_APP_ID=cli_route_bridge\nFEISHU_APP_SECRET=${secret}\n`
+    );
+
+    const chatId = 'oc_rt_bridge::thread::om_rb1';
+    const paneId = makeFeishuPaneId(chatId);
+    const paneKey = `local::${paneId}`;
+    const sharedConvId = '55555555-6666-7777-8888-999999999999';
+    const nowIso = new Date().toISOString();
+
+    const db = new Database(dbPath);
+    db.prepare(
+      `INSERT INTO chat_sessions (chat_id, workspace_name, doc_alias, agy_conversation_id, topic_title, updated_at)
+       VALUES (?, 'notes', '', ?, '桥接路由集成', ?)`
+    ).run(chatId, sharedConvId, nowIso);
+    db.close();
+
+    // Seed a fake live tmux pane sharing the exact same conversationId to confirm Feishu bridge takes strict priority
+    const tmuxSendCalls: Array<{ paneId: string; text: string }> = [];
+    const liveTmuxPane: RawTmuxPane = {
+      sessionId: '$1',
+      sessionName: 'feishu',
+      sessionAttached: true,
+      windowId: '@1',
+      windowIndex: 1,
+      windowName: 'takeover',
+      windowActive: true,
+      paneId: '%99',
+      paneIndex: 1,
+      width: 120,
+      height: 40,
+      active: true,
+      dead: false,
+      currentCommand: 'agy',
+      paneTitle: 'agy',
+      currentPath: feishuDir,
+      pid: 99999,
+    };
+    const localDriver: HostDriver = {
+      ...createFakeHostDriver(),
+      listPanes: async () => [liveTmuxPane],
+      sendText: async (targetPaneId, text) => {
+        tmuxSendCalls.push({ paneId: targetPaneId, text });
+      },
+    };
+
+    const bridge = createMockLocalBridgeFetch({ expectedToken });
+    const { spawns, spawnImpl } = createMockSpawner(true);
+    const feishuMonitor = new FeishuAgentMonitor({
+      feishuDir,
+      agyBaseDir,
+      enableFeishuApiLookup: false,
+      enableLocalBridge: true,
+      localBridgeUrl: 'http://127.0.0.1:18766',
+      fetchImpl: bridge.fetchImpl,
+      spawnImpl,
+    });
+    const appDb = new AppDatabase({
+      dataDir: appDataDir,
+      defaultPollIntervalMs: 1500,
+      defaultSilenceThresholdMs: 4500,
+    });
+    const auth = new AuthService({ dataDir: appDataDir, envPassword: 'secret' });
+    const monitor = new MonitorEngine({
+      db: appDb,
+      dataDir: appDataDir,
+      localDriver,
+      agyEnricher: new AgyEnricher(agyBaseDir),
+      feishuMonitor,
+    });
+    await monitor.pollHost('local');
+
+    // Attach sharedConvId onto cached local tmux pane to simulate active tmux takeover
+    const cachedTmuxPane = monitor.getPane('local::%99');
+    if (cachedTmuxPane) {
+      cachedTmuxPane.conversationId = sharedConvId;
+    }
+
+    const bundle = await createServer({
+      config: {
+        host: '127.0.0.1',
+        port: 0,
+        dataDir: appDataDir,
+        trustProxy: false,
+        envPassword: 'secret',
+        envSessionSecret: '',
+        defaultPollIntervalMs: 1500,
+        defaultSilenceThresholdMs: 4500,
+        webDistDir: path.join(appDataDir, 'nonexistent-web-dist'),
+      },
+      auth,
+      monitor,
+    });
+
+    try {
+      const cookieHeader = `${SESSION_COOKIE_NAME}=${auth.createSessionToken()}`;
+      const encKey = encodeURIComponent(paneKey);
+
+      // 1. /api/feishu/sessions/:paneKey/send -> routes via feishu_bridge (NOT tmux, NOT headless spawn!)
+      const send1 = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/feishu/sessions/${encKey}/send`,
+        headers: { cookie: cookieHeader },
+        payload: { text: '同步到飞书客户端' },
+      });
+      expect(send1.statusCode).toBe(200);
+      expect(send1.json()).toMatchObject({
+        ok: true,
+        delivery: 'feishu_bridge',
+        paneKey,
+        queued: false,
+        queueLength: 0,
+        steered: false,
+      });
+      expect(tmuxSendCalls).toEqual([]);
+      expect(spawns).toHaveLength(0);
+
+      // 2. /api/panes/:paneKey/send for Feishu pane -> also routes through feishu_bridge (queues while busy)
+      const sendViaPane = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/panes/${encKey}/send`,
+        headers: { cookie: cookieHeader },
+        payload: { text: '通过通用 pane send 排队' },
+      });
+      expect(sendViaPane.statusCode).toBe(200);
+      expect(tmuxSendCalls).toEqual([]);
+
+      // 3. /transcript immediately reflects bridge running + queued state
+      const tr = await bundle.app.inject({
+        method: 'GET',
+        url: `/api/feishu/sessions/${encKey}/transcript`,
+        headers: { cookie: cookieHeader },
+      });
+      expect(tr.statusCode).toBe(200);
+      const trJson = tr.json();
+      expect(trJson.feishuMeta.canCancelTurn).toBe(true);
+      expect(trJson.feishuMeta.canSteerQueue).toBe(true);
+      expect(trJson.feishuMeta.queuedMessages).toHaveLength(1);
+      expect(trJson.feishuMeta.queuedMessages[0].text).toBe('通过通用 pane send 排队');
+
+      // 4. /card-action queue_clear delegates to bridge
+      const clearRes = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/feishu/sessions/${encKey}/card-action`,
+        headers: { cookie: cookieHeader },
+        payload: { kind: 'queue', action: 'queue_clear' },
+      });
+      expect(clearRes.statusCode).toBe(200);
+      expect(clearRes.json()).toMatchObject({ ok: true, toastType: 'success', updatedStatus: 'cleared' });
+
+      // 5. /cancel awaits bridge cancel cleanly
+      const cancelRes = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/feishu/sessions/${encKey}/cancel`,
+        headers: { cookie: cookieHeader },
+      });
+      expect(cancelRes.statusCode).toBe(200);
+      expect(cancelRes.json()).toEqual({ ok: true, cancelled: true });
+
+      // 6. Bridge unreachable -> /send, /panes/:key/send, /cancel return 503 with clear error; zero tmux/spawn fallback!
+      bridge.setFailureMode('network');
+      const sendDown = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/feishu/sessions/${encKey}/send`,
+        headers: { cookie: cookieHeader },
+        payload: { text: '断连测试' },
+      });
+      expect(sendDown.statusCode).toBe(503);
+      expect(sendDown.json().error).toContain('feishu-agent.service');
+
+      const paneSendDown = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/panes/${encKey}/send`,
+        headers: { cookie: cookieHeader },
+        payload: { text: '断连测试 2' },
+      });
+      expect(paneSendDown.statusCode).toBe(503);
+
+      const cancelDown = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/feishu/sessions/${encKey}/cancel`,
+        headers: { cookie: cookieHeader },
+      });
+      expect(cancelDown.statusCode).toBe(503);
+
+      // 7. Bridge 401 -> returns 502 (NEVER 401) to protect Agent Monitor web auth session
+      bridge.setFailureMode('http401');
+      const sendAuthErr = await bundle.app.inject({
+        method: 'POST',
+        url: `/api/feishu/sessions/${encKey}/send`,
+        headers: { cookie: cookieHeader },
+        payload: { text: '鉴权失败测试' },
+      });
+      expect(sendAuthErr.statusCode).toBe(502);
+      expect(sendAuthErr.json().error).toContain('FEISHU_APP_SECRET');
+
+      expect(tmuxSendCalls).toEqual([]);
+      expect(spawns).toHaveLength(0);
+      expect(FeishuLocalBridgeError).toBeDefined();
     } finally {
       await bundle.cleanupWs();
       await bundle.app.close();
