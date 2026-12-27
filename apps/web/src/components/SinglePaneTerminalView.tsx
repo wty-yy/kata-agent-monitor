@@ -20,6 +20,7 @@ import {
   createPaneTermStateFromFrame,
   getEdgePrefetchDirection,
   inferTerminalCursorStyle,
+  propagateCrossLineSgr,
   resolveVisualCellToLogical,
   resolveVisualRowMappingAtBufferRow,
   sanitizePasteText,
@@ -418,7 +419,7 @@ function splitCaptureLines(ansi: string): string[] {
   if (lines.length > 0 && lines[lines.length - 1] === '') {
     lines.pop();
   }
-  return lines;
+  return propagateCrossLineSgr(lines);
 }
 
 function hasVisibleText(ansiLine: string): boolean {

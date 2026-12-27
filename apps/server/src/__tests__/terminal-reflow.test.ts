@@ -6,6 +6,7 @@ import {
   extractReflowAwareSelection,
   getCharDisplayWidth,
   inferTerminalCursorStyle,
+  propagateCrossLineSgr,
   resolveVisualCellToLogical,
   sliceAltScreenViewportRows,
   type ReflowSelectionBuffer,
@@ -1107,7 +1108,7 @@ describe('ANSI-aware terminal viewport reflow', () => {
       expect(row1).not.toContain('已 经');
       // Exact bold blue ANSI preserved across both re-wrapped visual rows
       expect(adapted.lines[0]).toContain('\x1b[1m\x1b[34m');
-      expect(adapted.lines[1]).toContain('\x1b[1m\x1b[34m');
+      expect(adapted.lines[1]).toContain('\x1b[1;34m');
       expect(adapted.visualRowMap[0].softWrapped).toBeUndefined();
       expect(adapted.visualRowMap[1].softWrapped).toBe(true);
 
@@ -1231,6 +1232,215 @@ describe('ANSI-aware terminal viewport reflow', () => {
       expect(plains.some((l) => l === '› Codex 下一轮提示词')).toBe(true);
       expect(plains).toContain('  continuation_not_merged');
       expect(plains).toContain('  continuation_not_merged_2');
+    });
+  });
+
+  describe('cross-line ANSI SGR carry-over propagation & structured SGR tracking', () => {
+    const measureCols = (s: string) => {
+      let w = 0;
+      for (const ch of stripAnsi(s)) {
+        w += getCharDisplayWidth(ch.codePointAt(0)!);
+      }
+      return w;
+    };
+    const QUESTION_OPT1_ROW0 =
+      '> 1. (Recommended) 按地形路段动态分段配置策略，支持4档模式：normal(常规直道允许正常绕障与提速) / cautious(窄道与湿滑坡段降速并收紧横向绕障幅度) / strict(冰面窄弯禁绕) /';
+    const QUESTION_OPT1_ROW1 = 'stair(楼梯段自动限速<=0.6m/s且禁止横向大绕防掉出楼梯）';
+    const QUESTION_OPT2 = '  2. 只做路径级统一参数，不区分路段级避障模式';
+
+    it('propagates tmux 3.4 cross-line SGR carry-over for Question 2/4, bold+blue->yellow, compound 0;2;3, 94m inline wrap, 90m divider/footer, empty lines, OSC 8, 256/RGB (; and :), and is strictly idempotent', () => {
+      // 1) Question 2/4 selected option (\x1b[94m carry-over across wrapped row -> \x1b[39m cancel on option 2)
+      const q24Raw = [
+        `\x1b[94m${QUESTION_OPT1_ROW0}`,
+        QUESTION_OPT1_ROW1,
+        `\x1b[39m${QUESTION_OPT2}`,
+      ];
+      const q24Prop = propagateCrossLineSgr(q24Raw);
+      expect(q24Prop).toEqual([
+        `\x1b[94m${QUESTION_OPT1_ROW0}\x1b[0m`,
+        `\x1b[94m${QUESTION_OPT1_ROW1}\x1b[0m`,
+        QUESTION_OPT2,
+      ]);
+      // Strict idempotency
+      expect(propagateCrossLineSgr(q24Prop)).toEqual(q24Prop);
+
+      // 2) Bold+blue -> yellow carry-over (%105 L43->L44): preserves bold (1) while replacing fg 34->33 => \x1b[1;33m
+      const boldBlueToYellow = [
+        '\x1b[1m\x1b[34mstair(楼梯段自动限速<=0.6m/s)',
+        '\x1b[33m?\x1b[0m 确认执行',
+        'plain after reset',
+      ];
+      const bbyProp = propagateCrossLineSgr(boldBlueToYellow);
+      expect(bbyProp).toEqual([
+        '\x1b[1m\x1b[34mstair(楼梯段自动限速<=0.6m/s)\x1b[0m',
+        '\x1b[1;33m?\x1b[0m 确认执行',
+        'plain after reset',
+      ]);
+      expect(propagateCrossLineSgr(bbyProp)).toEqual(bbyProp);
+
+      // 3) Compound \x1b[0;2;3m dim+italic carry-over (%5 L42->L43): 0 clears bold before applying dim+italic
+      const recapRaw = [
+        '\x1b[2;3m  ↳ \x1b[1mRecap: \x1b[0;2;3m原入口仍可能命中旧页',
+        '           面缓存。',
+        '\x1b[0m',
+        'normal next line',
+      ];
+      const recapProp = propagateCrossLineSgr(recapRaw);
+      expect(recapProp).toEqual([
+        '\x1b[2;3m  ↳ \x1b[1mRecap: \x1b[0;2;3m原入口仍可能命中旧页\x1b[0m',
+        '\x1b[2;3m           面缓存。\x1b[0m',
+        '',
+        'normal next line',
+      ]);
+      expect(propagateCrossLineSgr(recapProp)).toEqual(recapProp);
+
+      // 4) Inline \x1b[94m wrap (%63 L12->L13): WPS_Overf / lows=0\x1b[39m。
+      const inlineWrapRaw = [
+        '  • \x1b[1m全套校验\x1b[0m：\x1b[94mSlides=22, WPS_Overf',
+        'lows=0\x1b[39m。',
+      ];
+      const inlineWrapProp = propagateCrossLineSgr(inlineWrapRaw);
+      expect(inlineWrapProp).toEqual([
+        '  • \x1b[1m全套校验\x1b[0m：\x1b[94mSlides=22, WPS_Overf\x1b[0m',
+        '\x1b[94mlows=0\x1b[39m。',
+      ]);
+      expect(propagateCrossLineSgr(inlineWrapProp)).toEqual(inlineWrapProp);
+
+      // 5) \x1b[90m divider/footer carry-over (%13 / %105)
+      const dividerFooterRaw = [
+        '... \x1b[90m · 3m27s',
+        '────────────────────',
+        '? for shortcuts\x1b[39m  Gemini Neon',
+      ];
+      const dividerFooterProp = propagateCrossLineSgr(dividerFooterRaw);
+      expect(dividerFooterProp).toEqual([
+        '... \x1b[90m · 3m27s\x1b[0m',
+        '\x1b[90m────────────────────\x1b[0m',
+        '\x1b[90m? for shortcuts\x1b[39m  Gemini Neon',
+      ]);
+      expect(propagateCrossLineSgr(dividerFooterProp)).toEqual(dividerFooterProp);
+
+      // 6) Empty-line carry-over & SGR-only blank reset lines
+      const emptyCarryRaw = [
+        '\x1b[94mparagraph line 1',
+        '',
+        'paragraph line 3',
+        '\x1b[39m',
+        'after blank fg reset',
+      ];
+      const emptyCarryProp = propagateCrossLineSgr(emptyCarryRaw);
+      expect(emptyCarryProp).toEqual([
+        '\x1b[94mparagraph line 1\x1b[0m',
+        '',
+        '\x1b[94mparagraph line 3\x1b[0m',
+        '',
+        'after blank fg reset',
+      ]);
+      expect(propagateCrossLineSgr(emptyCarryProp)).toEqual(emptyCarryProp);
+
+      // 7) OSC 8 hyperlink preservation (both BEL and ST terminators) across carried SGR
+      const osc8Raw = [
+        '\x1b[94mCheck link:',
+        '\x1b]8;;https://example.com/docs\x07Open Docs\x1b]8;;\x07',
+        '\x1b]8;;https://example.com/spec\x1b\\Spec\x1b]8;;\x1b\\\x1b[39m',
+        'plain',
+      ];
+      const osc8Prop = propagateCrossLineSgr(osc8Raw);
+      expect(osc8Prop).toEqual([
+        '\x1b[94mCheck link:\x1b[0m',
+        '\x1b[94m\x1b]8;;https://example.com/docs\x07Open Docs\x1b]8;;\x07\x1b[0m',
+        '\x1b[94m\x1b]8;;https://example.com/spec\x1b\\Spec\x1b]8;;\x1b\\\x1b[39m',
+        'plain',
+      ]);
+      expect(propagateCrossLineSgr(osc8Prop)).toEqual(osc8Prop);
+
+      // 8) 256-color, RGB (; and ISO-8613-3 : forms), styled underline 4:3 / 21 / 24, underline color 58 / 59, and partial attr resets 22..29
+      const richSgrRaw = [
+        '\x1b[1;3;4:3;38;5;208;48;2;10;20;30;58:5:196mstyled start',
+        '\x1b[22;23;49mstill curly orange underline',
+        '\x1b[4:0;59;38:2::12:34:56mrgb colon only',
+        '\x1b[21;5;7;8;9;48:5:236mall attrs',
+        '\x1b[24;25;27;28;29;39;49mback to default',
+        'plain tail',
+      ];
+      const richSgrProp = propagateCrossLineSgr(richSgrRaw);
+      expect(richSgrProp).toEqual([
+        '\x1b[1;3;4:3;38;5;208;48;2;10;20;30;58:5:196mstyled start\x1b[0m',
+        '\x1b[4:3;38;5;208;58:5:196mstill curly orange underline\x1b[0m',
+        '\x1b[38:2::12:34:56mrgb colon only\x1b[0m',
+        '\x1b[21;5;7;8;9;38:2::12:34:56;48:5:236mall attrs\x1b[0m',
+        'back to default',
+        'plain tail',
+      ]);
+      expect(propagateCrossLineSgr(richSgrProp)).toEqual(richSgrProp);
+    });
+
+    it('keeps Question 2/4 selected option continuously blue with zero mid-option \\x1b[0m across Desktop 177-col and Mobile 48-col reflow', () => {
+      const PANE_W = 213;
+      expect(measureCols(QUESTION_OPT1_ROW0)).toBe(168);
+      expect(measureCols(QUESTION_OPT1_ROW1)).toBe(54);
+
+      const rawLines = [
+        '  Question 2/4 · 地形分段策略',
+        `\x1b[94m${QUESTION_OPT1_ROW0}`,
+        QUESTION_OPT1_ROW1,
+        `\x1b[39m${QUESTION_OPT2}`,
+      ];
+
+      // Desktop 177-col wrap (exact screenshot column width: splits right at `stair(楼` | `梯段...`)
+      const desktop = adaptAnsiLinesToCols(rawLines, 177, 1, 0, { sourceWidth: PANE_W });
+      const desktopPlains = desktop.lines.map(stripAnsi);
+      const opt1Line0Idx = desktopPlains.findIndex((l) => l.startsWith('> 1. (Recommended)'));
+      expect(opt1Line0Idx).toBe(1);
+      expect(desktopPlains[opt1Line0Idx]).toMatch(/strict\(冰面窄弯禁绕\) \/ stair\(楼$/);
+      expect(desktopPlains[opt1Line0Idx + 1]).toBe('梯段自动限速<=0.6m/s且禁止横向大绕防掉出楼梯）');
+      expect(desktopPlains[opt1Line0Idx + 2]).toBe(QUESTION_OPT2);
+
+      // Zero `\x1b[0m` mid-option before `stair(楼`!
+      const rawOpt1Row0 = desktop.lines[opt1Line0Idx];
+      const rawOpt1Row1 = desktop.lines[opt1Line0Idx + 1];
+      const rawOpt2Row = desktop.lines[opt1Line0Idx + 2];
+      const stairIdx = rawOpt1Row0.indexOf('stair(楼');
+      expect(stairIdx).toBeGreaterThan(0);
+      expect(rawOpt1Row0.startsWith('\x1b[94m')).toBe(true);
+      expect(rawOpt1Row0.slice(0, stairIdx)).not.toContain('\x1b[0m');
+      expect(rawOpt1Row0.slice(0, stairIdx)).not.toContain('\x1b[39m');
+      // Continuation visual row 2 stays continuously blue
+      expect(rawOpt1Row1.startsWith('\x1b[94m')).toBe(true);
+      expect(rawOpt1Row1.slice(0, rawOpt1Row1.indexOf('梯段'))).not.toContain('\x1b[0m');
+      // Option 2 is cleanly white (default SGR, no stale \x1b[94m or \x1b[39m)
+      expect(rawOpt2Row).toBe(QUESTION_OPT2);
+
+      // Mobile 48-col wrap: every visual line of option 1 starts with \x1b[94m and never resets mid-option; option 2 stays white
+      const mobile = adaptAnsiLinesToCols(rawLines, 48, 1, 0, { sourceWidth: PANE_W });
+      const mobilePlains = mobile.lines.map(stripAnsi);
+      const mobOpt1Start = mobilePlains.findIndex((l) => l.startsWith('> 1. (Recommended)'));
+      const mobOpt2Start = mobilePlains.findIndex((l) => l.startsWith('  2. 只做路径级统一参数'));
+      expect(mobOpt1Start).toBeGreaterThanOrEqual(1);
+      expect(mobOpt2Start).toBeGreaterThan(mobOpt1Start + 2);
+      for (let r = mobOpt1Start; r < mobOpt2Start; r++) {
+        const line = mobile.lines[r];
+        expect(line.startsWith('\x1b[94m')).toBe(true);
+        const bodyBeforeTrailReset = line.endsWith('\x1b[0m') ? line.slice(0, -4) : line;
+        expect(bodyBeforeTrailReset).not.toContain('\x1b[0m');
+        expect(bodyBeforeTrailReset).not.toContain('\x1b[39m');
+      }
+      for (let r = mobOpt2Start; r < mobile.lines.length; r++) {
+        expect(mobile.lines[r]).not.toContain('\x1b[94m');
+      }
+
+      // Compound \x1b[0;2;3m and partial \x1b[39m resets inside intra-line wrapping never leak stale SGR strings
+      const wrappedCompound = adaptAnsiLinesToCols(
+        [`\x1b[1mHeader \x1b[0;2;3m${'a'.repeat(50)}\x1b[22m\x1b[23m${'b'.repeat(50)}`],
+        40,
+        0,
+        0,
+      );
+      expect(wrappedCompound.lines.length).toBeGreaterThanOrEqual(3);
+      // Row 1 (inside \x1b[0;2;3m) carries clean dim+italic `\x1b[2;3m`, NOT bold `\x1b[1m` or `\x1b[0;2;3m`
+      expect(wrappedCompound.lines[1].startsWith('\x1b[2;3m')).toBe(true);
+      // Final row (after \x1b[22m\x1b[23m) has clean default SGR (no stale escape prefix!)
+      expect(wrappedCompound.lines[wrappedCompound.lines.length - 1].startsWith('\x1b[')).toBe(false);
     });
   });
 });

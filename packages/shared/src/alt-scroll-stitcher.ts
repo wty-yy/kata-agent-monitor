@@ -5,6 +5,7 @@ import {
   getCharDisplayWidth,
   isProseCodeFenceLine,
   locateLogicalCursorInVisualRowMap,
+  propagateCrossLineSgr,
   reflowJoinedProseGroup,
   type VisualRowMapping,
 } from './terminal-reflow.js';
@@ -2164,7 +2165,7 @@ export class AltScrollStitcher {
     this.cursorY = Math.max(0, frame.cursorY);
     this.cursorVisible = frame.cursorVisible ?? true;
 
-    const rawLines = [...frame.lines];
+    const rawLines = propagateCrossLineSgr(frame.lines);
     const normLines = rawLines.map((l) => normalizeAltScrollLineForMatch(l, frame.width));
     const regions = detectAltScreenFrameRegions(rawLines, normLines, this.cursorY, frame.width);
 
@@ -2342,7 +2343,7 @@ export class AltScrollStitcher {
       return this.initFromFrame(frame, 'reset');
     }
 
-    const nextRaw = [...frame.lines];
+    const nextRaw = propagateCrossLineSgr(frame.lines);
     const nextNorm = nextRaw.map((l) => normalizeAltScrollLineForMatch(l, frame.width));
     const nextCursorX = Math.max(0, frame.cursorX);
     const nextCursorY = Math.max(0, frame.cursorY);

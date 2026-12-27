@@ -3219,7 +3219,7 @@ describe('AltScrollStitcher', () => {
     expect(topPlains[promptRowIdx + 1]).toContain('里面之前已经放过一些视频了，就是按照日期文件夹放的');
     expect(topPlains[promptRowIdx + 2]).toBe('');
     expect(topView.lines[promptRowIdx]).toContain('\x1b[1m\x1b[34m');
-    expect(topView.lines[promptRowIdx + 1]).toContain('\x1b[1m\x1b[34m');
+    expect(topView.lines[promptRowIdx + 1]).toContain('\x1b[1;34m');
     expect(topView.visualRowMap[promptRowIdx].softWrapped).toBeUndefined();
     expect(topView.visualRowMap[promptRowIdx + 1].softWrapped).toBe(true);
 
@@ -4115,5 +4115,139 @@ describe('Backend P2 scroll latency & driver optimizations', () => {
     expect(zshFrame.mouseSgr).toBe(false);
     expect(zshFrame.historyAnsi).toBe('old-1\nold-2');
     expect(execCalls.some((args) => args.includes('--extent=all'))).toBe(true);
+  });
+
+  it('propagates cross-line tmux SGR carry-over for Question 2/4 across wrapCols: null, 177 (Desktop), and 48 (Mobile)', () => {
+    const strip = (s: string) => s.replace(/\x1b\[[0-9:;<=>?]*[ -/]*[@-~]/g, '');
+    const WIDTH = 213;
+    const DIV = `\x1b[90m${'─'.repeat(WIDTH)}`;
+    const OPT1_ROW0 =
+      '> 1. (Recommended) 按地形路段动态分段配置策略，支持4档模式：normal(常规直道允许正常绕障与提速) / cautious(窄道与湿滑坡段降速并收紧横向绕障幅度) / strict(冰面窄弯禁绕) /';
+    const OPT1_ROW1 = 'stair(楼梯段自动限速<=0.6m/s且禁止横向大绕防掉出楼梯）';
+    const OPT2 = '  2. 只做路径级统一参数，不区分路段级避障模式';
+    const OPT3 = '  3. 手动指定全图单一限速阈值';
+
+    // Exact raw tmux 3.4 capture-pane -e -p lines with cross-line SGR carry-over:
+    // - `\x1b[94m` on OPT1_ROW0 carries across `\n` into OPT1_ROW1 and cancels at `\x1b[39m` on OPT2
+    // - `\x1b[90m` on DIV carries into `? for shortcuts\x1b[39m` footer
+    const frameLines = [
+      '  Question 2/4 · 请选择楼梯与窄弯路段避障策略',
+      '',
+      `\x1b[94m${OPT1_ROW0}`,
+      OPT1_ROW1,
+      `\x1b[39m${OPT2}`,
+      OPT3,
+      '',
+      ...Array.from({ length: 12 }, () => ''),
+      DIV,
+      '? for shortcuts\x1b[39m  ↑/↓ navigate  enter select  esc cancel',
+    ];
+
+    const stitcher = new AltScrollStitcher({ maxBodyLines: 400 });
+    const res = stitcher.ingestFrame({
+      paneKey: 'go2::%105',
+      width: WIDTH,
+      height: frameLines.length,
+      lines: frameLines,
+      cursorX: 0,
+      cursorY: 2,
+      alternateOn: true,
+    });
+    expect(res.outcome).toBe('init');
+
+    // 1) Unwrapped (`wrapCols: null`): both raw rows of option 1 carry `\x1b[94m` and end cleanly; option 2 is white; footer carries `\x1b[90m`
+    const unwrapped = stitcher.renderViewport({
+      viewportRows: frameLines.length,
+      wrapCols: null,
+      chromeMode: 'pinned',
+    });
+    const unwrappedPlains = unwrapped.lines.map(strip);
+    const uOpt1Idx = unwrappedPlains.findIndex((l) => l.startsWith('> 1. (Recommended)'));
+    expect(uOpt1Idx).toBeGreaterThanOrEqual(0);
+    expect(unwrapped.lines[uOpt1Idx]).toBe(`\x1b[94m${OPT1_ROW0}\x1b[0m`);
+    expect(unwrapped.lines[uOpt1Idx + 1]).toBe(`\x1b[94m${OPT1_ROW1}\x1b[0m`);
+    expect(unwrapped.lines[uOpt1Idx + 2]).toBe(OPT2);
+    const uFooter = unwrapped.lines.find((l) => strip(l).includes('? for shortcuts'))!;
+    expect(uFooter.startsWith('\x1b[90m')).toBe(true);
+
+    // 2) Desktop wrapped (`wrapCols: 177`): joins OPT1_ROW0 + OPT1_ROW1 with ZERO `\x1b[0m` before `stair(楼`, both visual rows stay blue, option 2 stays white
+    const desktop = stitcher.renderViewport({
+      viewportRows: 30,
+      wrapCols: 177,
+      chromeMode: 'pinned',
+    });
+    const dPlains = desktop.lines.map(strip);
+    const dOpt1Idx = dPlains.findIndex((l) => l.startsWith('> 1. (Recommended)'));
+    expect(dOpt1Idx).toBeGreaterThanOrEqual(0);
+    expect(dPlains[dOpt1Idx]).toMatch(/strict\(冰面窄弯禁绕\) \/ stair\(楼$/);
+    expect(dPlains[dOpt1Idx + 1]).toBe('梯段自动限速<=0.6m/s且禁止横向大绕防掉出楼梯）');
+    expect(dPlains[dOpt1Idx + 2]).toBe(OPT2);
+
+    const dRow0 = desktop.lines[dOpt1Idx];
+    const dRow1 = desktop.lines[dOpt1Idx + 1];
+    const dRow2 = desktop.lines[dOpt1Idx + 2];
+    const stairPos = dRow0.indexOf('stair(楼');
+    expect(stairPos).toBeGreaterThan(0);
+    expect(dRow0.startsWith('\x1b[94m')).toBe(true);
+    expect(dRow0.slice(0, stairPos)).not.toContain('\x1b[0m');
+    expect(dRow0.slice(0, stairPos)).not.toContain('\x1b[39m');
+    expect(dRow1.startsWith('\x1b[94m')).toBe(true);
+    expect(dRow2).toBe(OPT2);
+
+    // 3) Mobile wrapped (`wrapCols: 48`): every visual row of option 1 stays continuously blue, option 2 stays white
+    const mobile = stitcher.renderViewport({
+      viewportRows: 40,
+      wrapCols: 48,
+      chromeMode: 'pinned',
+    });
+    const mPlains = mobile.lines.map(strip);
+    const mOpt1Start = mPlains.findIndex((l) => l.startsWith('> 1. (Recommended)'));
+    const mOpt2Start = mPlains.findIndex((l) => l.startsWith('  2. 只做路径级统一参数'));
+    expect(mOpt1Start).toBeGreaterThanOrEqual(0);
+    expect(mOpt2Start).toBeGreaterThan(mOpt1Start + 2);
+    for (let r = mOpt1Start; r < mOpt2Start; r++) {
+      const line = mobile.lines[r];
+      expect(line.startsWith('\x1b[94m')).toBe(true);
+      const beforeTrailReset = line.endsWith('\x1b[0m') ? line.slice(0, -4) : line;
+      expect(beforeTrailReset).not.toContain('\x1b[0m');
+      expect(beforeTrailReset).not.toContain('\x1b[39m');
+    }
+    expect(mobile.lines[mOpt2Start]).not.toContain('\x1b[94m');
+
+    // 4) Subsequent ingestFrame (with option 2 now selected, or bold+blue->yellow + compound \x1b[0;2;3m carry-over) normalizes cleanly
+    const frame2Lines = [
+      '  Question 2/4 · 请选择楼梯与窄弯路段避障策略',
+      '',
+      `  1. (Recommended) ${OPT1_ROW0.slice(19)}`,
+      OPT1_ROW1,
+      `\x1b[94m> ${OPT2.slice(2)}`,
+      `\x1b[39m${OPT3}`,
+      '\x1b[1m\x1b[34mstair(楼梯段)',
+      '\x1b[33m?\x1b[0m 备注',
+      '\x1b[2;3m  ↳ \x1b[1mRecap: \x1b[0;2;3m原入口仍可能命中旧页',
+      '           面缓存。',
+      '\x1b[0m',
+      ...Array.from({ length: 8 }, () => ''),
+      DIV,
+      '? for shortcuts\x1b[39m  ↑/↓ navigate  enter select  esc cancel',
+    ];
+    stitcher.ingestFrame({
+      paneKey: 'go2::%105',
+      width: WIDTH,
+      height: frame2Lines.length,
+      lines: frame2Lines,
+      cursorX: 0,
+      cursorY: 4,
+      alternateOn: true,
+    });
+    const v2 = stitcher.renderViewport({
+      viewportRows: frame2Lines.length,
+      wrapCols: null,
+      chromeMode: 'pinned',
+    });
+    expect(v2.lines.some((l) => l === '\x1b[1;33m?\x1b[0m 备注')).toBe(true);
+    expect(v2.lines.some((l) => l === '\x1b[2;3m           面缓存。\x1b[0m')).toBe(true);
+    expect(v2.lines.some((l) => l === `\x1b[94m> ${OPT2.slice(2)}\x1b[0m`)).toBe(true);
+    expect(v2.lines.some((l) => l === OPT3)).toBe(true);
   });
 });

@@ -135,18 +135,343 @@ export function getCharDisplayWidth(cp: number): number {
   return 1;
 }
 
-function isSgrReset(esc: string): boolean {
-  return esc === '\x1b[0m' || esc === '\x1b[m' || esc === '\x1b[00m';
+const SGR_ESC_RE = /^\x1b\[([0-9:;]*)m$/;
+const INLINE_SGR_RE = /\x1b\[([0-9:;]*)m/g;
+
+interface SgrState {
+  bold: boolean;
+  dim: boolean;
+  italic: boolean;
+  /** null = off, '4' = standard underline, '4:x' = styled underline, '21' = double underline */
+  underline: string | null;
+  /** null = off, '5' = slow blink, '6' = rapid blink */
+  blink: string | null;
+  inverse: boolean;
+  hidden: boolean;
+  strike: boolean;
+  fg: string | null;
+  bg: string | null;
+  ucolor: string | null;
+}
+
+function createDefaultSgrState(): SgrState {
+  return {
+    bold: false,
+    dim: false,
+    italic: false,
+    underline: null,
+    blink: null,
+    inverse: false,
+    hidden: false,
+    strike: false,
+    fg: null,
+    bg: null,
+    ucolor: null,
+  };
+}
+
+function resetSgrState(state: SgrState): void {
+  state.bold = false;
+  state.dim = false;
+  state.italic = false;
+  state.underline = null;
+  state.blink = null;
+  state.inverse = false;
+  state.hidden = false;
+  state.strike = false;
+  state.fg = null;
+  state.bg = null;
+  state.ucolor = null;
+}
+
+function isDefaultSgrState(state: SgrState): boolean {
+  return (
+    !state.bold &&
+    !state.dim &&
+    !state.italic &&
+    state.underline === null &&
+    state.blink === null &&
+    !state.inverse &&
+    !state.hidden &&
+    !state.strike &&
+    state.fg === null &&
+    state.bg === null &&
+    state.ucolor === null
+  );
+}
+
+function applySgrParams(state: SgrState, paramsStr: string): void {
+  if (paramsStr === '') {
+    resetSgrState(state);
+    return;
+  }
+  const parts = paramsStr.split(';');
+  for (let i = 0; i < parts.length; i++) {
+    const raw = parts[i];
+    if (raw === '') {
+      resetSgrState(state);
+      continue;
+    }
+    if (raw.includes(':')) {
+      const sub = raw.split(':');
+      const main = Number.parseInt(sub[0] || '0', 10);
+      if (main === 4) {
+        if (sub.length === 1 || sub[1] === '') {
+          state.underline = '4';
+        } else {
+          const style = Number.parseInt(sub[1], 10);
+          state.underline = Number.isNaN(style) || style === 0 ? null : `4:${style}`;
+        }
+      } else if (main === 38) {
+        if (sub.length >= 2) {
+          state.fg = raw;
+        }
+      } else if (main === 48) {
+        if (sub.length >= 2) {
+          state.bg = raw;
+        }
+      } else if (main === 58) {
+        if (sub.length >= 2) {
+          state.ucolor = raw;
+        }
+      } else if (main === 0) {
+        resetSgrState(state);
+      }
+      continue;
+    }
+
+    const code = Number.parseInt(raw, 10);
+    if (Number.isNaN(code)) continue;
+
+    switch (code) {
+      case 0:
+        resetSgrState(state);
+        break;
+      case 1:
+        state.bold = true;
+        break;
+      case 2:
+        state.dim = true;
+        break;
+      case 3:
+        state.italic = true;
+        break;
+      case 4:
+        state.underline = '4';
+        break;
+      case 5:
+        state.blink = '5';
+        break;
+      case 6:
+        state.blink = '6';
+        break;
+      case 7:
+        state.inverse = true;
+        break;
+      case 8:
+        state.hidden = true;
+        break;
+      case 9:
+        state.strike = true;
+        break;
+      case 21:
+        state.underline = '21';
+        break;
+      case 22:
+        state.bold = false;
+        state.dim = false;
+        break;
+      case 23:
+        state.italic = false;
+        break;
+      case 24:
+        state.underline = null;
+        break;
+      case 25:
+        state.blink = null;
+        break;
+      case 27:
+        state.inverse = false;
+        break;
+      case 28:
+        state.hidden = false;
+        break;
+      case 29:
+        state.strike = false;
+        break;
+      case 39:
+        state.fg = null;
+        break;
+      case 49:
+        state.bg = null;
+        break;
+      case 59:
+        state.ucolor = null;
+        break;
+      case 38:
+      case 48:
+      case 58: {
+        const modeRaw = parts[i + 1];
+        if (modeRaw === undefined) break;
+        const mode = Number.parseInt(modeRaw || '0', 10);
+        let serialized: string | null = null;
+        if (mode === 5) {
+          if (i + 2 < parts.length) {
+            const n = parts[i + 2] === '' ? 0 : Number.parseInt(parts[i + 2], 10);
+            if (!Number.isNaN(n)) {
+              serialized = `${code};5;${n}`;
+            }
+            i += 2;
+          } else {
+            i = parts.length - 1;
+          }
+        } else if (mode === 2) {
+          if (i + 4 < parts.length) {
+            const r = parts[i + 2] === '' ? 0 : Number.parseInt(parts[i + 2], 10);
+            const g = parts[i + 3] === '' ? 0 : Number.parseInt(parts[i + 3], 10);
+            const b = parts[i + 4] === '' ? 0 : Number.parseInt(parts[i + 4], 10);
+            if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+              serialized = `${code};2;${r};${g};${b}`;
+            }
+            i += 4;
+          } else {
+            i = parts.length - 1;
+          }
+        }
+        if (serialized !== null) {
+          if (code === 38) state.fg = serialized;
+          else if (code === 48) state.bg = serialized;
+          else state.ucolor = serialized;
+        }
+        break;
+      }
+      default:
+        if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) {
+          state.fg = String(code);
+        } else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) {
+          state.bg = String(code);
+        }
+        break;
+    }
+  }
+}
+
+function serializeSgrState(state: SgrState): string {
+  if (isDefaultSgrState(state)) return '';
+  const codes: string[] = [];
+  if (state.bold) codes.push('1');
+  if (state.dim) codes.push('2');
+  if (state.italic) codes.push('3');
+  if (state.underline !== null) codes.push(state.underline);
+  if (state.blink !== null) codes.push(state.blink);
+  if (state.inverse) codes.push('7');
+  if (state.hidden) codes.push('8');
+  if (state.strike) codes.push('9');
+  if (state.fg !== null) codes.push(state.fg);
+  if (state.bg !== null) codes.push(state.bg);
+  if (state.ucolor !== null) codes.push(state.ucolor);
+  return codes.length > 0 ? `\x1b[${codes.join(';')}m` : '';
 }
 
 function isSgrCode(esc: string): boolean {
-  return esc.startsWith('\x1b[') && esc.endsWith('m');
+  return SGR_ESC_RE.test(esc);
 }
 
 function updateSgrState(current: string, esc: string): string {
-  if (!isSgrCode(esc)) return current;
-  if (isSgrReset(esc)) return '';
-  return current + esc;
+  const escMatch = SGR_ESC_RE.exec(esc);
+  if (!escMatch) return current;
+  const state = createDefaultSgrState();
+  if (current) {
+    const curMatch = SGR_ESC_RE.exec(current);
+    if (curMatch) {
+      applySgrParams(state, curMatch[1]);
+    } else {
+      INLINE_SGR_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = INLINE_SGR_RE.exec(current)) !== null) {
+        applySgrParams(state, m[1]);
+      }
+    }
+  }
+  applySgrParams(state, escMatch[1]);
+  return serializeSgrState(state);
+}
+
+/**
+ * Propagates carried-over ANSI SGR attributes across line breaks so each line is
+ * 100% SGR-self-contained and strictly idempotent.
+ *
+ * `tmux capture-pane -e -p` maintains a single persistent SGR state across rows and omits
+ * redundant leading SGR sequences on row `y+1` when attributes match row `y`. Splitting on
+ * `\n` without propagation drops carried attributes when rows are later rendered with per-row
+ * `\x1b[0m` resets or reflowed independently.
+ */
+export function propagateCrossLineSgr(lines: readonly string[]): string[] {
+  const out: string[] = new Array(lines.length);
+  const carried = createDefaultSgrState();
+  const leadingSgrRe = /\x1b\[([0-9:;]*)m/y;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+
+    // Preserve empty lines untouched while keeping carried state intact across blank rows
+    if (line === '') {
+      out[i] = '';
+      continue;
+    }
+
+    const carriedWasDefault = isDefaultSgrState(carried);
+    const hasCsi = line.includes('\x1b[');
+    // Fast path: default carried state and no CSI sequences on this line
+    if (carriedWasDefault && !hasCsi) {
+      out[i] = line;
+      continue;
+    }
+
+    // Fold any leading SGR-only escape sequences at col 0 into carriedState
+    let pos = 0;
+    if (hasCsi) {
+      while (pos < line.length && line.charCodeAt(pos) === 0x1b && line.charCodeAt(pos + 1) === 0x5b) {
+        leadingSgrRe.lastIndex = pos;
+        const m = leadingSgrRe.exec(line);
+        if (!m) break;
+        applySgrParams(carried, m[1]);
+        pos = leadingSgrRe.lastIndex;
+      }
+    }
+
+    const rest = pos === 0 ? line : line.slice(pos);
+
+    // SGR-only lines (e.g. "\x1b[0m", "\x1b[39m", or style-only "\x1b[94m") fold into carriedState and emit ""
+    if (rest.length === 0) {
+      out[i] = '';
+      continue;
+    }
+
+    // When carried-in state was non-default, serialize the folded effective prefix;
+    // when carried-in state was default, preserve the line's original leading bytes untouched.
+    const prefix = carriedWasDefault ? (pos === 0 ? '' : line.slice(0, pos)) : serializeSgrState(carried);
+
+    // Advance carriedState through all remaining SGR escapes in the line
+    if (hasCsi && rest.includes('\x1b[')) {
+      INLINE_SGR_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = INLINE_SGR_RE.exec(rest)) !== null) {
+        applySgrParams(carried, m[1]);
+      }
+    }
+
+    // Make line self-contained with trailing `\x1b[0m` when EOL state is non-default
+    // (without clearing `carried` so subsequent lines inherit the real EOL state)
+    const suffix = isDefaultSgrState(carried) ? '' : '\x1b[0m';
+    if (carriedWasDefault && !suffix) {
+      out[i] = line;
+    } else {
+      out[i] = prefix || suffix ? `${prefix}${rest}${suffix}` : rest;
+    }
+  }
+
+  return out;
 }
 
 function tokenizeAnsiLine(line: string): AnsiToken[] {
@@ -622,6 +947,7 @@ function wrapTokensToExplicitLines(
   let lastSpaceCheckpoint: {
     outBeforeSpace: string;
     widthBeforeSpace: number;
+    sgrBeforeSpace: string;
     sgrAfterSpace: string;
     tokenIdxAfterSpace: number;
     logicalColAfterSpace: number;
@@ -653,7 +979,7 @@ function wrapTokensToExplicitLines(
         lastSpaceCheckpoint.widthBeforeSpace >= Math.floor(safeMax * 0.45)
       ) {
         const cp = lastSpaceCheckpoint;
-        lines.push(cp.outBeforeSpace + (activeSgr ? '\x1b[0m' : ''));
+        lines.push(cp.outBeforeSpace + (cp.sgrBeforeSpace ? '\x1b[0m' : ''));
         widths.push(cp.widthBeforeSpace);
         rowOffsets.push(rowStartCol);
         activeSgr = cp.sgrAfterSpace;
@@ -704,6 +1030,7 @@ function wrapTokensToExplicitLines(
 
     if (wordBreak && t.raw === ' ' && curWidth > 0) {
       // Record break point right before this space; if we break here, skip trailing spaces
+      const sgrBeforeSpace = activeSgr;
       let nextIdx = i + 1;
       let nextLogicalCol = logicalCol + w;
       let nextSgr = activeSgr;
@@ -722,6 +1049,7 @@ function wrapTokensToExplicitLines(
       lastSpaceCheckpoint = {
         outBeforeSpace: curOut,
         widthBeforeSpace: curWidth,
+        sgrBeforeSpace,
         sgrAfterSpace: nextSgr,
         tokenIdxAfterSpace: nextIdx,
         logicalColAfterSpace: nextLogicalCol,
@@ -1683,26 +2011,34 @@ function reflowProvenanceLineGroup(
   let emittedSgr = '';
   for (let g = 0; g < group.length; g++) {
     const { meta, contStrip, insertSpace } = group[g];
-    if (g > 0 && insertSpace) {
-      const prevMeta = group[g - 1].meta;
-      provTokens.push({
-        kind: 'char',
-        raw: ' ',
-        width: 1,
-        logicalLine: prevMeta.logicalLine,
-        logicalCol: prevMeta.trimmedWidth,
-      });
+    const trimmed = meta.trimmed;
+    const isLastInGroup = g === group.length - 1;
+
+    let lastCharIdx = -1;
+    for (let k = trimmed.length - 1; k >= 0; k--) {
+      if (trimmed[k].kind === 'char') {
+        lastCharIdx = k;
+        break;
+      }
     }
 
+    let startIdx = 0;
     let logicalCol = 0;
-    let skippedSpaces = 0;
-    let leadingSgrOnLine = '';
-    let startedContent = g === 0;
 
-    for (const tok of meta.trimmed) {
-      if (!startedContent) {
+    if (g > 0) {
+      let skippedSpaces = 0;
+      let leadingSgrOnLine = '';
+      const leadingNonSgr: string[] = [];
+      let firstContentIdx = -1;
+
+      for (let k = 0; k < trimmed.length; k++) {
+        const tok = trimmed[k];
         if (tok.kind === 'esc') {
-          leadingSgrOnLine = updateSgrState(leadingSgrOnLine, tok.raw);
+          if (isSgrCode(tok.raw)) {
+            leadingSgrOnLine = updateSgrState(leadingSgrOnLine, tok.raw);
+          } else {
+            leadingNonSgr.push(tok.raw);
+          }
           continue;
         }
         if (tok.raw === ' ' && skippedSpaces < contStrip) {
@@ -1710,20 +2046,58 @@ function reflowProvenanceLineGroup(
           logicalCol += tok.width;
           continue;
         }
-        // Transition into continuation line content with clean SGR sync
-        startedContent = true;
-        if (leadingSgrOnLine !== emittedSgr) {
-          if (emittedSgr) {
-            provTokens.push({ kind: 'esc', raw: '\x1b[0m' });
-            emittedSgr = '';
-          }
-          if (leadingSgrOnLine) {
-            provTokens.push({ kind: 'esc', raw: leadingSgrOnLine });
-            emittedSgr = leadingSgrOnLine;
-          }
+        firstContentIdx = k;
+        break;
+      }
+
+      if (firstContentIdx < 0) {
+        for (const rawEsc of leadingNonSgr) {
+          provTokens.push({ kind: 'esc', raw: rawEsc });
+        }
+        continue;
+      }
+
+      if (leadingSgrOnLine === emittedSgr) {
+        if (insertSpace) {
+          const prevMeta = group[g - 1].meta;
+          provTokens.push({
+            kind: 'char',
+            raw: ' ',
+            width: 1,
+            logicalLine: prevMeta.logicalLine,
+            logicalCol: prevMeta.trimmedWidth,
+          });
+        }
+      } else {
+        if (emittedSgr) {
+          provTokens.push({ kind: 'esc', raw: '\x1b[0m' });
+          emittedSgr = '';
+        }
+        if (insertSpace) {
+          const prevMeta = group[g - 1].meta;
+          provTokens.push({
+            kind: 'char',
+            raw: ' ',
+            width: 1,
+            logicalLine: prevMeta.logicalLine,
+            logicalCol: prevMeta.trimmedWidth,
+          });
+        }
+        if (leadingSgrOnLine) {
+          provTokens.push({ kind: 'esc', raw: leadingSgrOnLine });
+          emittedSgr = leadingSgrOnLine;
         }
       }
 
+      for (const rawEsc of leadingNonSgr) {
+        provTokens.push({ kind: 'esc', raw: rawEsc });
+      }
+      startIdx = firstContentIdx;
+    }
+
+    const emitEnd = isLastInGroup ? trimmed.length : lastCharIdx + 1;
+    for (let k = startIdx; k < emitEnd; k++) {
+      const tok = trimmed[k];
       if (tok.kind === 'esc') {
         provTokens.push({ kind: 'esc', raw: tok.raw });
         emittedSgr = updateSgrState(emittedSgr, tok.raw);
@@ -1736,6 +2110,17 @@ function reflowProvenanceLineGroup(
           logicalCol,
         });
         logicalCol += tok.width;
+      }
+    }
+
+    // Preserve any trailing non-SGR escapes (e.g. OSC 8 close) on non-final lines
+    if (!isLastInGroup) {
+      const tailStart = lastCharIdx >= 0 ? lastCharIdx + 1 : startIdx;
+      for (let k = tailStart; k < trimmed.length; k++) {
+        const tok = trimmed[k];
+        if (tok.kind === 'esc' && !isSgrCode(tok.raw)) {
+          provTokens.push({ kind: 'esc', raw: tok.raw });
+        }
       }
     }
   }
@@ -2207,12 +2592,13 @@ export function adaptAnsiLineToCols(
  * - Computes exact post-wrap visual row counts, cursor coordinates, and click-row mapping.
  */
 export function adaptAnsiLinesToCols(
-  lines: string[],
+  rawLines: string[],
   targetCols: number,
   cursorLogicalLine: number,
   cursorLogicalCol: number,
   options?: AdaptAnsiLinesOptions,
 ): AdaptedTerminalLines {
+  const lines = propagateCrossLineSgr(rawLines);
   const safeCols = Math.max(20, Math.floor(targetCols));
   const explicitSourceWidth =
     typeof options?.sourceWidth === 'number' &&
