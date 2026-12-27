@@ -493,6 +493,7 @@ export function TopBar({
             type="button"
             role="menuitem"
             data-testid="host-dropdown-add-server"
+            title={t('topbar.addServerTitle')}
             onClick={() => {
               setHostMenuOpen(false);
               onOpenHostManager();
@@ -694,7 +695,7 @@ export function TopBar({
   return (
     <>
       <header className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-panel)] bg-[var(--bg-surface-1)] px-3 shadow-[var(--shadow-card)] xl:gap-3 xl:px-4">
-        {/* Left: Brand + Compact Host Switcher Dropdown + Always-Visible "+ Hosts" */}
+        {/* Left: Brand + Compact Host Switcher Dropdown */}
         <div className="flex min-w-0 shrink-0 items-center gap-2 xl:gap-2.5">
           <button
             type="button"
@@ -718,100 +719,86 @@ export function TopBar({
 
           <div className="h-4 w-px shrink-0 bg-[var(--border-subtle)]" />
 
-          {/* Host Switcher Dropdown Trigger + "+ Server" */}
-          <div className="flex min-w-0 items-center gap-1">
-            <button
-              ref={hostTriggerRef}
-              type="button"
-              data-testid="desktop-host-switcher"
-              data-selected-host={selectedHostId}
-              aria-haspopup="menu"
-              aria-expanded={hostMenuOpen}
-              title={hostTriggerTooltip}
-              onClick={handleToggleHostMenu}
-              className={clsx(
-                'inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[12px] font-medium whitespace-nowrap transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--color-accent)] active:scale-[0.97]',
-                hostMenuOpen
-                  ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--color-accent)] shadow-xs'
-                  : !isAllSelected
-                    ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)]/75 text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-accent-tint)]'
-                    : 'border-[var(--border-panel)] bg-[var(--bg-surface-2)]/85 text-[var(--text-primary)] shadow-xs hover:border-[var(--border-hover)] hover:bg-[var(--bg-surface-2)]',
-              )}
-            >
-              {isAllSelected ? (
-                <>
-                  <Server
+          {/* Host Switcher Dropdown Trigger */}
+          <button
+            ref={hostTriggerRef}
+            type="button"
+            data-testid="desktop-host-switcher"
+            data-selected-host={selectedHostId}
+            aria-haspopup="menu"
+            aria-expanded={hostMenuOpen}
+            title={hostTriggerTooltip}
+            onClick={handleToggleHostMenu}
+            className={clsx(
+              'inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2 text-[12px] font-medium whitespace-nowrap transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[var(--color-accent)] active:scale-[0.97]',
+              hostMenuOpen
+                ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)] text-[var(--color-accent)] shadow-xs'
+                : !isAllSelected
+                  ? 'border-[var(--border-accent)] bg-[var(--bg-accent-tint)]/75 text-[var(--text-primary)] shadow-xs hover:bg-[var(--bg-accent-tint)]'
+                  : 'border-[var(--border-panel)] bg-[var(--bg-surface-2)]/85 text-[var(--text-primary)] shadow-xs hover:border-[var(--border-hover)] hover:bg-[var(--bg-surface-2)]',
+            )}
+          >
+            {isAllSelected ? (
+              <>
+                <Server
+                  className={clsx(
+                    'h-3.5 w-3.5 shrink-0',
+                    hostMenuOpen ? 'text-[var(--color-accent)]' : 'text-[var(--text-muted)]',
+                  )}
+                  strokeWidth={1.85}
+                />
+                <span>{t('common.allHosts')}</span>
+                {totalHostCount > 0 && (
+                  <span
                     className={clsx(
-                      'h-3.5 w-3.5 shrink-0',
-                      hostMenuOpen ? 'text-[var(--color-accent)]' : 'text-[var(--text-muted)]',
+                      'font-mono-code text-[11px] font-medium leading-none tabular-nums',
+                      onlineHostCount < totalHostCount
+                        ? 'text-[var(--color-attention)]'
+                        : 'text-[var(--text-muted)]',
                     )}
-                    strokeWidth={1.85}
-                  />
-                  <span>{t('common.allHosts')}</span>
-                  {totalHostCount > 0 && (
-                    <span
-                      className={clsx(
-                        'font-mono-code text-[11px] font-medium leading-none tabular-nums',
-                        onlineHostCount < totalHostCount
-                          ? 'text-[var(--color-attention)]'
-                          : 'text-[var(--text-muted)]',
-                      )}
-                    >
-                      {onlineHostCount}/{totalHostCount}
-                    </span>
-                  )}
-                  {allAlertCount > 0 && (
-                    <span
-                      className={clsx(
-                        'inline-flex h-4 min-w-[16px] items-center justify-center rounded px-1 font-mono-code text-[10px] font-semibold leading-none tabular-nums',
-                        allAttentionCount > 0
-                          ? 'bg-[var(--bg-attention-tint)] text-[var(--color-attention)]'
-                          : 'bg-[var(--bg-completed-tint)] text-[var(--color-completed)]',
-                      )}
-                    >
-                      {allAlertCount}
-                    </span>
-                  )}
-                </>
-              ) : (
-                <>
-                  <HostStatusDot state={activeHost?.connectionState ?? 'connected'} />
-                  <span className="max-w-[116px] truncate">{activeHostLabel}</span>
-                  {activeHostAlertCount > 0 && (
-                    <span
-                      className={clsx(
-                        'inline-flex h-4 min-w-[16px] items-center justify-center rounded px-1 font-mono-code text-[10px] font-semibold leading-none tabular-nums',
-                        activeHostAttentionCount > 0
-                          ? 'bg-[var(--bg-attention-tint)] text-[var(--color-attention)]'
-                          : 'bg-[var(--bg-completed-tint)] text-[var(--color-completed)]',
-                      )}
-                    >
-                      {activeHostAlertCount}
-                    </span>
-                  )}
-                </>
-              )}
-              <ChevronDown
-                className={clsx(
-                  'h-3.5 w-3.5 shrink-0 opacity-70 transition-transform duration-150',
-                  hostMenuOpen && 'rotate-180 opacity-100',
+                  >
+                    {onlineHostCount}/{totalHostCount}
+                  </span>
                 )}
-                strokeWidth={2}
-              />
-            </button>
-
-            <button
-              type="button"
-              data-add-host-btn="true"
-              onClick={onOpenHostManager}
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-transparent px-2 text-[12px] font-medium whitespace-nowrap text-[var(--text-muted)] transition-all duration-150 hover:border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] active:scale-[0.96]"
-              title={t('topbar.addServerTitle')}
-              aria-label={t('topbar.addServerTitle')}
-            >
-              <Plus className="h-3.5 w-3.5 shrink-0" strokeWidth={1.85} />
-              <span className="hidden lg:inline">{t('topbar.addServer')}</span>
-            </button>
-          </div>
+                {allAlertCount > 0 && (
+                  <span
+                    className={clsx(
+                      'inline-flex h-4 min-w-[16px] items-center justify-center rounded px-1 font-mono-code text-[10px] font-semibold leading-none tabular-nums',
+                      allAttentionCount > 0
+                        ? 'bg-[var(--bg-attention-tint)] text-[var(--color-attention)]'
+                        : 'bg-[var(--bg-completed-tint)] text-[var(--color-completed)]',
+                    )}
+                  >
+                    {allAlertCount}
+                  </span>
+                )}
+              </>
+            ) : (
+              <>
+                <HostStatusDot state={activeHost?.connectionState ?? 'connected'} />
+                <span className="max-w-[116px] truncate">{activeHostLabel}</span>
+                {activeHostAlertCount > 0 && (
+                  <span
+                    className={clsx(
+                      'inline-flex h-4 min-w-[16px] items-center justify-center rounded px-1 font-mono-code text-[10px] font-semibold leading-none tabular-nums',
+                      activeHostAttentionCount > 0
+                        ? 'bg-[var(--bg-attention-tint)] text-[var(--color-attention)]'
+                        : 'bg-[var(--bg-completed-tint)] text-[var(--color-completed)]',
+                    )}
+                  >
+                    {activeHostAlertCount}
+                  </span>
+                )}
+              </>
+            )}
+            <ChevronDown
+              className={clsx(
+                'h-3.5 w-3.5 shrink-0 opacity-70 transition-transform duration-150',
+                hostMenuOpen && 'rotate-180 opacity-100',
+              )}
+              strokeWidth={2}
+            />
+          </button>
         </div>
 
         {/* Center: Compact Overview KPI Status Strip (1-click jump from anywhere) */}
