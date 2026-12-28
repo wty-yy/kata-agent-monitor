@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,7 +22,7 @@ import { cleanSingleLineText } from './terminal-cleaner.js';
 export const ANTIGRAVITY_APP_SESSION_ID = '$antigravity-app';
 export const ANTIGRAVITY_APP_SESSION_NAME = 'antigravity-app';
 
-const DEFAULT_PROC_SCAN_CACHE_MS = 1500;
+const DEFAULT_PROC_SCAN_CACHE_MS = 5000;
 const DB_REOPEN_COOLDOWN_MS = 4000;
 const MAX_ANNOTATION_CACHE_ENTRIES = 512;
 const DEFAULT_MAX_TURNS = 40;
@@ -694,6 +695,126 @@ export class AntigravityAppMonitor {
     return state;
   }
 
+  /**
+   * Non-blocking async `/proc` scan for Antigravity App `language_server` processes and open
+   * `presence/<id>.lock` FDs, preventing main-thread event-loop stalls when scanning 1,000+ PIDs.
+   */
+  public async scanAppPresenceAsync(): Promise<AntigravityAppProcState> {
+    const now = this.nowFn();
+    if (this.procScanCache && now - this.procScanCache.at < this.procScanCacheMs) {
+      return this.procScanCache.state;
+    }
+
+    const empty: AntigravityAppProcState = {
+      isAppRunning: false,
+      procScanVerified: false,
+      languageServerPids: [],
+      openConversationIds: new Set<string>(),
+    };
+
+    if (this.procRoot === '/proc' && process.platform !== 'linux') {
+      this.procScanCache = { at: now, state: empty };
+      return empty;
+    }
+
+    let entries: string[];
+    try {
+      entries = await fsp.readdir(this.procRoot);
+    } catch {
+      this.procScanCache = { at: now, state: empty };
+      return empty;
+    }
+
+    const numericNames = entries.filter((name) => /^\d+$/.test(name));
+    const procScanVerified = numericNames.length > 0;
+
+    const presenceDirResolved = path.resolve(this.baseDir, 'presence');
+    let presenceDirReal: string | null = null;
+    try {
+      presenceDirReal = await fsp.realpath(presenceDirResolved);
+    } catch {
+      presenceDirReal = null;
+    }
+    const allowedPresencePrefixes = new Set<string>([presenceDirResolved + path.sep]);
+    if (presenceDirReal) {
+      allowedPresencePrefixes.add(presenceDirReal + path.sep);
+    }
+
+    const languageServerPids: number[] = [];
+    const openConversationIds = new Set<string>();
+    const CHUNK_SIZE = 64;
+
+    for (let offset = 0; offset < numericNames.length; offset += CHUNK_SIZE) {
+      const slice = numericNames.slice(offset, offset + CHUNK_SIZE);
+      const cmdRaws = await Promise.all(
+        slice.map(async (pidName) => {
+          try {
+            return await fsp.readFile(path.join(this.procRoot, pidName, 'cmdline'), 'utf8');
+          } catch {
+            return '';
+          }
+        })
+      );
+
+      for (let i = 0; i < slice.length; i++) {
+        const cmdRaw = cmdRaws[i];
+        if (!cmdRaw || !cmdRaw.includes('language_server') || !cmdRaw.includes('antigravity')) {
+          continue;
+        }
+        const args = cmdRaw.split('\0').filter(Boolean);
+        if (!isAntigravityAppLanguageServerArgs(args)) continue;
+
+        const pidName = slice[i];
+        const pid = Number.parseInt(pidName, 10);
+        if (!Number.isFinite(pid) || pid <= 0) continue;
+        languageServerPids.push(pid);
+
+        const fdDir = path.join(this.procRoot, pidName, 'fd');
+        let fdEntries: string[];
+        try {
+          fdEntries = await fsp.readdir(fdDir);
+        } catch {
+          continue;
+        }
+
+        const targets = await Promise.all(
+          fdEntries.map(async (fdName) => {
+            try {
+              return await fsp.readlink(path.join(fdDir, fdName));
+            } catch {
+              return '';
+            }
+          })
+        );
+
+        for (const target of targets) {
+          if (!target || target.endsWith(' (deleted)')) continue;
+          let lockFileName: string | null = null;
+          for (const prefix of allowedPresencePrefixes) {
+            if (target.startsWith(prefix)) {
+              lockFileName = target.slice(prefix.length);
+              break;
+            }
+          }
+          if (!lockFileName || lockFileName.includes('/') || lockFileName.includes('\\')) continue;
+          const m = lockFileName.match(PRESENCE_LOCK_FILE_RE);
+          if (m?.[1]) {
+            openConversationIds.add(m[1].toLowerCase());
+          }
+        }
+      }
+    }
+
+    const state: AntigravityAppProcState = {
+      isAppRunning: languageServerPids.length > 0,
+      procScanVerified,
+      languageServerPids,
+      openConversationIds,
+    };
+    this.procScanCache = { at: now, state };
+    return state;
+  }
+
   private queryFtsMetadataMap(db: Database.Database): Map<string, FtsMetaRow> {
     const map = new Map<string, FtsMetaRow>();
     try {
@@ -972,13 +1093,24 @@ export class AntigravityAppMonitor {
     const subagentMap = this.querySubagentCountsMap(db);
     const procState = this.scanAppPresence();
 
-    const sessions: AntigravityAppSession[] = [];
+    const filteredRows: AppSummaryRow[] = [];
     for (const row of rows) {
       const conversationId = row.conversation_id?.trim();
       if (!conversationId || !isSafeConversationId(conversationId)) continue;
       if (excludeLower && excludeLower.has(conversationId.toLowerCase())) continue;
       if (!this.hasLocalConversationArtifacts(conversationId)) continue;
+      filteredRows.push(row);
+    }
 
+    if (filteredRows.length === 0) return [];
+    this.agyEnricher.prefetchSummaries(
+      filteredRows.map((r) => r.conversation_id.trim()),
+      now
+    );
+
+    const sessions: AntigravityAppSession[] = [];
+    for (const row of filteredRows) {
+      const conversationId = row.conversation_id.trim();
       const fts = ftsMap.get(conversationId) ?? null;
       const subagents = subagentMap.get(conversationId) ?? {
         total: 0,
@@ -991,6 +1123,91 @@ export class AntigravityAppMonitor {
     }
 
     // Sort live/waiting/open-in-App sessions to the top, then by recency descending
+    sessions.sort((a, b) => {
+      const aLive = a.isRunning || a.waitingForUser ? 2 : a.isOpenInApp ? 1 : 0;
+      const bLive = b.isRunning || b.waitingForUser ? 2 : b.isOpenInApp ? 1 : 0;
+      if (bLive !== aLive) return bLive - aLive;
+      const aMod = a.lastModifiedMs ?? 0;
+      const bMod = b.lastModifiedMs ?? 0;
+      if (bMod !== aMod) return bMod - aMod;
+      return a.conversationId.localeCompare(b.conversationId);
+    });
+
+    return sessions;
+  }
+
+  /**
+   * Non-blocking async variant of `listSessions` for production polling: runs the `/proc`
+   * presence scan asynchronously, prefetches all summary rows in a single batch query, and
+   * yields periodically to keep `/api/health` and WebSocket frames responsive.
+   */
+  public async listSessionsAsync(
+    excludeConversationIds?: ReadonlySet<string>
+  ): Promise<AntigravityAppSession[]> {
+    const db = this.getReadonlyDb();
+    if (!db) return [];
+
+    const now = this.nowFn();
+    const excludeLower = normalizeExcludeSet(excludeConversationIds);
+
+    let rows: AppSummaryRow[];
+    try {
+      rows = db
+        .prepare(
+          `SELECT conversation_id, title, preview, status, not_fully_idle, step_count,
+                  last_modified_time, last_user_input_time, workspace_uris, project_id
+           FROM conversation_summaries
+           WHERE app_data_dir = 'antigravity'
+             AND parent_conversation_id = ''
+             AND nesting_depth = 0
+             AND killed = 0
+           ORDER BY last_modified_time DESC`
+        )
+        .all() as AppSummaryRow[];
+    } catch (err) {
+      this.handleDbQueryError(err);
+      return [];
+    }
+
+    if (rows.length === 0) return [];
+
+    const ftsMap = this.queryFtsMetadataMap(db);
+    const subagentMap = this.querySubagentCountsMap(db);
+    const procState = await this.scanAppPresenceAsync();
+
+    const filteredRows: AppSummaryRow[] = [];
+    for (const row of rows) {
+      const conversationId = row.conversation_id?.trim();
+      if (!conversationId || !isSafeConversationId(conversationId)) continue;
+      if (excludeLower && excludeLower.has(conversationId.toLowerCase())) continue;
+      if (!this.hasLocalConversationArtifacts(conversationId)) continue;
+      filteredRows.push(row);
+    }
+
+    if (filteredRows.length === 0) return [];
+    this.agyEnricher.prefetchSummaries(
+      filteredRows.map((r) => r.conversation_id.trim()),
+      now
+    );
+
+    const sessions: AntigravityAppSession[] = [];
+    for (let i = 0; i < filteredRows.length; i++) {
+      if (i > 0 && i % 8 === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      const row = filteredRows[i];
+      const conversationId = row.conversation_id.trim();
+      const fts = ftsMap.get(conversationId) ?? null;
+      const subagents = subagentMap.get(conversationId) ?? {
+        total: 0,
+        active: 0,
+        running: 0,
+        hasZeroTsRunning: false,
+        latestRunningModifiedMs: null,
+      };
+      sessions.push(this.buildSession(row, fts, subagents, procState, now));
+    }
+
     sessions.sort((a, b) => {
       const aLive = a.isRunning || a.waitingForUser ? 2 : a.isOpenInApp ? 1 : 0;
       const bLive = b.isRunning || b.waitingForUser ? 2 : b.isOpenInApp ? 1 : 0;

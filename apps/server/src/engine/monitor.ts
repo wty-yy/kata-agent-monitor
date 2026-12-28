@@ -88,6 +88,8 @@ import type {
 import {
   agyVariantToAgentKind,
   detectAgent,
+  detectAgentAsync,
+  invalidateAgentDetectionCache,
   resolvePaneAgyVariant,
 } from '../enrichment/agent-detector.js';
 import { AgyEnricher } from '../enrichment/agy-enricher.js';
@@ -124,6 +126,15 @@ import {
 } from './state-machine.js';
 
 const MAX_ARCHIVED_PERSISTENT_PER_SOURCE = 120;
+const LOCAL_KITTY_IDLE_POLL_MS = 3_000;
+const LOCAL_STANDALONE_EMPTY_POLL_MS = 6_000;
+const LOCAL_STANDALONE_ACTIVE_POLL_MS = 4_500;
+const LOCAL_ANTIGRAVITY_APP_IDLE_POLL_MS = 4_500;
+const LOCAL_ANTIGRAVITY_APP_ACTIVE_POLL_MS = 2_500;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
 
 const NON_TMUX_MOVE_TARGET_SESSIONS: ReadonlySet<string> = new Set([
   ANTIGRAVITY_APP_SESSION_NAME,
@@ -181,6 +192,10 @@ export interface StandaloneMonitorLike {
     exclude: StandaloneExcludeContext,
     agyEnricher?: AgyEnricher
   ): StandaloneAgentSession[] | Promise<StandaloneAgentSession[]>;
+  listAgentsAsync?(
+    exclude: StandaloneExcludeContext,
+    agyEnricher?: AgyEnricher
+  ): Promise<StandaloneAgentSession[]>;
   readTranscript(
     paneKey: string,
     paneId: string,
@@ -193,6 +208,7 @@ export interface StandaloneMonitorLike {
 export interface AntigravityAppMonitorLike {
   isAvailable(): boolean;
   listSessions(excludeConversationIds?: ReadonlySet<string>): AntigravityAppSession[];
+  listSessionsAsync?(excludeConversationIds?: ReadonlySet<string>): Promise<AntigravityAppSession[]>;
   getTranscript(
     conversationId: string,
     options?: AntigravityAppTranscriptOptions
@@ -303,6 +319,21 @@ export class MonitorEngine extends EventEmitter {
   private readonly suppressedAlertPanes = new Map<string, number>();
   private readonly pendingSwitchRefreshTimers = new Set<NodeJS.Timeout>();
   private readonly agySwitchTimings?: AgySwitchTimings;
+  private readonly throttleDefaultExternalScanners: boolean;
+  private cachedKittyScan: {
+    at: number;
+    windows: KittyRawWindow[];
+    managedPids: Set<number>;
+    activeSocketKittyPids: Set<number>;
+  } | null = null;
+  private cachedStandaloneScan: {
+    at: number;
+    sessions: StandaloneAgentSession[];
+  } | null = null;
+  private cachedAntigravityAppScan: {
+    at: number;
+    sessions: AntigravityAppSession[];
+  } | null = null;
 
   private settings: AppSettings;
   private snapshot: MonitorSnapshot;
@@ -315,6 +346,11 @@ export class MonitorEngine extends EventEmitter {
     const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'u';
     this.sshControlDir = path.join(os.tmpdir(), `am-ssh-${uid}`);
     const hasCustomLocalDriver = options.localDriver !== undefined;
+    this.throttleDefaultExternalScanners =
+      !hasCustomLocalDriver &&
+      options.kittyDriver === undefined &&
+      options.standaloneMonitor === undefined &&
+      options.antigravityAppMonitor === undefined;
     this.localDriver = options.localDriver ?? new LocalTmuxDriver();
     this.kittyDriver =
       options.kittyDriver !== undefined
@@ -531,12 +567,19 @@ export class MonitorEngine extends EventEmitter {
       const persistedMap = this.db.getAllPaneStates();
       const isInitialPoll = !cache.hydrated;
 
-      // Detect agent kind for every pane
-      const detectedList = rawPanes.map((raw) => ({
-        raw,
-        paneKey: makePaneKey(hostId, raw.paneId),
-        detection: detectAgent(raw, driver.isLocal),
-      }));
+      // Detect agent kind for every pane (async + staggered `/proc` cache on local host to avoid
+      // blocking the event loop across 70+ panes every 1.5s)
+      const detectedList = driver.isLocal
+        ? await mapWithConcurrency(rawPanes, 12, async (raw) => ({
+            raw,
+            paneKey: makePaneKey(hostId, raw.paneId),
+            detection: await detectAgentAsync(raw, true, { now }),
+          }))
+        : rawPanes.map((raw) => ({
+            raw,
+            paneKey: makePaneKey(hostId, raw.paneId),
+            detection: detectAgent(raw, false),
+          }));
 
       // Decide which panes to capture in background poll:
       // All agent panes, pinned panes, subscribed panes, and (on local host) panes with existing runtime activity
@@ -566,6 +609,28 @@ export class MonitorEngine extends EventEmitter {
           }
         } else {
           await mapWithConcurrency(captureTargets, 2, async (item) => {
+            try {
+              const cap = await driver.capturePane(item.raw.paneId, 160);
+              captureMap.set(item.paneKey, cap.plain);
+            } catch {
+              // Pane may have closed mid-poll
+            }
+          });
+        }
+      } else if (driver.isLocal && driver instanceof LocalTmuxDriver && captureTargets.length > 0) {
+        const batched = await driver.capturePanesBatch(
+          captureTargets.map((item) => item.raw.paneId),
+          160
+        );
+        if (batched) {
+          for (const item of captureTargets) {
+            const plain = batched.get(item.raw.paneId);
+            if (plain !== undefined) {
+              captureMap.set(item.paneKey, plain);
+            }
+          }
+        } else {
+          await mapWithConcurrency(captureTargets, 6, async (item) => {
             try {
               const cap = await driver.capturePane(item.raw.paneId, 160);
               captureMap.set(item.paneKey, cap.plain);
@@ -621,10 +686,26 @@ export class MonitorEngine extends EventEmitter {
             ])
           : [null, null];
 
+      if (driver.isLocal) {
+        const localAgyConvIds: string[] = [];
+        for (const { detection } of detectedList) {
+          if (isAgyAgentKind(detection.agentKind) && detection.conversationId) {
+            localAgyConvIds.push(detection.conversationId);
+          }
+        }
+        if (localAgyConvIds.length > 0) {
+          this.agyEnricher.prefetchSummaries(localAgyConvIds, now);
+        }
+      }
+
       const settledZoomWindowKeys = new Set<string>();
       const settledResizePaneKeys = new Set<string>();
 
-      for (const { raw, paneKey, detection } of detectedList) {
+      for (let i = 0; i < detectedList.length; i++) {
+        if (i > 0 && i % 16 === 0) {
+          await yieldToEventLoop();
+        }
+        const { raw, paneKey, detection } = detectedList[i];
         seenKeys.add(paneKey);
         rawSessionAttached.set(raw.sessionId, raw.sessionAttached);
         rawWindowActive.set(raw.windowId, raw.windowActive);
@@ -751,26 +832,71 @@ export class MonitorEngine extends EventEmitter {
       const activeSocketKittyPids = new Set<number>();
 
       if (driver.isLocal && this.kittyDriver) {
+        await yieldToEventLoop();
         try {
-          const monitoredSshTargets = new Set<string>();
-          for (const h of this.db.listRemoteHosts()) {
-            if (!h.enabled) continue;
-            if (h.sshHost?.trim()) monitoredSshTargets.add(h.sshHost.trim().toLowerCase());
-            if (h.name?.trim()) monitoredSshTargets.add(h.name.trim().toLowerCase());
-            if (h.id?.trim()) monitoredSshTargets.add(h.id.trim().toLowerCase());
-          }
-          const kittyWindows = await this.kittyDriver.listWindows({
-            tmuxPids,
-            monitoredSshTargets,
-          });
-          for (const pid of this.kittyDriver.getManagedPids()) {
-            if (pid > 0) managedKittyPids.add(pid);
-          }
-          for (const kpid of this.kittyDriver.getActiveSocketKittyPids()) {
-            if (kpid > 0) activeSocketKittyPids.add(kpid);
+          const hasActiveOrSubscribedKitty =
+            this.cachedKittyScan?.windows.some((kw) => {
+              const pk = makePaneKey(hostId, kw.paneId);
+              const rt = this.paneRuntime.get(pk);
+              return (
+                this.subscribedPanes.has(pk) ||
+                rt?.status === 'running' ||
+                rt?.status === 'needs_attention'
+              );
+            }) ?? false;
+          const kittyRefreshIntervalMs = hasActiveOrSubscribedKitty
+            ? 0
+            : LOCAL_KITTY_IDLE_POLL_MS;
+          const canReuseKittyScan =
+            this.throttleDefaultExternalScanners &&
+            !isInitialPoll &&
+            this.cachedKittyScan !== null &&
+            now - this.cachedKittyScan.at < kittyRefreshIntervalMs;
+
+          let kittyWindows: KittyRawWindow[];
+          if (canReuseKittyScan) {
+            kittyWindows = this.cachedKittyScan!.windows;
+            for (const pid of this.cachedKittyScan!.managedPids) {
+              if (pid > 0) managedKittyPids.add(pid);
+            }
+            for (const kpid of this.cachedKittyScan!.activeSocketKittyPids) {
+              if (kpid > 0) activeSocketKittyPids.add(kpid);
+            }
+          } else {
+            const monitoredSshTargets = new Set<string>();
+            for (const h of this.db.listRemoteHosts()) {
+              if (!h.enabled) continue;
+              if (h.sshHost?.trim()) monitoredSshTargets.add(h.sshHost.trim().toLowerCase());
+              if (h.name?.trim()) monitoredSshTargets.add(h.name.trim().toLowerCase());
+              if (h.id?.trim()) monitoredSshTargets.add(h.id.trim().toLowerCase());
+            }
+            kittyWindows = await this.kittyDriver.listWindows({
+              tmuxPids,
+              monitoredSshTargets,
+            });
+            const freshManagedPids = new Set<number>();
+            const freshActiveSocketPids = new Set<number>();
+            for (const pid of this.kittyDriver.getManagedPids()) {
+              if (pid > 0) {
+                managedKittyPids.add(pid);
+                freshManagedPids.add(pid);
+              }
+            }
+            for (const kpid of this.kittyDriver.getActiveSocketKittyPids()) {
+              if (kpid > 0) {
+                activeSocketKittyPids.add(kpid);
+                freshActiveSocketPids.add(kpid);
+              }
+            }
+            this.cachedKittyScan = {
+              at: now,
+              windows: kittyWindows,
+              managedPids: freshManagedPids,
+              activeSocketKittyPids: freshActiveSocketPids,
+            };
           }
 
-          const kittyEntries = kittyWindows.map((kw) => {
+          const kittyEntries = await mapWithConcurrency(kittyWindows, 8, async (kw) => {
             if (kw.kittyPid > 0) activeSocketKittyPids.add(kw.kittyPid);
             if (kw.pid > 0) managedKittyPids.add(kw.pid);
             if (kw.shellPid > 0) managedKittyPids.add(kw.shellPid);
@@ -801,7 +927,7 @@ export class MonitorEngine extends EventEmitter {
             };
 
             const paneKey = makePaneKey(hostId, kw.paneId);
-            const detection = detectAgent(raw, true);
+            const detection = await detectAgentAsync(raw, true, { now });
             if (detection.conversationId) {
               claimedConversationIds.add(detection.conversationId.toLowerCase());
             }
@@ -900,16 +1026,34 @@ export class MonitorEngine extends EventEmitter {
       if (driver.isLocal && this.feishuMonitor?.isAvailable()) {
         await this.feishuMonitor.refreshLocalBridgeState();
         const allFeishuSessions = this.feishuMonitor.listSessions({ includeAll: true });
+        const feishuConvList: string[] = [];
         for (const fsess of allFeishuSessions) {
           if (fsess.runningPid > 0) feishuPids.add(fsess.runningPid);
           if (fsess.conversationId) {
+            feishuConvList.push(fsess.conversationId);
             const lower = fsess.conversationId.toLowerCase();
             feishuConversationIds.add(lower);
             claimedConversationIds.add(lower);
           }
         }
+        if (feishuConvList.length > 0) {
+          this.agyEnricher.prefetchSummaries(feishuConvList, now);
+        }
 
-        const enrichedFeishu = allFeishuSessions.map((fsess) => {
+        const enrichedFeishu: Array<{
+          fsess: (typeof allFeishuSessions)[number];
+          paneKey: string;
+          agy: ReturnType<AgyEnricher['enrich']>;
+          persisted: PersistedPaneState | null;
+          isRunning: boolean;
+          waitingForUser: boolean;
+          sortTs: number;
+        }> = [];
+        for (let i = 0; i < allFeishuSessions.length; i++) {
+          if (i > 0 && i % 16 === 0) {
+            await yieldToEventLoop();
+          }
+          const fsess = allFeishuSessions[i];
           const paneKey = makePaneKey(hostId, fsess.paneId);
           const agy = fsess.conversationId ? this.agyEnricher.enrich(fsess.conversationId, now) : null;
           const persisted = persistedMap.get(paneKey) ?? null;
@@ -924,8 +1068,8 @@ export class MonitorEngine extends EventEmitter {
             isWaitingApproval: waitingForUser,
             now,
           });
-          return { fsess, paneKey, agy, persisted, isRunning, waitingForUser, sortTs };
-        });
+          enrichedFeishu.push({ fsess, paneKey, agy, persisted, isRunning, waitingForUser, sortTs });
+        }
 
         enrichedFeishu.sort((a, b) => {
           if (b.sortTs !== a.sortTs) return b.sortTs - a.sortTs;
@@ -1117,25 +1261,45 @@ export class MonitorEngine extends EventEmitter {
       const shouldScanRemoteStandalone = !driver.isLocal && driver instanceof SshTmuxDriver;
 
       if (shouldScanLocalStandalone || shouldScanRemoteStandalone) {
+        if (shouldScanLocalStandalone) {
+          await yieldToEventLoop();
+        }
         try {
-          const standaloneSessions = shouldScanLocalStandalone
-            ? await Promise.resolve(
-                this.standaloneMonitor!.listAgents(
-                  {
-                    tmuxPids,
-                    managedKittyPids,
-                    managedKittySocketPids: activeSocketKittyPids,
-                    feishuPids,
-                    feishuConversationIds,
-                    claimedConversationIds,
-                  },
-                  this.agyEnricher
-                )
-              )
-            : await (driver as SshTmuxDriver).listRemoteStandaloneAgents({
+          let standaloneSessions: StandaloneAgentSession[];
+          if (shouldScanLocalStandalone) {
+            const standalonePollIntervalMs =
+              this.cachedStandaloneScan && this.cachedStandaloneScan.sessions.length > 0
+                ? LOCAL_STANDALONE_ACTIVE_POLL_MS
+                : LOCAL_STANDALONE_EMPTY_POLL_MS;
+            const canReuseStandalone =
+              this.throttleDefaultExternalScanners &&
+              !isInitialPoll &&
+              this.cachedStandaloneScan !== null &&
+              now - this.cachedStandaloneScan.at < standalonePollIntervalMs;
+            if (canReuseStandalone) {
+              standaloneSessions = this.cachedStandaloneScan!.sessions;
+            } else {
+              const excludeCtx: StandaloneExcludeContext = {
                 tmuxPids,
+                managedKittyPids,
+                managedKittySocketPids: activeSocketKittyPids,
+                feishuPids,
+                feishuConversationIds,
                 claimedConversationIds,
-              });
+              };
+              standaloneSessions = this.standaloneMonitor!.listAgentsAsync
+                ? await this.standaloneMonitor!.listAgentsAsync(excludeCtx, this.agyEnricher)
+                : await Promise.resolve(
+                    this.standaloneMonitor!.listAgents(excludeCtx, this.agyEnricher)
+                  );
+              this.cachedStandaloneScan = { at: now, sessions: standaloneSessions };
+            }
+          } else {
+            standaloneSessions = await (driver as SshTmuxDriver).listRemoteStandaloneAgents({
+              tmuxPids,
+              claimedConversationIds,
+            });
+          }
 
           const groupedByApp = new Map<string, StandaloneAgentSession[]>();
           for (const sess of standaloneSessions) {
@@ -1285,8 +1449,32 @@ export class MonitorEngine extends EventEmitter {
       // strictly read-only, deduplicated against all claimed live conversations, grouped by project/workspace,
       // and evaluated through the unified persistent conversation archive lifecycle.
       if (driver.isLocal && this.antigravityAppMonitor?.isAvailable()) {
+        await yieldToEventLoop();
         try {
-          const appSessions = this.antigravityAppMonitor.listSessions(claimedConversationIds);
+          const hasActiveAppSession =
+            this.cachedAntigravityAppScan?.sessions.some(
+              (s) => s.isRunning || s.waitingForUser || s.isOpenInApp
+            ) ?? false;
+          const appPollIntervalMs = hasActiveAppSession
+            ? LOCAL_ANTIGRAVITY_APP_ACTIVE_POLL_MS
+            : LOCAL_ANTIGRAVITY_APP_IDLE_POLL_MS;
+          const canReuseAppScan =
+            this.throttleDefaultExternalScanners &&
+            !isInitialPoll &&
+            this.cachedAntigravityAppScan !== null &&
+            now - this.cachedAntigravityAppScan.at < appPollIntervalMs;
+
+          let appSessions: AntigravityAppSession[];
+          if (canReuseAppScan) {
+            appSessions = this.cachedAntigravityAppScan!.sessions.filter(
+              (s) => !claimedConversationIds.has(s.conversationId.toLowerCase())
+            );
+          } else {
+            appSessions = this.antigravityAppMonitor.listSessionsAsync
+              ? await this.antigravityAppMonitor.listSessionsAsync(claimedConversationIds)
+              : this.antigravityAppMonitor.listSessions(claimedConversationIds);
+            this.cachedAntigravityAppScan = { at: now, sessions: appSessions };
+          }
           const keptAppEntries: Array<{
             sess: AntigravityAppSession;
             paneKey: string;
@@ -3119,7 +3307,9 @@ export class MonitorEngine extends EventEmitter {
 
       didSwitch = true;
       this.suppressedAlertPanes.set(paneKey, Date.now() + 3500);
-      if (driver instanceof SshTmuxDriver) {
+      if (driver.isLocal) {
+        invalidateAgentDetectionCache(pane.pid);
+      } else if (driver instanceof SshTmuxDriver) {
         driver.invalidateRemoteAgyCache();
       }
 
@@ -3132,7 +3322,9 @@ export class MonitorEngine extends EventEmitter {
       if (refreshDelayMs > 0 && this.running) {
         const followUp = setTimeout(() => {
           this.pendingSwitchRefreshTimers.delete(followUp);
-          if (driver instanceof SshTmuxDriver) {
+          if (driver.isLocal) {
+            invalidateAgentDetectionCache(pane.pid);
+          } else if (driver instanceof SshTmuxDriver) {
             driver.invalidateRemoteAgyCache();
           }
           void this.pollHost(parsed.hostId);

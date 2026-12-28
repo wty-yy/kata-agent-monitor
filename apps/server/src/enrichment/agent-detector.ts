@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import {
   AGY_VARIANT_NAME_RE,
@@ -18,6 +19,36 @@ export interface AgentDetectionResult {
 export interface DetectAgentOptions {
   /** Override `/proc` root for unit tests. Defaults to `/proc`. */
   procRoot?: string;
+  /** Bypass the short-lived `/proc` process-tree cache. */
+  bypassCache?: boolean;
+  /** Clock override for tests. */
+  now?: number;
+}
+
+interface ProcTreeInfo {
+  cmdlines: string[];
+  agyArgvs: string[][];
+  presenceConvId: string | null;
+  envAgyVariant: string | null;
+  sawDefaultHomeAgy: boolean;
+}
+
+interface CachedProcTreeEntry {
+  key: string;
+  expiresAt: number;
+  info: ProcTreeInfo;
+}
+
+const PROC_TREE_CACHE_BASE_TTL_MS = 6000;
+const PROC_TREE_CACHE_MAX_ENTRIES = 512;
+const procTreeCache = new Map<number, CachedProcTreeEntry>();
+
+export function invalidateAgentDetectionCache(pid?: number): void {
+  if (typeof pid === 'number' && Number.isFinite(pid)) {
+    procTreeCache.delete(pid);
+    return;
+  }
+  procTreeCache.clear();
 }
 
 const UUID_CONVERSATION_REGEX =
@@ -296,13 +327,7 @@ function collectProcessTreeInfo(
   maxDepth = 4,
   maxProcs = 32,
   procRoot = '/proc'
-): {
-  cmdlines: string[];
-  agyArgvs: string[][];
-  presenceConvId: string | null;
-  envAgyVariant: string | null;
-  sawDefaultHomeAgy: boolean;
-} {
+): ProcTreeInfo {
   if (!Number.isFinite(rootPid) || rootPid <= 0) {
     return {
       cmdlines: [],
@@ -376,69 +401,162 @@ function collectProcessTreeInfo(
   return { cmdlines, agyArgvs, presenceConvId, envAgyVariant, sawDefaultHomeAgy };
 }
 
-function classifyFromText(combined: string): AgentKind {
-  // Check numbered agy variants (agy2, agy3, agy4...) before bare agy!
-  const numberedVariant = extractAgyVariantFromText(combined);
-  if (numberedVariant) {
-    return agyVariantToAgentKind(numberedVariant);
+async function readProcCmdlineArgsAsync(pid: number, procRoot = '/proc'): Promise<string[]> {
+  try {
+    const buf = await fsp.readFile(path.join(procRoot, String(pid), 'cmdline'));
+    if (buf.length === 0) return [];
+    return buf
+      .toString('utf8')
+      .split('\0')
+      .filter((tok) => tok.length > 0);
+  } catch {
+    return [];
   }
-  if (/(?:^|[\s/\\])agy(?:\b|[\s.=_-])|antigravity-cli|antigravity\b/i.test(combined)) {
-    return 'agy';
-  }
-  if (/(?:^|[\s/\\])claude(?:-code)?(?:\b|[\s.=_-])|@anthropic-ai\/claude-code/i.test(combined)) {
-    return 'claude';
-  }
-  if (/(?:^|[\s/\\])codex(?:\b|[\s.=_-])|@openai\/codex/i.test(combined)) {
-    return 'codex';
-  }
-  if (/(?:^|[\s/\\])opencode(?:\b|[\s.=_-])/i.test(combined)) {
-    return 'opencode';
-  }
-  if (/(?:^|[\s/\\])aider(?:\b|[\s.=_-])/i.test(combined)) {
-    return 'aider';
-  }
-  if (
-    /(?:^|[\s/\\])(?:goose|cline|roo-code|kimi-cli|qwen-code|gemini-cli|amp-cli)(?:\b|[\s.=_-])/i.test(
-      combined
-    )
-  ) {
-    return 'generic_agent';
-  }
-  return 'shell';
 }
 
-const REMOTE_OR_MUX_COMMANDS = new Set([
-  'ssh',
-  'slogin',
-  'mosh',
-  'mosh-client',
-  'telnet',
-  'tmux',
-]);
-
-function normalizeCommandBasename(rawCommand: string): string {
-  const firstToken = rawCommand.trim().split(/\s+/)[0] ?? '';
-  if (!firstToken) return '';
-  return path.basename(firstToken).replace(/^-+/, '').toLowerCase();
-}
-
-export function detectAgent(
-  pane: RawTmuxPane,
-  isLocal: boolean,
-  options?: DetectAgentOptions
-): AgentDetectionResult {
-  const normalizedCmd = normalizeCommandBasename(pane.currentCommand);
-  // Remote-transport / multiplexer clients (e.g. `ssh hongjun` attached to remote tmux whose
-  // title contains `agy`) must NEVER be misclassified as a local AI agent from their remote title,
-  // which otherwise causes remote tmux status-bar clock ticks to spam false "completed" alerts.
-  if (REMOTE_OR_MUX_COMMANDS.has(normalizedCmd)) {
+async function readProcAgyEnvironAsync(
+  pid: number,
+  procRoot = '/proc'
+): Promise<{ variant: string | null; hasHomeOrProfile: boolean; pathEnv: string | null }> {
+  try {
+    const raw = await fsp.readFile(path.join(procRoot, String(pid), 'environ'), 'utf8');
+    if (!raw) return { variant: null, hasHomeOrProfile: false, pathEnv: null };
+    let switchProfile: string | undefined;
+    let home: string | undefined;
+    let pathEnv: string | null = null;
+    for (const part of raw.split('\0')) {
+      if (!part) continue;
+      const eq = part.indexOf('=');
+      if (eq <= 0) continue;
+      const key = part.slice(0, eq);
+      if (key === 'SWITCH_AGY_PROFILE') {
+        switchProfile = part.slice(eq + 1);
+      } else if (key === 'HOME') {
+        home = part.slice(eq + 1);
+      } else if (key === 'PATH') {
+        pathEnv = part.slice(eq + 1);
+      }
+    }
     return {
-      isAgent: false,
-      agentKind: 'shell',
-      conversationId: null,
+      variant: detectAgyVariantFromEnv({ SWITCH_AGY_PROFILE: switchProfile, HOME: home }),
+      hasHomeOrProfile: Boolean(home !== undefined || switchProfile !== undefined),
+      pathEnv,
+    };
+  } catch {
+    return { variant: null, hasHomeOrProfile: false, pathEnv: null };
+  }
+}
+
+async function readProcChildrenAsync(pid: number, procRoot = '/proc'): Promise<number[]> {
+  const children: number[] = [];
+  try {
+    const taskDir = path.join(procRoot, String(pid), 'task');
+    const tasks = await fsp.readdir(taskDir);
+    await Promise.all(
+      tasks.map(async (tid) => {
+        try {
+          const raw = (await fsp.readFile(path.join(taskDir, tid, 'children'), 'utf8')).trim();
+          if (!raw) return;
+          for (const token of raw.split(/\s+/)) {
+            const childPid = Number.parseInt(token, 10);
+            if (Number.isFinite(childPid) && childPid > 0) {
+              children.push(childPid);
+            }
+          }
+        } catch {
+          // Ignore vanished thread
+        }
+      })
+    );
+  } catch {
+    // Ignore inaccessible / vanished process
+  }
+  return children;
+}
+
+async function collectProcessTreeInfoAsync(
+  rootPid: number,
+  maxDepth = 4,
+  maxProcs = 32,
+  procRoot = '/proc'
+): Promise<ProcTreeInfo> {
+  if (!Number.isFinite(rootPid) || rootPid <= 0) {
+    return {
+      cmdlines: [],
+      agyArgvs: [],
+      presenceConvId: null,
+      envAgyVariant: null,
+      sawDefaultHomeAgy: false,
     };
   }
+  const cmdlines: string[] = [];
+  const agyArgvs: string[][] = [];
+  let presenceConvId: string | null = null;
+  let envAgyVariant: string | null = null;
+  let sawDefaultHomeAgy = false;
+  const visited = new Set<number>();
+  const queue: Array<{ pid: number; depth: number }> = [{ pid: rootPid, depth: 0 }];
 
+  while (queue.length > 0 && visited.size < maxProcs) {
+    const current = queue.shift()!;
+    if (visited.has(current.pid)) continue;
+    visited.add(current.pid);
+
+    const args = await readProcCmdlineArgsAsync(current.pid, procRoot);
+    const cmd = args.join(' ').trim();
+    if (cmd) cmdlines.push(cmd);
+
+    let hasPresenceLock = false;
+    try {
+      const fdDir = path.join(procRoot, String(current.pid), 'fd');
+      const fds = await fsp.readdir(fdDir);
+      for (const fd of fds) {
+        try {
+          const target = await fsp.readlink(path.join(fdDir, fd));
+          const m = target.match(PRESENCE_LOCK_REGEX);
+          if (m) {
+            hasPresenceLock = true;
+            if (!presenceConvId) {
+              presenceConvId = m[1].toLowerCase();
+            }
+            break;
+          }
+        } catch {
+          // Ignore closed/inaccessible fd
+        }
+      }
+    } catch {
+      // Ignore inaccessible /proc/<pid>/fd
+    }
+
+    if (hasPresenceLock || isAgyProcessArgv(args)) {
+      if (args.length > 0) agyArgvs.push(args);
+      if (!envAgyVariant) {
+        const envInfo = await readProcAgyEnvironAsync(current.pid, procRoot);
+        if (envInfo.variant && envInfo.variant !== 'agy') {
+          envAgyVariant = envInfo.variant;
+        } else if (envInfo.variant === 'agy' || envInfo.hasHomeOrProfile) {
+          sawDefaultHomeAgy = true;
+        }
+      }
+    }
+
+    if (current.depth < maxDepth) {
+      for (const childPid of await readProcChildrenAsync(current.pid, procRoot)) {
+        if (!visited.has(childPid)) {
+          queue.push({ pid: childPid, depth: current.depth + 1 });
+        }
+      }
+    }
+  }
+
+  return { cmdlines, agyArgvs, presenceConvId, envAgyVariant, sawDefaultHomeAgy };
+}
+
+function finalizeDetectionFromProcInfo(
+  pane: RawTmuxPane,
+  procInfo: ProcTreeInfo | null
+): AgentDetectionResult {
   const sources: string[] = [pane.currentCommand, pane.paneTitle];
   let fallbackConvId = extractConversationId(pane.paneTitle);
   let conversationId: string | null = null;
@@ -447,8 +565,7 @@ export function detectAgent(
   let agyArgvs: string[][] = [];
   let cmdlines: string[] = [];
 
-  if (isLocal && pane.pid > 0) {
-    const procInfo = collectProcessTreeInfo(pane.pid, 4, 32, options?.procRoot ?? '/proc');
+  if (procInfo) {
     cmdlines = procInfo.cmdlines;
     agyArgvs = procInfo.agyArgvs;
     envAgyVariant = procInfo.envAgyVariant;
@@ -526,4 +643,154 @@ export function detectAgent(
     result.agyVariant = resolvedAgyVariant;
   }
   return result;
+}
+
+function makeProcCacheKey(pane: RawTmuxPane): string {
+  return `${pane.pid}\0${pane.currentCommand}\0${pane.paneTitle}`;
+}
+
+function getCachedProcTreeInfo(pane: RawTmuxPane, now: number): ProcTreeInfo | null {
+  const entry = procTreeCache.get(pane.pid);
+  if (!entry) return null;
+  if (entry.key !== makeProcCacheKey(pane) || now >= entry.expiresAt) {
+    return null;
+  }
+  return entry.info;
+}
+
+function setCachedProcTreeInfo(pane: RawTmuxPane, info: ProcTreeInfo, now: number): void {
+  if (procTreeCache.size >= PROC_TREE_CACHE_MAX_ENTRIES) {
+    for (const [pid, entry] of procTreeCache.entries()) {
+      if (now >= entry.expiresAt) procTreeCache.delete(pid);
+    }
+    if (procTreeCache.size >= PROC_TREE_CACHE_MAX_ENTRIES) {
+      procTreeCache.clear();
+    }
+  }
+  // Stagger TTL across 4 buckets (6s..9s) so 70+ local panes don't expire together on one tick
+  const ttlMs = PROC_TREE_CACHE_BASE_TTL_MS + (Math.abs(pane.pid) % 4) * 1000;
+  procTreeCache.set(pane.pid, {
+    key: makeProcCacheKey(pane),
+    expiresAt: now + ttlMs,
+    info,
+  });
+}
+
+function classifyFromText(combined: string): AgentKind {
+  // Check numbered agy variants (agy2, agy3, agy4...) before bare agy!
+  const numberedVariant = extractAgyVariantFromText(combined);
+  if (numberedVariant) {
+    return agyVariantToAgentKind(numberedVariant);
+  }
+  if (/(?:^|[\s/\\])agy(?:\b|[\s.=_-])|antigravity-cli|antigravity\b/i.test(combined)) {
+    return 'agy';
+  }
+  if (/(?:^|[\s/\\])claude(?:-code)?(?:\b|[\s.=_-])|@anthropic-ai\/claude-code/i.test(combined)) {
+    return 'claude';
+  }
+  if (/(?:^|[\s/\\])codex(?:\b|[\s.=_-])|@openai\/codex/i.test(combined)) {
+    return 'codex';
+  }
+  if (/(?:^|[\s/\\])opencode(?:\b|[\s.=_-])/i.test(combined)) {
+    return 'opencode';
+  }
+  if (/(?:^|[\s/\\])aider(?:\b|[\s.=_-])/i.test(combined)) {
+    return 'aider';
+  }
+  if (
+    /(?:^|[\s/\\])(?:goose|cline|roo-code|kimi-cli|qwen-code|gemini-cli|amp-cli)(?:\b|[\s.=_-])/i.test(
+      combined
+    )
+  ) {
+    return 'generic_agent';
+  }
+  return 'shell';
+}
+
+const REMOTE_OR_MUX_COMMANDS = new Set([
+  'ssh',
+  'slogin',
+  'mosh',
+  'mosh-client',
+  'telnet',
+  'tmux',
+]);
+
+function normalizeCommandBasename(rawCommand: string): string {
+  const firstToken = rawCommand.trim().split(/\s+/)[0] ?? '';
+  if (!firstToken) return '';
+  return path.basename(firstToken).replace(/^-+/, '').toLowerCase();
+}
+
+export function detectAgent(
+  pane: RawTmuxPane,
+  isLocal: boolean,
+  options?: DetectAgentOptions
+): AgentDetectionResult {
+  const normalizedCmd = normalizeCommandBasename(pane.currentCommand);
+  // Remote-transport / multiplexer clients (e.g. `ssh hongjun` attached to remote tmux whose
+  // title contains `agy`) must NEVER be misclassified as a local AI agent from their remote title,
+  // which otherwise causes remote tmux status-bar clock ticks to spam false "completed" alerts.
+  if (REMOTE_OR_MUX_COMMANDS.has(normalizedCmd)) {
+    return {
+      isAgent: false,
+      agentKind: 'shell',
+      conversationId: null,
+    };
+  }
+
+  let procInfo: ProcTreeInfo | null = null;
+  if (isLocal && pane.pid > 0) {
+    const useCache = !options?.procRoot && !options?.bypassCache;
+    const now = options?.now ?? Date.now();
+    if (useCache) {
+      procInfo = getCachedProcTreeInfo(pane, now);
+    }
+    if (!procInfo) {
+      procInfo = collectProcessTreeInfo(pane.pid, 4, 32, options?.procRoot ?? '/proc');
+      if (useCache) {
+        setCachedProcTreeInfo(pane, procInfo, now);
+      }
+    }
+  }
+
+  return finalizeDetectionFromProcInfo(pane, procInfo);
+}
+
+/**
+ * Non-blocking async variant of `detectAgent` for production local polling: uses cached
+ * `/proc` tree info on steady-state ticks (keyed by `pid + currentCommand + paneTitle`,
+ * staggered 6–9s TTL) and `fs.promises` on cache misses so `/proc` traversal never blocks
+ * the Node event loop.
+ */
+export async function detectAgentAsync(
+  pane: RawTmuxPane,
+  isLocal: boolean,
+  options?: DetectAgentOptions
+): Promise<AgentDetectionResult> {
+  const normalizedCmd = normalizeCommandBasename(pane.currentCommand);
+  if (REMOTE_OR_MUX_COMMANDS.has(normalizedCmd)) {
+    return {
+      isAgent: false,
+      agentKind: 'shell',
+      conversationId: null,
+    };
+  }
+
+  let procInfo: ProcTreeInfo | null = null;
+  if (isLocal && pane.pid > 0) {
+    const useCache = !options?.procRoot && !options?.bypassCache;
+    const now = options?.now ?? Date.now();
+    if (useCache) {
+      procInfo = getCachedProcTreeInfo(pane, now);
+    }
+    if (!procInfo) {
+      procInfo = await collectProcessTreeInfoAsync(pane.pid, 4, 32, options?.procRoot ?? '/proc');
+      if (useCache) {
+        setCachedProcTreeInfo(pane, procInfo, now);
+      }
+    }
+  }
+
+  return finalizeDetectionFromProcInfo(pane, procInfo);
 }

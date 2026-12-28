@@ -1058,24 +1058,100 @@ interface BoardPostEntry {
   text?: string;
 }
 
-function parseBoardSummary(boardPath: string): {
+interface BoardSummaryResult {
   postCount: number;
   boardMtimeMs: number | null;
   concludedByCoordinator: boolean;
-} {
-  if (!fs.existsSync(boardPath)) {
+}
+
+interface CachedBoardSummary {
+  mtimeMs: number;
+  size: number;
+  value: BoardSummaryResult;
+}
+
+interface CachedSwarmMeta {
+  membersMtimeMs: number;
+  membersSize: number;
+  planMtimeMs: number;
+  planSize: number;
+  title: string;
+  totalWorkers: number;
+  liveWorkers: number;
+  liveNonMonitorWorkers: number;
+  killedNonMonitorWorkers: number;
+  workingByWakeModeNonMonitorWorkers: number;
+  liveWorkerRefs: Array<{ isMonitor: boolean; workerCid: string }>;
+}
+
+const BOARD_TAIL_BYTES = 128 * 1024;
+const BATCH_SUMMARY_TTL_MS = 2500;
+const BATCH_SUMMARY_CHUNK_SIZE = 200;
+
+function countNonEmptyLinesInFile(filePath: string): number {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    let count = 0;
+    let lineHasNonWhitespace = false;
+    let offset = 0;
+    while (true) {
+      const n = fs.readSync(fd, chunk, 0, chunk.length, offset);
+      if (n <= 0) break;
+      offset += n;
+      for (let i = 0; i < n; i++) {
+        const b = chunk[i];
+        if (b === 0x0a) {
+          if (lineHasNonWhitespace) count++;
+          lineHasNonWhitespace = false;
+        } else if (b !== 0x20 && b !== 0x09 && b !== 0x0d) {
+          lineHasNonWhitespace = true;
+        }
+      }
+    }
+    if (lineHasNonWhitespace) count++;
+    return count;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function parseBoardSummary(
+  boardPath: string,
+  cache?: Map<string, CachedBoardSummary>
+): BoardSummaryResult {
+  let bStat: fs.Stats;
+  try {
+    bStat = fs.statSync(boardPath);
+  } catch {
+    cache?.delete(boardPath);
     return { postCount: 0, boardMtimeMs: null, concludedByCoordinator: false };
   }
 
+  const cached = cache?.get(boardPath);
+  if (cached && cached.mtimeMs === bStat.mtimeMs && cached.size === bStat.size) {
+    return cached.value;
+  }
+
   try {
-    const bStat = fs.statSync(boardPath);
     const boardMtimeMs = Math.round(bStat.mtimeMs);
-    const content = fs.readFileSync(boardPath, 'utf8');
-    const nonEmptyLines = content.split('\n').filter((l) => l.trim().length > 0);
-    const postCount = nonEmptyLines.length;
+    let postCount: number;
+    let recentLines: string[];
+
+    if (bStat.size <= BOARD_TAIL_BYTES) {
+      const content = fs.readFileSync(boardPath, 'utf8');
+      const nonEmptyLines = content.split('\n').filter((l) => l.trim().length > 0);
+      postCount = nonEmptyLines.length;
+      recentLines = nonEmptyLines.slice(-32);
+    } else {
+      postCount = countNonEmptyLinesInFile(boardPath);
+      const tailContent = readTailUtf8(boardPath, BOARD_TAIL_BYTES);
+      const tailNonEmpty = tailContent.split('\n').filter((l) => l.trim().length > 0);
+      recentLines = tailNonEmpty.slice(-32);
+    }
 
     const recentPosts: BoardPostEntry[] = [];
-    for (const line of nonEmptyLines.slice(-32)) {
+    for (const line of recentLines) {
       try {
         const parsed = JSON.parse(line) as BoardPostEntry;
         if (parsed && typeof parsed === 'object') {
@@ -1108,7 +1184,12 @@ function parseBoardSummary(boardPath: string): {
       }
     }
 
-    return { postCount, boardMtimeMs, concludedByCoordinator };
+    const value: BoardSummaryResult = { postCount, boardMtimeMs, concludedByCoordinator };
+    if (cache) {
+      if (cache.size > 256) cache.clear();
+      cache.set(boardPath, { mtimeMs: bStat.mtimeMs, size: bStat.size, value });
+    }
+    return value;
   } catch {
     return { postCount: 0, boardMtimeMs: null, concludedByCoordinator: false };
   }
@@ -1116,111 +1197,161 @@ function parseBoardSummary(boardPath: string): {
 
 function readSwarmInfo(
   brainConvDir: string,
-  lookupSummary: (conversationId: string) => SummaryRow | null
+  lookupSummary: (conversationId: string) => SummaryRow | null,
+  swarmMetaCache?: Map<string, CachedSwarmMeta>,
+  boardSummaryCache?: Map<string, CachedBoardSummary>
 ): SwarmSnapshotInfo | null {
   const swarmDir = path.join(brainConvDir, '.system_generated', 'swarm');
   const membersPath = path.join(swarmDir, 'members.json');
-  if (!fs.existsSync(membersPath)) return null;
+  let membersStat: fs.Stats;
+  try {
+    membersStat = fs.statSync(membersPath);
+  } catch {
+    swarmMetaCache?.delete(swarmDir);
+    return null;
+  }
+
+  const planPath = path.join(swarmDir, 'plan.json');
+  let planMtimeMs = -1;
+  let planSize = -1;
+  try {
+    const planStat = fs.statSync(planPath);
+    planMtimeMs = planStat.mtimeMs;
+    planSize = planStat.size;
+  } catch {
+    // No plan.json
+  }
 
   try {
-    const membersRaw = JSON.parse(fs.readFileSync(membersPath, 'utf8')) as {
-      title?: string;
-      members?: Record<
-        string,
-        {
-          conversation_id?: string;
-          role?: string;
-          killed?: boolean;
-          phase?: string;
-          desired_state?: string;
-          wake_mode?: string;
-        }
-      >;
-    };
+    let meta = swarmMetaCache?.get(swarmDir);
+    if (
+      !meta ||
+      meta.membersMtimeMs !== membersStat.mtimeMs ||
+      meta.membersSize !== membersStat.size ||
+      meta.planMtimeMs !== planMtimeMs ||
+      meta.planSize !== planSize
+    ) {
+      const membersRaw = JSON.parse(fs.readFileSync(membersPath, 'utf8')) as {
+        title?: string;
+        members?: Record<
+          string,
+          {
+            conversation_id?: string;
+            role?: string;
+            killed?: boolean;
+            phase?: string;
+            desired_state?: string;
+            wake_mode?: string;
+          }
+        >;
+      };
 
-    let title = typeof membersRaw.title === 'string' ? membersRaw.title.trim() : '';
-    const planPath = path.join(swarmDir, 'plan.json');
-    if (fs.existsSync(planPath)) {
-      try {
-        const plan = JSON.parse(fs.readFileSync(planPath, 'utf8')) as {
-          goal?: { title?: string };
-        };
-        if (plan.goal?.title?.trim()) {
-          title = plan.goal.title.trim();
+      let title = typeof membersRaw.title === 'string' ? membersRaw.title.trim() : '';
+      if (planMtimeMs >= 0) {
+        try {
+          const plan = JSON.parse(fs.readFileSync(planPath, 'utf8')) as {
+            goal?: { title?: string };
+          };
+          if (plan.goal?.title?.trim()) {
+            title = plan.goal.title.trim();
+          }
+        } catch {
+          // Ignore malformed plan.json
         }
-      } catch {
-        // Ignore malformed plan.json
+      }
+
+      let totalWorkers = 0;
+      let liveWorkers = 0;
+      let liveNonMonitorWorkers = 0;
+      let killedNonMonitorWorkers = 0;
+      let workingByWakeModeNonMonitorWorkers = 0;
+      const liveWorkerRefs: Array<{ isMonitor: boolean; workerCid: string }> = [];
+
+      for (const [memberName, m] of Object.entries(membersRaw.members ?? {})) {
+        if (m.role === 'coordinator' || memberName === 'coordinator') continue;
+        totalWorkers++;
+        const isMonitor = memberName === 'monitor';
+        const isLive = !m.killed && String(m.phase ?? '').toUpperCase() !== 'KILLED';
+        if (!isLive) {
+          if (!isMonitor) killedNonMonitorWorkers++;
+          continue;
+        }
+
+        liveWorkers++;
+        if (!isMonitor) {
+          liveNonMonitorWorkers++;
+          if (String(m.wake_mode ?? '').trim().toLowerCase() === 'working') {
+            workingByWakeModeNonMonitorWorkers++;
+          }
+        }
+
+        const workerCid = typeof m.conversation_id === 'string' ? m.conversation_id.trim() : '';
+        if (workerCid) {
+          liveWorkerRefs.push({ isMonitor, workerCid });
+        }
+      }
+
+      meta = {
+        membersMtimeMs: membersStat.mtimeMs,
+        membersSize: membersStat.size,
+        planMtimeMs,
+        planSize,
+        title: title || 'Swarm',
+        totalWorkers,
+        liveWorkers,
+        liveNonMonitorWorkers,
+        killedNonMonitorWorkers,
+        workingByWakeModeNonMonitorWorkers,
+        liveWorkerRefs,
+      };
+      if (swarmMetaCache) {
+        if (swarmMetaCache.size > 256) swarmMetaCache.clear();
+        swarmMetaCache.set(swarmDir, meta);
       }
     }
 
-    let totalWorkers = 0;
-    let liveWorkers = 0;
-    let liveNonMonitorWorkers = 0;
-    let killedNonMonitorWorkers = 0;
     let workingWorkers = 0;
     let workingNonMonitorWorkers = 0;
-    let workingByWakeModeNonMonitorWorkers = 0;
     let latestNonMonitorWorkerModifiedMs: number | null = null;
     let dbCheckedNonMonitorWorkers = 0;
 
-    for (const [memberName, m] of Object.entries(membersRaw.members ?? {})) {
-      if (m.role === 'coordinator' || memberName === 'coordinator') continue;
-      totalWorkers++;
-      const isMonitor = memberName === 'monitor';
-      const isLive = !m.killed && String(m.phase ?? '').toUpperCase() !== 'KILLED';
-      if (!isLive) {
-        if (!isMonitor) killedNonMonitorWorkers++;
-        continue;
-      }
-
-      liveWorkers++;
+    for (const { isMonitor, workerCid } of meta.liveWorkerRefs) {
+      const workerSummary = lookupSummary(workerCid);
+      if (!workerSummary) continue;
       if (!isMonitor) {
-        liveNonMonitorWorkers++;
-        if (String(m.wake_mode ?? '').trim().toLowerCase() === 'working') {
-          workingByWakeModeNonMonitorWorkers++;
+        dbCheckedNonMonitorWorkers++;
+        const workerModMs = parseAgyTimestamp(workerSummary.last_modified_time);
+        if (
+          workerModMs !== null &&
+          (latestNonMonitorWorkerModifiedMs === null ||
+            workerModMs > latestNonMonitorWorkerModifiedMs)
+        ) {
+          latestNonMonitorWorkerModifiedMs = workerModMs;
         }
       }
-
-      const workerCid = typeof m.conversation_id === 'string' ? m.conversation_id.trim() : '';
-      if (workerCid) {
-        const workerSummary = lookupSummary(workerCid);
-        if (workerSummary) {
-          if (!isMonitor) {
-            dbCheckedNonMonitorWorkers++;
-            const workerModMs = parseAgyTimestamp(workerSummary.last_modified_time);
-            if (
-              workerModMs !== null &&
-              (latestNonMonitorWorkerModifiedMs === null ||
-                workerModMs > latestNonMonitorWorkerModifiedMs)
-            ) {
-              latestNonMonitorWorkerModifiedMs = workerModMs;
-            }
-          }
-          const isWorking =
-            workerSummary.status === 'CASCADE_RUN_STATUS_RUNNING' ||
-            Boolean(workerSummary.not_fully_idle);
-          if (isWorking) {
-            workingWorkers++;
-            if (!isMonitor) {
-              workingNonMonitorWorkers++;
-            }
-          }
+      const isWorking =
+        workerSummary.status === 'CASCADE_RUN_STATUS_RUNNING' ||
+        Boolean(workerSummary.not_fully_idle);
+      if (isWorking) {
+        workingWorkers++;
+        if (!isMonitor) {
+          workingNonMonitorWorkers++;
         }
       }
     }
 
     const boardPath = path.join(swarmDir, 'board.jsonl');
-    const board = parseBoardSummary(boardPath);
+    const board = parseBoardSummary(boardPath, boardSummaryCache);
 
     return {
-      title: title || 'Swarm',
-      liveWorkers,
-      liveNonMonitorWorkers,
-      killedNonMonitorWorkers,
-      totalWorkers,
+      title: meta.title,
+      liveWorkers: meta.liveWorkers,
+      liveNonMonitorWorkers: meta.liveNonMonitorWorkers,
+      killedNonMonitorWorkers: meta.killedNonMonitorWorkers,
+      totalWorkers: meta.totalWorkers,
       workingWorkers,
       workingNonMonitorWorkers,
-      workingByWakeModeNonMonitorWorkers,
+      workingByWakeModeNonMonitorWorkers: meta.workingByWakeModeNonMonitorWorkers,
       latestNonMonitorWorkerModifiedMs,
       dbCheckedNonMonitorWorkers,
       postCount: board.postCount,
@@ -1259,14 +1390,68 @@ export function discoverProfileDbPaths(primaryBaseDir: string): string[] {
   return paths;
 }
 
+function scoreSummaryCandidate(
+  bestRow: SummaryRow | null,
+  bestModifiedMs: number,
+  bestScore: number,
+  row: SummaryRow
+): { row: SummaryRow; modifiedMs: number; score: number } {
+  const modMs = parseAgyTimestamp(row.last_modified_time) ?? 0;
+  const activeBoost =
+    row.status === 'CASCADE_RUN_STATUS_RUNNING'
+      ? 3
+      : row.not_fully_idle
+        ? 2
+        : row.status
+          ? 1
+          : 0;
+
+  // Freshly spawned running workers in primary DB can have last_modified_time='0001-01-01' (modMs=0)
+  // while another profile DB holds an older stale IDLE row (modMs>0). Never let a stale IDLE row
+  // overwrite a live RUNNING zero-timestamp row!
+  const rowIsLiveZeroTs = row.status === 'CASCADE_RUN_STATUS_RUNNING' && modMs === 0;
+  const bestIsLiveZeroTs =
+    bestRow !== null &&
+    bestRow.status === 'CASCADE_RUN_STATUS_RUNNING' &&
+    bestModifiedMs === 0;
+
+  const sameStepPreferRicher =
+    bestRow !== null &&
+    row.step_count === bestRow.step_count &&
+    activeBoost > bestScore &&
+    Math.abs(modMs - bestModifiedMs) <= 5000;
+
+  const shouldTakeRow =
+    !bestRow ||
+    (rowIsLiveZeroTs &&
+      !bestIsLiveZeroTs &&
+      (bestRow.status !== 'CASCADE_RUN_STATUS_RUNNING' || row.step_count >= bestRow.step_count)) ||
+    (!bestIsLiveZeroTs &&
+      (modMs > bestModifiedMs + 2000 ||
+        (Math.abs(modMs - bestModifiedMs) <= 2000 && activeBoost > bestScore) ||
+        sameStepPreferRicher)) ||
+    (bestIsLiveZeroTs &&
+      row.status === 'CASCADE_RUN_STATUS_RUNNING' &&
+      (modMs > 0 || row.step_count > bestRow.step_count));
+
+  if (shouldTakeRow) {
+    return { row, modifiedMs: modMs, score: activeBoost };
+  }
+  return { row: bestRow!, modifiedMs: bestModifiedMs, score: bestScore };
+}
+
 export class AgyEnricher {
   private readonly baseDir: string;
   private readonly dbs = new Map<string, Database.Database>();
+  private readonly summaryStmtCache = new WeakMap<Database.Database, Database.Statement>();
   private readonly lastOpenAttemptAt = new Map<string, number>();
   private profileDbPaths: string[] = [];
   private lastProfileScanAt = 0;
   private readonly transcriptCache = new Map<string, CachedTranscript>();
   private readonly summaryCache = new Map<string, SummaryRow>();
+  private readonly swarmMetaCache = new Map<string, CachedSwarmMeta>();
+  private readonly boardSummaryCache = new Map<string, CachedBoardSummary>();
+  private batchSummaryCache: { at: number; map: Map<string, SummaryRow | null> } | null = null;
 
   constructor(baseDir: string = path.join(os.homedir(), '.gemini', 'antigravity-cli')) {
     this.baseDir = baseDir;
@@ -1306,7 +1491,138 @@ export class AgyEnricher {
     }
   }
 
-  private querySummary(conversationId: string): SummaryRow | null {
+  private getSingleSummaryStmt(db: Database.Database): Database.Statement {
+    let stmt = this.summaryStmtCache.get(db);
+    if (!stmt) {
+      stmt = db.prepare(
+        `SELECT conversation_id, title, preview, status, not_fully_idle, step_count, last_modified_time, last_user_input_time
+         FROM conversation_summaries
+         WHERE conversation_id = ?`
+      );
+      this.summaryStmtCache.set(db, stmt);
+    }
+    return stmt;
+  }
+
+  /**
+   * Prefetches `conversation_summaries` for a batch of conversation IDs across all discovered
+   * profile DBs using one `WHERE conversation_id IN (...)` query per DB instead of N × DB
+   * individual statements, cutting synchronous SQLite time from ~30ms to <1ms per poll.
+   */
+  public prefetchSummaries(conversationIds: Iterable<string>, now: number = Date.now()): void {
+    const uniqueIds: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of conversationIds) {
+      if (!raw) continue;
+      if (seen.has(raw)) continue;
+      seen.add(raw);
+      uniqueIds.push(raw);
+    }
+    // Include any known live Swarm worker conversation IDs so `readSwarmInfo` also hits O(1) batch cache
+    for (const meta of this.swarmMetaCache.values()) {
+      for (const ref of meta.liveWorkerRefs) {
+        if (ref.workerCid && !seen.has(ref.workerCid)) {
+          seen.add(ref.workerCid);
+          uniqueIds.push(ref.workerCid);
+        }
+      }
+    }
+
+    if (uniqueIds.length === 0) {
+      this.batchSummaryCache = { at: now, map: new Map() };
+      return;
+    }
+
+    const bestById = new Map<string, { row: SummaryRow; modifiedMs: number; score: number }>();
+    let hadReadError = false;
+
+    for (const dbPath of this.getDbPaths()) {
+      const db = this.getReadonlyDb(dbPath);
+      if (!db) {
+        if (fs.existsSync(dbPath)) hadReadError = true;
+        continue;
+      }
+      try {
+        for (let offset = 0; offset < uniqueIds.length; offset += BATCH_SUMMARY_CHUNK_SIZE) {
+          const chunk = uniqueIds.slice(offset, offset + BATCH_SUMMARY_CHUNK_SIZE);
+          const placeholders = chunk.map(() => '?').join(',');
+          const rows = db
+            .prepare(
+              `SELECT conversation_id, title, preview, status, not_fully_idle, step_count, last_modified_time, last_user_input_time
+               FROM conversation_summaries
+               WHERE conversation_id IN (${placeholders})`
+            )
+            .all(...chunk) as SummaryRow[];
+
+          for (const row of rows) {
+            if (!row?.conversation_id) continue;
+            const prev = bestById.get(row.conversation_id);
+            const next = scoreSummaryCandidate(
+              prev?.row ?? null,
+              prev?.modifiedMs ?? -1,
+              prev?.score ?? -1,
+              row
+            );
+            bestById.set(row.conversation_id, next);
+          }
+        }
+      } catch (err) {
+        hadReadError = true;
+        const code = String((err as { code?: unknown })?.code ?? '');
+        if (!code.includes('BUSY') && !code.includes('LOCKED')) {
+          try {
+            db.close();
+          } catch {
+            // Ignore
+          }
+          this.dbs.delete(dbPath);
+        }
+      }
+    }
+
+    const resolvedMap = new Map<string, SummaryRow | null>();
+    for (const cid of uniqueIds) {
+      const best = bestById.get(cid);
+      let finalRow: SummaryRow | null = best?.row ?? null;
+      const bestModifiedMs = best?.modifiedMs ?? -1;
+
+      const cached = this.summaryCache.get(cid) ?? null;
+      if (hadReadError && cached) {
+        if (!finalRow) {
+          finalRow = cached;
+        } else {
+          const cachedMod = parseAgyTimestamp(cached.last_modified_time) ?? 0;
+          if (cached.step_count > finalRow.step_count || cachedMod > bestModifiedMs + 1000) {
+            finalRow = cached;
+          }
+        }
+      }
+
+      if (finalRow) {
+        if (this.summaryCache.size > 512) {
+          this.summaryCache.clear();
+        }
+        this.summaryCache.set(cid, finalRow);
+      }
+      resolvedMap.set(cid, finalRow);
+    }
+
+    this.batchSummaryCache = { at: now, map: resolvedMap };
+  }
+
+  public clearPrefetchCache(): void {
+    this.batchSummaryCache = null;
+  }
+
+  private querySummary(conversationId: string, now: number = Date.now()): SummaryRow | null {
+    if (
+      this.batchSummaryCache &&
+      now - this.batchSummaryCache.at <= BATCH_SUMMARY_TTL_MS &&
+      this.batchSummaryCache.map.has(conversationId)
+    ) {
+      return this.batchSummaryCache.map.get(conversationId) ?? null;
+    }
+
     let bestRow: SummaryRow | null = null;
     let bestModifiedMs = -1;
     let bestScore = -1;
@@ -1319,59 +1635,13 @@ export class AgyEnricher {
         continue;
       }
       try {
-        const row = db
-          .prepare(
-            `SELECT conversation_id, title, preview, status, not_fully_idle, step_count, last_modified_time, last_user_input_time
-             FROM conversation_summaries
-             WHERE conversation_id = ?`
-          )
-          .get(conversationId) as SummaryRow | undefined;
-
+        const row = this.getSingleSummaryStmt(db).get(conversationId) as SummaryRow | undefined;
         if (!row) continue;
 
-        const modMs = parseAgyTimestamp(row.last_modified_time) ?? 0;
-        const activeBoost =
-          row.status === 'CASCADE_RUN_STATUS_RUNNING'
-            ? 3
-            : row.not_fully_idle
-              ? 2
-              : row.status
-                ? 1
-                : 0;
-
-        // Freshly spawned running workers in primary DB can have last_modified_time='0001-01-01' (modMs=0)
-        // while another profile DB holds an older stale IDLE row (modMs>0). Never let a stale IDLE row
-        // overwrite a live RUNNING zero-timestamp row!
-        const rowIsLiveZeroTs = row.status === 'CASCADE_RUN_STATUS_RUNNING' && modMs === 0;
-        const bestIsLiveZeroTs =
-          bestRow !== null &&
-          bestRow.status === 'CASCADE_RUN_STATUS_RUNNING' &&
-          bestModifiedMs === 0;
-
-        const sameStepPreferRicher =
-          bestRow !== null &&
-          row.step_count === bestRow.step_count &&
-          activeBoost > bestScore &&
-          Math.abs(modMs - bestModifiedMs) <= 5000;
-
-        const shouldTakeRow =
-          !bestRow ||
-          (rowIsLiveZeroTs &&
-            !bestIsLiveZeroTs &&
-            (bestRow.status !== 'CASCADE_RUN_STATUS_RUNNING' || row.step_count >= bestRow.step_count)) ||
-          (!bestIsLiveZeroTs &&
-            (modMs > bestModifiedMs + 2000 ||
-              (Math.abs(modMs - bestModifiedMs) <= 2000 && activeBoost > bestScore) ||
-              sameStepPreferRicher)) ||
-          (bestIsLiveZeroTs &&
-            row.status === 'CASCADE_RUN_STATUS_RUNNING' &&
-            (modMs > 0 || row.step_count > bestRow.step_count));
-
-        if (shouldTakeRow) {
-          bestRow = row;
-          bestModifiedMs = modMs;
-          bestScore = activeBoost;
-        }
+        const next = scoreSummaryCandidate(bestRow, bestModifiedMs, bestScore, row);
+        bestRow = next.row;
+        bestModifiedMs = next.modifiedMs;
+        bestScore = next.score;
       } catch (err) {
         hadReadError = true;
         const code = String((err as { code?: unknown })?.code ?? '');
@@ -1820,10 +2090,15 @@ export class AgyEnricher {
   public enrich(conversationId: string, now: number = Date.now()): AgyEnrichment | null {
     if (!conversationId) return null;
     try {
-      const summary = this.querySummary(conversationId);
+      const summary = this.querySummary(conversationId, now);
       const transcript = this.readTranscript(conversationId);
       const brainConvDir = path.join(this.baseDir, 'brain', conversationId);
-      const swarm = readSwarmInfo(brainConvDir, (cid) => this.querySummary(cid));
+      const swarm = readSwarmInfo(
+        brainConvDir,
+        (cid) => this.querySummary(cid, now),
+        this.swarmMetaCache,
+        this.boardSummaryCache
+      );
 
       if (
         !summary &&
@@ -2153,5 +2428,8 @@ export class AgyEnricher {
       }
     }
     this.dbs.clear();
+    this.swarmMetaCache.clear();
+    this.boardSummaryCache.clear();
+    this.batchSummaryCache = null;
   }
 }

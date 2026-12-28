@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2490,37 +2491,25 @@ export class StandaloneAgentMonitor {
     return { session, transcriptPath, procHome };
   }
 
-  public listAgents(
-    exclude: StandaloneExcludeContext,
-    agyEnricher?: AgyEnricher
-  ): StandaloneAgentSession[] {
-    this.lastExcludeContext = exclude;
-    const now = this.nowFn();
-    let entries: string[];
+  private async readProcCmdlineArgsAsync(pid: number): Promise<string[]> {
     try {
-      entries = fs.readdirSync(this.procRoot);
+      const buf = await fsp.readFile(path.join(this.procRoot, String(pid), 'cmdline'));
+      if (buf.length === 0) return [];
+      return buf
+        .toString('utf8')
+        .split('\0')
+        .filter((tok) => tok.length > 0);
     } catch {
-      this.lastSessionsByPid.clear();
       return [];
     }
+  }
 
-    const ancestorCache = new Map<number, { stat: ParsedProcStat | null; args: string[] }>();
-    const rawCandidates: ScannedCandidate[] = [];
-
-    for (const name of entries) {
-      if (!/^\d+$/.test(name)) continue;
-      const pid = Number.parseInt(name, 10);
-      if (!Number.isFinite(pid) || pid <= 0 || pid === this.selfPid) continue;
-
-      const args = this.readProcCmdlineArgs(pid);
-      if (args.length === 0) continue;
-
-      const cand = this.inspectSingleCandidate(pid, args, exclude, ancestorCache);
-      if (cand) {
-        rawCandidates.push(cand);
-      }
-    }
-
+  private finalizeScannedCandidates(
+    rawCandidates: ScannedCandidate[],
+    exclude: StandaloneExcludeContext,
+    agyEnricher: AgyEnricher | undefined,
+    now: number
+  ): StandaloneAgentSession[] {
     // Deduplicate thin wrapper -> child agent process pairs sharing the same agentKind & TTY
     // (keep the leafmost actual agent process).
     const suppressedWrapperPids = new Set<number>();
@@ -2581,6 +2570,90 @@ export class StandaloneAgentMonitor {
     }
 
     return sessions;
+  }
+
+  public listAgents(
+    exclude: StandaloneExcludeContext,
+    agyEnricher?: AgyEnricher
+  ): StandaloneAgentSession[] {
+    this.lastExcludeContext = exclude;
+    const now = this.nowFn();
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(this.procRoot);
+    } catch {
+      this.lastSessionsByPid.clear();
+      return [];
+    }
+
+    const ancestorCache = new Map<number, { stat: ParsedProcStat | null; args: string[] }>();
+    const rawCandidates: ScannedCandidate[] = [];
+
+    for (const name of entries) {
+      if (!/^\d+$/.test(name)) continue;
+      const pid = Number.parseInt(name, 10);
+      if (!Number.isFinite(pid) || pid <= 0 || pid === this.selfPid) continue;
+
+      const args = this.readProcCmdlineArgs(pid);
+      if (args.length === 0) continue;
+
+      const cand = this.inspectSingleCandidate(pid, args, exclude, ancestorCache);
+      if (cand) {
+        rawCandidates.push(cand);
+      }
+    }
+
+    return this.finalizeScannedCandidates(rawCandidates, exclude, agyEnricher, now);
+  }
+
+  /**
+   * Non-blocking async `/proc` scan for production polling: reads `/proc/<pid>/cmdline`
+   * in async chunks via `fs.promises` so scanning 1,000+ host PIDs never stalls the Node
+   * event loop.
+   */
+  public async listAgentsAsync(
+    exclude: StandaloneExcludeContext,
+    agyEnricher?: AgyEnricher
+  ): Promise<StandaloneAgentSession[]> {
+    this.lastExcludeContext = exclude;
+    const now = this.nowFn();
+    let entries: string[];
+    try {
+      entries = await fsp.readdir(this.procRoot);
+    } catch {
+      this.lastSessionsByPid.clear();
+      return [];
+    }
+
+    const pids: number[] = [];
+    for (const name of entries) {
+      if (!/^\d+$/.test(name)) continue;
+      const pid = Number.parseInt(name, 10);
+      if (Number.isFinite(pid) && pid > 0 && pid !== this.selfPid) {
+        pids.push(pid);
+      }
+    }
+
+    const ancestorCache = new Map<number, { stat: ParsedProcStat | null; args: string[] }>();
+    const rawCandidates: ScannedCandidate[] = [];
+    const CHUNK_SIZE = 64;
+
+    for (let offset = 0; offset < pids.length; offset += CHUNK_SIZE) {
+      const slice = pids.slice(offset, offset + CHUNK_SIZE);
+      const argLists = await Promise.all(slice.map((pid) => this.readProcCmdlineArgsAsync(pid)));
+      for (let i = 0; i < slice.length; i++) {
+        const args = argLists[i];
+        if (args.length === 0) continue;
+        // Fast pure-JS pre-check before touching /proc/<pid>/stat or environ
+        if (!detectStandaloneAgentFromArgs(args)) continue;
+        const cand = this.inspectSingleCandidate(slice[i], args, exclude, ancestorCache);
+        if (cand) {
+          rawCandidates.push(cand);
+        }
+      }
+    }
+
+    return this.finalizeScannedCandidates(rawCandidates, exclude, agyEnricher, now);
   }
 
   public readTranscript(

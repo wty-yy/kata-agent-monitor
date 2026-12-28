@@ -76,6 +76,11 @@ const SETTINGS_ROW_KEY = 'app_settings';
 export class AppDatabase {
   private readonly db: Database.Database;
   private readonly defaultSettings: AppSettings;
+  private paneStateCache: Map<string, PersistedPaneState> | null = null;
+  private readonly stmtGetAllPaneStates: Database.Statement;
+  private readonly stmtUpsertPaneState: Database.Statement;
+  private readonly stmtClearArchivedOnWake: Database.Statement;
+  private readonly stmtDeletePaneState: Database.Statement;
 
   constructor(options: AppDatabaseOptions) {
     fs.mkdirSync(options.dataDir, { recursive: true });
@@ -98,6 +103,30 @@ export class AppDatabase {
     };
 
     this.migrate();
+    this.stmtGetAllPaneStates = this.db.prepare('SELECT * FROM pane_state');
+    this.stmtUpsertPaneState = this.db.prepare(
+      `INSERT INTO pane_state (
+         pane_key, unread, monitoring_reply_unread, saved_unread, pinned, custom_alias, last_completed_at, last_read_at, last_prompt_at, last_reply_json, archived_at, unarchived_at, updated_at
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(pane_key) DO UPDATE SET
+         unread = excluded.unread,
+         monitoring_reply_unread = excluded.monitoring_reply_unread,
+         saved_unread = excluded.saved_unread,
+         pinned = excluded.pinned,
+         custom_alias = excluded.custom_alias,
+         last_completed_at = excluded.last_completed_at,
+         last_read_at = excluded.last_read_at,
+         last_prompt_at = excluded.last_prompt_at,
+         last_reply_json = excluded.last_reply_json,
+         archived_at = excluded.archived_at,
+         unarchived_at = excluded.unarchived_at,
+         updated_at = excluded.updated_at`
+    );
+    this.stmtClearArchivedOnWake = this.db.prepare(
+      'UPDATE pane_state SET archived_at = NULL, updated_at = ? WHERE pane_key = ?'
+    );
+    this.stmtDeletePaneState = this.db.prepare('DELETE FROM pane_state WHERE pane_key = ?');
   }
 
   private migrate(): void {
@@ -274,6 +303,14 @@ export class AppDatabase {
     const res = this.db.prepare('DELETE FROM hosts WHERE id = ?').run(id);
     if (res.changes > 0) {
       this.db.prepare('DELETE FROM pane_state WHERE pane_key LIKE ?').run(`${id}::%`);
+      if (this.paneStateCache) {
+        const prefix = `${id}::`;
+        for (const key of this.paneStateCache.keys()) {
+          if (key.startsWith(prefix)) {
+            this.paneStateCache.delete(key);
+          }
+        }
+      }
       return true;
     }
     return false;
@@ -281,20 +318,23 @@ export class AppDatabase {
 
   // ---- Pane State ----
 
-  public getAllPaneStates(): Map<string, PersistedPaneState> {
-    const rows = this.db.prepare('SELECT * FROM pane_state').all() as PaneStateRow[];
+  private ensurePaneStateCache(): Map<string, PersistedPaneState> {
+    if (this.paneStateCache) return this.paneStateCache;
+    const rows = this.stmtGetAllPaneStates.all() as PaneStateRow[];
     const map = new Map<string, PersistedPaneState>();
     for (const row of rows) {
       map.set(row.pane_key, this.mapPaneStateRow(row));
     }
+    this.paneStateCache = map;
     return map;
   }
 
+  public getAllPaneStates(): Map<string, PersistedPaneState> {
+    return new Map(this.ensurePaneStateCache());
+  }
+
   public getPaneState(paneKey: string): PersistedPaneState | null {
-    const row = this.db
-      .prepare('SELECT * FROM pane_state WHERE pane_key = ?')
-      .get(paneKey) as PaneStateRow | undefined;
-    return row ? this.mapPaneStateRow(row) : null;
+    return this.ensurePaneStateCache().get(paneKey) ?? null;
   }
 
   public upsertPaneState(
@@ -302,7 +342,8 @@ export class AppDatabase {
     patch: Partial<Omit<PersistedPaneState, 'paneKey' | 'updatedAt'>>,
     now: number = Date.now()
   ): PersistedPaneState {
-    const existing = this.getPaneState(paneKey);
+    const cache = this.ensurePaneStateCache();
+    const existing = cache.get(paneKey) ?? null;
 
     const next: PersistedPaneState = {
       paneKey,
@@ -336,42 +377,23 @@ export class AppDatabase {
       updatedAt: now,
     };
 
-    this.db
-      .prepare(
-        `INSERT INTO pane_state (
-           pane_key, unread, monitoring_reply_unread, saved_unread, pinned, custom_alias, last_completed_at, last_read_at, last_prompt_at, last_reply_json, archived_at, unarchived_at, updated_at
-         )
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(pane_key) DO UPDATE SET
-           unread = excluded.unread,
-           monitoring_reply_unread = excluded.monitoring_reply_unread,
-           saved_unread = excluded.saved_unread,
-           pinned = excluded.pinned,
-           custom_alias = excluded.custom_alias,
-           last_completed_at = excluded.last_completed_at,
-           last_read_at = excluded.last_read_at,
-           last_prompt_at = excluded.last_prompt_at,
-           last_reply_json = excluded.last_reply_json,
-           archived_at = excluded.archived_at,
-           unarchived_at = excluded.unarchived_at,
-           updated_at = excluded.updated_at`
-      )
-      .run(
-        next.paneKey,
-        next.unread ? 1 : 0,
-        next.monitoringReplyUnread ? 1 : 0,
-        next.savedUnreadBeforeActive ? 1 : 0,
-        next.pinned ? 1 : 0,
-        next.customAlias,
-        next.lastCompletedAt,
-        next.lastReadAt,
-        next.lastPromptAt ?? null,
-        next.latestReply ? JSON.stringify(next.latestReply) : null,
-        next.archivedAt ?? null,
-        next.unarchivedAt ?? null,
-        next.updatedAt
-      );
+    this.stmtUpsertPaneState.run(
+      next.paneKey,
+      next.unread ? 1 : 0,
+      next.monitoringReplyUnread ? 1 : 0,
+      next.savedUnreadBeforeActive ? 1 : 0,
+      next.pinned ? 1 : 0,
+      next.customAlias,
+      next.lastCompletedAt,
+      next.lastReadAt,
+      next.lastPromptAt ?? null,
+      next.latestReply ? JSON.stringify(next.latestReply) : null,
+      next.archivedAt ?? null,
+      next.unarchivedAt ?? null,
+      next.updatedAt
+    );
 
+    cache.set(paneKey, next);
     return next;
   }
 
@@ -420,19 +442,20 @@ export class AppDatabase {
     paneKey: string,
     now: number = Date.now()
   ): PersistedPaneState | null {
-    const existing = this.getPaneState(paneKey);
+    const cache = this.ensurePaneStateCache();
+    const existing = cache.get(paneKey) ?? null;
     if (!existing) return null;
     if (existing.archivedAt === null || existing.archivedAt === undefined) {
       return existing;
     }
-    this.db
-      .prepare('UPDATE pane_state SET archived_at = NULL, updated_at = ? WHERE pane_key = ?')
-      .run(now, paneKey);
-    return {
+    this.stmtClearArchivedOnWake.run(now, paneKey);
+    const updated: PersistedPaneState = {
       ...existing,
       archivedAt: null,
       updatedAt: now,
     };
+    cache.set(paneKey, updated);
+    return updated;
   }
 
   public archiveStalePanes(paneKeys: string[], now: number = Date.now()): string[] {
@@ -464,24 +487,40 @@ export class AppDatabase {
 
   public markAllRead(hostId?: string): number {
     const now = Date.now();
-    if (hostId) {
-      const res = this.db
-        .prepare(
-          'UPDATE pane_state SET unread = 0, monitoring_reply_unread = 0, saved_unread = 0, last_read_at = ?, updated_at = ? WHERE (unread = 1 OR monitoring_reply_unread = 1 OR saved_unread = 1) AND pane_key LIKE ?'
-        )
-        .run(now, now, `${hostId}::%`);
-      return res.changes;
+    const res = hostId
+      ? this.db
+          .prepare(
+            'UPDATE pane_state SET unread = 0, monitoring_reply_unread = 0, saved_unread = 0, last_read_at = ?, updated_at = ? WHERE (unread = 1 OR monitoring_reply_unread = 1 OR saved_unread = 1) AND pane_key LIKE ?'
+          )
+          .run(now, now, `${hostId}::%`)
+      : this.db
+          .prepare(
+            'UPDATE pane_state SET unread = 0, monitoring_reply_unread = 0, saved_unread = 0, last_read_at = ?, updated_at = ? WHERE unread = 1 OR monitoring_reply_unread = 1 OR saved_unread = 1'
+          )
+          .run(now, now);
+
+    if (this.paneStateCache && res.changes > 0) {
+      const prefix = hostId ? `${hostId}::` : null;
+      for (const [key, state] of this.paneStateCache.entries()) {
+        if (prefix && !key.startsWith(prefix)) continue;
+        if (state.unread || state.monitoringReplyUnread || state.savedUnreadBeforeActive) {
+          this.paneStateCache.set(key, {
+            ...state,
+            unread: false,
+            monitoringReplyUnread: false,
+            savedUnreadBeforeActive: false,
+            lastReadAt: now,
+            updatedAt: now,
+          });
+        }
+      }
     }
-    const res = this.db
-      .prepare(
-        'UPDATE pane_state SET unread = 0, monitoring_reply_unread = 0, saved_unread = 0, last_read_at = ?, updated_at = ? WHERE unread = 1 OR monitoring_reply_unread = 1 OR saved_unread = 1'
-      )
-      .run(now, now);
     return res.changes;
   }
 
   public deletePaneState(paneKey: string): void {
-    this.db.prepare('DELETE FROM pane_state WHERE pane_key = ?').run(paneKey);
+    this.stmtDeletePaneState.run(paneKey);
+    this.paneStateCache?.delete(paneKey);
   }
 
   // ---- Settings ----
@@ -545,6 +584,7 @@ export class AppDatabase {
   }
 
   public close(): void {
+    this.paneStateCache = null;
     this.db.close();
   }
 }

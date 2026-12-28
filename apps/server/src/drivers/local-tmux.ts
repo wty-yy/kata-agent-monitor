@@ -386,6 +386,106 @@ export class LocalTmuxDriver implements HostDriver {
     };
   }
 
+  /**
+   * Captures plain text of multiple local tmux panes in batched chained `tmux` commands
+   * (grouped by socket, up to 24 panes per invocation) to avoid spawning dozens of
+   * individual `tmux capture-pane` subprocesses every poll tick.
+   * Returns `null` if any batch command fails (e.g. a pane vanished mid-poll) so callers
+   * can cleanly fall back to per-pane `capturePane`.
+   */
+  public async capturePanesBatch(
+    paneIds: string[],
+    lines = 160
+  ): Promise<Map<string, string> | null> {
+    const uniqueIds = [...new Set(paneIds)];
+    if (uniqueIds.length === 0) return new Map();
+
+    const bySocket = new Map<string, Array<{ paneId: string; rawPaneId: string; socketName?: string }>>();
+    for (const paneId of uniqueIds) {
+      let target: { socketName?: string; rawPaneId: string };
+      try {
+        target = this.resolvePaneTarget(paneId);
+      } catch {
+        return null;
+      }
+      const key = target.socketName ?? '';
+      let bucket = bySocket.get(key);
+      if (!bucket) {
+        bucket = [];
+        bySocket.set(key, bucket);
+      }
+      bucket.push({ paneId, rawPaneId: target.rawPaneId, socketName: target.socketName });
+    }
+
+    const n = clampCaptureLines(lines);
+    const CHUNK_SIZE = 24;
+    const result = new Map<string, string>();
+
+    try {
+      const chunkTasks: Array<Promise<void>> = [];
+      for (const bucket of bySocket.values()) {
+        for (let offset = 0; offset < bucket.length; offset += CHUNK_SIZE) {
+          const chunk = bucket.slice(offset, offset + CHUNK_SIZE);
+          const socketName = chunk[0].socketName;
+          chunkTasks.push(
+            (async () => {
+              const sep = `<<<AM_LCAP_${crypto.randomBytes(6).toString('hex')}>>>`;
+              const args: string[] = [];
+              for (const item of chunk) {
+                if (args.length > 0) args.push(';');
+                args.push(
+                  'display-message',
+                  '-p',
+                  `${sep}\t${item.paneId}`,
+                  ';',
+                  'capture-pane',
+                  '-p',
+                  '-S',
+                  `-${n}`,
+                  '-t',
+                  item.rawPaneId
+                );
+              }
+              const stdout = await this.execTmux(args, 8000, socketName);
+              const rawLines = stdout.split('\n');
+              if (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') {
+                rawLines.pop();
+              }
+              const prefix = `${sep}\t`;
+              let currentId: string | null = null;
+              let bodyLines: string[] = [];
+              const flush = () => {
+                if (currentId !== null) {
+                  result.set(
+                    currentId,
+                    bodyLines.length > 0 ? `${bodyLines.join('\n')}\n` : ''
+                  );
+                }
+              };
+              for (const line of rawLines) {
+                if (line.startsWith(prefix)) {
+                  flush();
+                  currentId = line.slice(prefix.length).trim();
+                  bodyLines = [];
+                } else if (currentId !== null) {
+                  bodyLines.push(line);
+                }
+              }
+              flush();
+            })()
+          );
+        }
+      }
+      await Promise.all(chunkTasks);
+      if (result.size !== uniqueIds.length) {
+        return null;
+      }
+      return result;
+    } catch {
+      return null;
+    }
+  }
+
   public async capturePaneFrame(paneId: string, historyLines = 400): Promise<PaneFrameResult> {
     const { socketName, rawPaneId } = this.resolvePaneTarget(paneId);
     const n = historyLines <= 0 ? 0 : clampCaptureLines(historyLines);

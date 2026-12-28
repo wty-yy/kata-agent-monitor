@@ -50,6 +50,17 @@ export interface NativeEnrichmentSignal {
   source: 'native' | 'hybrid';
 }
 
+export interface CachedCaptureAnalysis {
+  rawPlain: string;
+  hash: string;
+  browsingTranscript: boolean | null;
+  tmuxAttention: { waiting: boolean; hint: string | null } | null;
+  swarmBannerDone: boolean | null;
+  terminalContext: { latestPrompt: string | null; currentProgress: string | null } | null;
+  liveFooterGoal: GoalProgress | null | undefined;
+  terminalGoal: GoalProgress | null | undefined;
+}
+
 export interface PaneRuntimeState {
   lastHash: string | null;
   lastWidth: number;
@@ -110,6 +121,8 @@ export interface PaneRuntimeState {
   goalProgress: GoalProgress | null;
   enrichmentSource: EnrichmentSource;
   conversationTitle: string | null;
+  /** Memoized regex/cleaning outputs for identical `plainCapture` strings across consecutive polls. */
+  cachedCaptureAnalysis?: CachedCaptureAnalysis;
 }
 
 export interface EvaluatePaneInput {
@@ -249,6 +262,7 @@ function resolvePromptAndProgress(opts: {
   native: NativeEnrichmentSignal | null;
   nativeTemporarilyUnavailable: boolean;
   plainCapture: string | null;
+  precomputedTerminalContext?: { latestPrompt: string | null; currentProgress: string | null };
   status: PaneActivityStatus;
   statusReason: string | null;
   goalProgress: GoalProgress | null;
@@ -264,6 +278,7 @@ function resolvePromptAndProgress(opts: {
     native,
     nativeTemporarilyUnavailable,
     plainCapture,
+    precomputedTerminalContext,
     status,
     statusReason,
     goalProgress,
@@ -273,9 +288,11 @@ function resolvePromptAndProgress(opts: {
   } = opts;
 
   const terminalContext =
-    plainCapture !== null
-      ? extractTerminalPromptAndProgress(plainCapture)
-      : { latestPrompt: null, currentProgress: null };
+    precomputedTerminalContext !== undefined
+      ? precomputedTerminalContext
+      : plainCapture !== null
+        ? extractTerminalPromptAndProgress(plainCapture)
+        : { latestPrompt: null, currentProgress: null };
 
   const prevPrompt = conversationChanged ? null : (prev?.latestPrompt ?? null);
   const prevProgress = conversationChanged ? null : (prev?.currentProgress ?? null);
@@ -413,7 +430,85 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
   } = input;
 
   const paneKey = makePaneKey(hostId, raw.paneId);
-  const currentHash = plainCapture !== null ? hashTerminalContent(plainCapture) : prev?.lastHash ?? null;
+  const prevCache =
+    plainCapture !== null &&
+    prev?.cachedCaptureAnalysis &&
+    prev.cachedCaptureAnalysis.rawPlain === plainCapture
+      ? prev.cachedCaptureAnalysis
+      : null;
+
+  const currentHash =
+    plainCapture !== null
+      ? (prevCache?.hash ?? hashTerminalContent(plainCapture))
+      : prev?.lastHash ?? null;
+
+  // Working capture analysis cache for this tick (reused across identical plainCapture strings
+  // to avoid repeating expensive terminal-cleaner regex scans on every 1.5s poll).
+  const captureCache: CachedCaptureAnalysis | undefined =
+    plainCapture !== null
+      ? prevCache
+        ? { ...prevCache }
+        : {
+            rawPlain: plainCapture,
+            hash: currentHash!,
+            browsingTranscript: null,
+            tmuxAttention: null,
+            swarmBannerDone: null,
+            terminalContext: null,
+            liveFooterGoal: undefined,
+            terminalGoal: undefined,
+          }
+      : prev?.cachedCaptureAnalysis;
+
+  const getCachedBrowsingTranscript = (): boolean => {
+    if (plainCapture === null) return false;
+    if (captureCache!.browsingTranscript === null) {
+      captureCache!.browsingTranscript = isTerminalTranscriptBrowsing(plainCapture);
+    }
+    return captureCache!.browsingTranscript;
+  };
+
+  const getCachedTmuxAttention = (): { waiting: boolean; hint: string | null } => {
+    if (plainCapture === null) return { waiting: false, hint: null };
+    if (captureCache!.tmuxAttention === null) {
+      captureCache!.tmuxAttention = detectNeedsAttention(plainCapture);
+    }
+    return captureCache!.tmuxAttention;
+  };
+
+  const getCachedSwarmBannerDone = (): boolean => {
+    if (plainCapture === null) return false;
+    if (captureCache!.swarmBannerDone === null) {
+      captureCache!.swarmBannerDone = isTerminalSwarmBannerDone(plainCapture);
+    }
+    return captureCache!.swarmBannerDone;
+  };
+
+  const getCachedTerminalContext = (): { latestPrompt: string | null; currentProgress: string | null } => {
+    if (plainCapture === null) return { latestPrompt: null, currentProgress: null };
+    if (captureCache!.terminalContext === null) {
+      captureCache!.terminalContext = extractTerminalPromptAndProgress(plainCapture);
+    }
+    return captureCache!.terminalContext;
+  };
+
+  const getCachedLiveFooterGoal = (): GoalProgress | null => {
+    if (plainCapture === null) return null;
+    if (captureCache!.liveFooterGoal === undefined) {
+      captureCache!.liveFooterGoal = extractTerminalLiveFooterActivity(plainCapture, now);
+    }
+    const cached = captureCache!.liveFooterGoal;
+    return cached ? { ...cached, updatedAt: now } : null;
+  };
+
+  const getCachedTerminalGoal = (): GoalProgress | null => {
+    if (plainCapture === null) return null;
+    if (captureCache!.terminalGoal === undefined) {
+      captureCache!.terminalGoal = extractTerminalGoalProgress(plainCapture, now);
+    }
+    const cached = captureCache!.terminalGoal;
+    return cached ? { ...cached, updatedAt: now } : null;
+  };
 
   // Hydrate initial state (first time seeing this pane on startup or newly discovered pane)
   if (!prev) {
@@ -429,7 +524,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
         : { waiting: false, hint: null };
     const attentionFromTmux =
       plainCapture !== null && (isAgent || pinned)
-        ? detectNeedsAttention(plainCapture)
+        ? getCachedTmuxAttention()
         : { waiting: false, hint: null };
     const attention = attentionFromNative.waiting ? attentionFromNative : attentionFromTmux;
     // Trust native enricher for scrollback history, while still honoring strictly LIVE TUI footer
@@ -437,15 +532,15 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     // so long-running schedules or Swarm workers outside transcript tails never drop to idle.
     const terminalGoal =
       native === null && plainCapture !== null && (isAgent || pinned)
-        ? extractTerminalGoalProgress(plainCapture, now)
+        ? getCachedTerminalGoal()
         : null;
     const liveFooterGoal =
       native !== null && plainCapture !== null && (isAgent || pinned)
-        ? extractTerminalLiveFooterActivity(plainCapture, now)
+        ? getCachedLiveFooterGoal()
         : null;
     const initialSwarmBannerDone =
       plainCapture !== null && (isAgent || pinned)
-        ? isTerminalSwarmBannerDone(plainCapture)
+        ? getCachedSwarmBannerDone()
         : false;
     const mergedInitialGoal =
       native !== null
@@ -518,8 +613,8 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     const lastActivityAt =
       native?.isRunning || isMonitoring ? (realActivityAt || now) : realActivityAt;
 
-    const initialTerminalPrompt =
-      plainCapture !== null ? extractTerminalPromptAndProgress(plainCapture).latestPrompt : null;
+    const initialTerminalContext = getCachedTerminalContext();
+    const initialTerminalPrompt = initialTerminalContext.latestPrompt;
     const initialPromptCandidate =
       native !== null ? (native.latestPrompt ?? initialTerminalPrompt) : initialTerminalPrompt;
 
@@ -704,6 +799,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       native,
       nativeTemporarilyUnavailable: false,
       plainCapture,
+      precomputedTerminalContext: initialTerminalContext,
       status,
       statusReason,
       goalProgress,
@@ -768,6 +864,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       goalProgress,
       enrichmentSource,
       conversationTitle: native?.conversationTitle ?? null,
+      cachedCaptureAnalysis: captureCache,
     };
 
     return {
@@ -816,7 +913,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     isAgyAgentKind(agentKind) &&
     conversationId !== null;
   const hasAuthoritativeNativeStatus = nativeHasStatus || nativeTemporarilyUnavailable;
-  const browsingTranscript = plainCapture !== null && isTerminalTranscriptBrowsing(plainCapture);
+  const browsingTranscript = plainCapture !== null && getCachedBrowsingTranscript();
   const outputChanged =
     rawOutputChanged &&
     !dimensionsChanged &&
@@ -841,15 +938,15 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
   const nativeRunning = native?.isRunning === true;
   const terminalGoal =
     native === null && !nativeTemporarilyUnavailable && plainCapture !== null && (isAgent || prev.pinned)
-      ? extractTerminalGoalProgress(plainCapture, now)
+      ? getCachedTerminalGoal()
       : null;
   const liveFooterGoal =
     (native !== null || nativeTemporarilyUnavailable) && plainCapture !== null && (isAgent || prev.pinned)
-      ? extractTerminalLiveFooterActivity(plainCapture, now)
+      ? getCachedLiveFooterGoal()
       : null;
   const swarmBannerDone =
     plainCapture !== null && (isAgent || prev.pinned)
-      ? isTerminalSwarmBannerDone(plainCapture)
+      ? getCachedSwarmBannerDone()
       : false;
   const mergedNextGoal =
     native !== null
@@ -884,7 +981,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
 
   const tmuxAttention =
     plainCapture !== null && (isAgent || prev.pinned)
-      ? detectNeedsAttention(plainCapture)
+      ? getCachedTmuxAttention()
       : { waiting: false, hint: null };
 
   const nativeWaiting = native?.waitingForUser === true;
@@ -895,10 +992,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
       ? tmuxAttention
       : { waiting: false, hint: null };
 
-  const incomingTerminalContext =
-    plainCapture !== null
-      ? extractTerminalPromptAndProgress(plainCapture)
-      : { latestPrompt: null, currentProgress: null };
+  const incomingTerminalContext = getCachedTerminalContext();
   const prevPromptText = conversationChanged ? null : prev.latestPrompt;
   const nextPrompt: string | null =
     native !== null
@@ -1339,6 +1433,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     native,
     nativeTemporarilyUnavailable,
     plainCapture,
+    precomputedTerminalContext: incomingTerminalContext,
     status,
     statusReason,
     goalProgress,
@@ -1413,6 +1508,7 @@ export function evaluatePaneTransition(input: EvaluatePaneInput): EvaluatePaneRe
     goalProgress,
     enrichmentSource,
     conversationTitle,
+    cachedCaptureAnalysis: captureCache,
   };
 
   const prevPersistedMonitoringReply =
