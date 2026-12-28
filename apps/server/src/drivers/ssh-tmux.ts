@@ -2082,9 +2082,10 @@ export class SshTmuxDriver implements HostDriver {
 
     const now = Date.now();
     const cacheKey = `${tmuxPidsList.join(',')}|${claimedList.join(',')}`;
+    const standaloneTtlMs = this.remoteStandaloneCache.sessions.length > 0 ? 5_000 : 10_000;
     if (
       this.remoteStandaloneCache.key === cacheKey &&
-      now - this.remoteStandaloneCache.fetchedAt < 4000
+      now - this.remoteStandaloneCache.fetchedAt < standaloneTtlMs
     ) {
       return this.remoteStandaloneCache.sessions;
     }

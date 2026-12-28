@@ -510,17 +510,26 @@ export class MonitorEngine extends EventEmitter {
   }
 
   /**
-   * Polls local host first (never blocked by SSH) and fires remote SSH hosts in parallel.
+   * Polls local host first (never blocked by SSH) and fires remote SSH hosts in parallel
+   * (with a gentle stagger during background ticks so 4 hosts never burst simultaneous
+   * `fork()`/`uv_spawn()` calls in the exact same millisecond).
    */
   public async pollAllEnabledHosts(): Promise<void> {
     const now = Date.now();
     const tasks: Array<Promise<void>> = [this.pollHost('local')];
 
+    const staggerStepMs = this.running && this.throttleDefaultExternalScanners ? 220 : 0;
+    let remoteIdx = 0;
     for (const stored of this.db.listRemoteHosts()) {
       if (!stored.enabled) continue;
       const backoff = this.hostBackoff.get(stored.id);
       if (backoff && now < backoff.nextRetryAt) continue;
-      tasks.push(this.pollHost(stored.id));
+      const staggerMs = staggerStepMs > 0 ? ++remoteIdx * staggerStepMs : 0;
+      tasks.push(
+        staggerMs > 0
+          ? delay(staggerMs).then(() => (this.running ? this.pollHost(stored.id) : undefined))
+          : this.pollHost(stored.id)
+      );
     }
 
     await Promise.allSettled(tasks);

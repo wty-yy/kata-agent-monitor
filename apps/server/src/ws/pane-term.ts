@@ -234,6 +234,7 @@ export function registerPaneTermWs(
       cancelFastPollBurst();
 
       const capturedAt = Date.now();
+      lastActivityAt = capturedAt;
       const historyChanged = lastHistoryHash === null || historyHash !== lastHistoryHash;
       lastFrameHash = frameHash;
       lastHistoryHash = historyHash;
@@ -482,17 +483,41 @@ export function registerPaneTermWs(
       scheduleStep(0);
     };
 
-    const pollIntervalMs = driver.isLocal ? 180 : 350;
-    const timer = setInterval(() => {
-      if (paused) return;
-      if (flushingInput && driver.sendRawInputAndCapture) return;
-      void pollOnce(false);
-    }, pollIntervalMs);
+    const activePollIntervalMs = driver.isLocal ? 180 : 350;
+    const idlePollIntervalMs = driver.isLocal ? 450 : 750;
+    const IDLE_BACKOFF_AFTER_MS = 2500;
+    let lastActivityAt = Date.now();
+    let pollTimer: NodeJS.Timeout | null = null;
+
+    const scheduleNextPanePoll = () => {
+      if (closed) return;
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+      }
+      const nextDelay =
+        Date.now() - lastActivityAt < IDLE_BACKOFF_AFTER_MS
+          ? activePollIntervalMs
+          : idlePollIntervalMs;
+      pollTimer = setTimeout(() => {
+        pollTimer = null;
+        if (closed) return;
+        if (paused || (flushingInput && driver.sendRawInputAndCapture)) {
+          scheduleNextPanePoll();
+          return;
+        }
+        void pollOnce(false).finally(() => {
+          scheduleNextPanePoll();
+        });
+      }, nextDelay);
+    };
 
     const cleanup = (closeSocket = false) => {
       if (closed) return;
       closed = true;
-      clearInterval(timer);
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
       cancelFastPollBurst();
       if (followUpTimer !== null) {
         clearTimeout(followUpTimer);
@@ -510,14 +535,19 @@ export function registerPaneTermWs(
     const disposeClient = () => cleanup(true);
     cleanups.add(disposeClient);
 
-    // Send initial frame immediately
-    void pollOnce(true);
+    // Send initial frame immediately and start adaptive polling loop
+    void pollOnce(true).finally(() => {
+      scheduleNextPanePoll();
+    });
 
     socket.on('message', (rawData) => {
       try {
         const text = typeof rawData === 'string' ? rawData : rawData.toString('utf8');
         const msg = JSON.parse(text) as Partial<ClientPaneTermMessage>;
         if (!msg || typeof msg.type !== 'string') return;
+        if (msg.type === 'input' || msg.type === 'paste' || msg.type === 'resume') {
+          lastActivityAt = Date.now();
+        }
 
         if (msg.type === 'ping') {
           safeSend(socket, { type: 'pong', ts: Date.now() });

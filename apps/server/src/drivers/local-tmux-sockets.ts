@@ -189,6 +189,9 @@ function discoverExtraSocketsFromProcPids(
   return Array.from(found).sort();
 }
 
+const EXTRA_SOCKET_DISCOVERY_CACHE_MS = 10_000;
+let defaultSocketDiscoveryCache: { at: number; sockets: string[] } | null = null;
+
 /**
  * Discovers live, listening extra local tmux named sockets (`tmux -L <socket>`)
  * owned by the current user, excluding the default socket and ephemeral test sockets.
@@ -200,6 +203,16 @@ function discoverExtraSocketsFromProcPids(
 export function discoverLiveExtraTmuxSockets(
   options?: DiscoverExtraTmuxSocketsOptions
 ): string[] {
+  const useDefaultCache = options === undefined;
+  const now = Date.now();
+  if (
+    useDefaultCache &&
+    defaultSocketDiscoveryCache &&
+    now - defaultSocketDiscoveryCache.at < EXTRA_SOCKET_DISCOVERY_CACHE_MS
+  ) {
+    return defaultSocketDiscoveryCache.sockets;
+  }
+
   const uid =
     typeof options?.uid === 'number'
       ? options.uid
@@ -212,10 +225,16 @@ export function discoverLiveExtraTmuxSockets(
   const socketDir = options?.socketDir ?? getDefaultTmuxSocketDir(uid);
   const procNetUnixPath = options?.procNetUnixPath ?? path.join(procRoot, 'net', 'unix');
 
+  let result: string[];
   try {
     const netUnix = fs.readFileSync(procNetUnixPath, 'utf8');
-    return parseListeningTmuxSocketsFromProcNetUnix(netUnix, socketDir);
+    result = parseListeningTmuxSocketsFromProcNetUnix(netUnix, socketDir);
   } catch {
-    return discoverExtraSocketsFromProcPids(procRoot, uid, socketDir);
+    result = discoverExtraSocketsFromProcPids(procRoot, uid, socketDir);
   }
+
+  if (useDefaultCache) {
+    defaultSocketDiscoveryCache = { at: now, sockets: result };
+  }
+  return result;
 }

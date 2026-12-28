@@ -111,6 +111,8 @@ interface CachedTranscript {
 }
 
 const TAIL_BYTES = 512 * 1024;
+/** Bounded fast tail window for incremental refreshes of actively growing transcripts without active schedules. */
+const INCREMENTAL_TAIL_BYTES = 160 * 1024;
 /** Default bounded tail window (3 MB) when reading structured conversation transcripts. */
 export const AGY_TRANSCRIPT_READ_MAX_BYTES = 3 * 1024 * 1024;
 const FRESH_BACKGROUND_WINDOW_MS = 60 * 60 * 1000; // 60 minutes
@@ -1711,7 +1713,13 @@ export class AgyEnricher {
         return cached.info;
       }
 
-      const tailText = readTailUtf8(targetPath, TAIL_BYTES);
+      const canUseIncrementalTail =
+        cached !== undefined &&
+        stat.size > cached.size &&
+        cached.info.schedule === null &&
+        cached.info.steps.length === 0;
+      const tailBytesToRead = canUseIncrementalTail ? INCREMENTAL_TAIL_BYTES : TAIL_BYTES;
+      const tailText = readTailUtf8(targetPath, tailBytesToRead);
       const lines = tailText.split('\n');
       const entries: TranscriptEntry[] = [];
 
@@ -1786,9 +1794,17 @@ export class AgyEnricher {
         break;
       }
 
-      // If `transcript_full.jsonl` had >512KB of tool outputs after the last USER_INPUT,
-      // scan compact `transcript.jsonl` to recover the latest user prompt cleanly.
-      if (lastRealUserIdx === -1 && targetPath === fullPath && fs.existsSync(compactPath)) {
+      // If `transcript_full.jsonl` had >160-512KB of tool outputs after the last USER_INPUT:
+      // - On append-only incremental refresh of the same file, reuse cached prompt/turn metadata
+      //   instead of synchronously re-reading another 512KB of `transcript.jsonl` on every tool call.
+      // - Otherwise (cold read), scan compact `transcript.jsonl` to recover the latest user prompt.
+      if (lastRealUserIdx === -1 && canUseIncrementalTail && cached?.info.latestPrompt) {
+        latestPrompt = cached.info.latestPrompt;
+        latestPromptAtMs = cached.info.latestPromptAtMs;
+        isGoalTurn = cached.info.isGoalTurn;
+        goalTitle = cached.info.goalTitle;
+        hasSwarmActivityInCurrentTurn = cached.info.hasSwarmActivityInCurrentTurn;
+      } else if (lastRealUserIdx === -1 && targetPath === fullPath && fs.existsSync(compactPath)) {
         try {
           const compactTail = readTailUtf8(compactPath, TAIL_BYTES);
           const compactLines = compactTail.split('\n');
