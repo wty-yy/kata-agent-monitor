@@ -835,7 +835,8 @@ function detectAltScreenFrameRegions(
   rawLines: readonly string[],
   normLines: readonly string[],
   cursorY: number,
-  paneWidth?: number
+  paneWidth?: number,
+  cursorVisible = true
 ): AltScrollFrameOverlayRegions {
   const H = rawLines.length;
   if (H < 6) {
@@ -967,10 +968,10 @@ function detectAltScreenFrameRegions(
         interiorHeight <= 12 &&
         hasPromptAtTop &&
         hasFooterBelow &&
-        cursorY >= botDiv &&
-        (lastVisible - botDiv <= 5 ||
-          looksLikePopupBelow(normLines, topDiv, botDiv, lastVisible) ||
-          (modalPromptConfirmed && hasModalFooterBelow))
+        ((cursorY >= botDiv &&
+          (lastVisible - botDiv <= 5 ||
+            looksLikePopupBelow(normLines, topDiv, botDiv, lastVisible))) ||
+          ((cursorY >= botDiv || !cursorVisible) && modalPromptConfirmed && hasModalFooterBelow))
       ) {
         valid = true;
         isModalPanel = modalPromptConfirmed && hasModalFooterBelow;
@@ -981,9 +982,11 @@ function detectAltScreenFrameRegions(
       interiorHeight <= 6 &&
       modalPromptConfirmed &&
       hasModalFooterBelow &&
-      (cursorInside || cursorY >= botDiv)
+      (cursorInside || cursorY >= botDiv || !cursorVisible)
     ) {
-      // Deep tall bottom-docked modal (e.g. `agy` `/usage`, `/model`, `/help`, `alt+s` Swarm board taking >70% of height)
+      // Deep tall bottom-docked modal (e.g. `agy` `/usage`, `/model`, `/help`, `alt+s` Swarm board taking >70% of height).
+      // While the modal owns focus, `cursorVisible` is false and background live-spinner repaints
+      // above the composer can park `cursorY` above `topDiv`.
       valid = true;
       isModalPanel = true;
     }
@@ -1006,9 +1009,10 @@ function detectAltScreenFrameRegions(
   }
 
   if (enclosedCandidates.length > 0) {
-    // Prefer the enclosed box literally containing the live terminal cursor; otherwise pick
+    // Prefer the enclosed box literally containing the visible terminal cursor; otherwise pick
     // the lowest valid candidate (closest to the bottom of the screen).
     const chosen =
+      (cursorVisible ? enclosedCandidates.find((c) => c.cursorInside) : undefined) ??
       enclosedCandidates.find((c) => c.cursorInside) ??
       enclosedCandidates[enclosedCandidates.length - 1];
 
@@ -1051,7 +1055,7 @@ function detectAltScreenFrameRegions(
           (prevTopDiv >= extendedSearchMin && prevHasTriggerPrompt && chosenLooksLikePopup) ||
           ((prevHasTriggerPrompt || prevHasBarePrompt) &&
             chosen.hasModalFooterBelow &&
-            !chosen.cursorInside)
+            (!chosen.cursorInside || !cursorVisible))
         ) {
           bottomChromeStart = prevTopDiv;
           if (chosen.hasModalFooterBelow) {
@@ -1193,7 +1197,10 @@ function detectAltScreenFrameRegions(
   let liveStatusHeaderRow: number | null = null;
   let inlineBottomScrollRow: number | null = null;
 
-  if (bottomChromeStart < H && bottomChromeStart >= 4) {
+  if (
+    bottomChromeStart < H &&
+    (bottomChromeStart >= 4 || (hasConfirmedEnclosedModal && bottomChromeStart >= 1))
+  ) {
     const composerAnchor = bottomChromeStart;
     // 3a. Absorb explicit composer media attachment rows directly above the composer top divider
     let scanR = bottomChromeStart - 1;
@@ -1241,7 +1248,7 @@ function detectAltScreenFrameRegions(
     // 3b. Absorb `agy`'s bottom-anchored live status / spinner / Goal checklist / `⎿`/`└ Tip:`
     // block sitting strictly contiguous above `bottomChromeStart`.
     let inlineScroll: { direction: 'down' | 'up'; count: number } | null = null;
-    if (bottomChromeStart >= 4) {
+    if (bottomChromeStart >= 4 || (hasConfirmedEnclosedModal && bottomChromeStart >= 1)) {
       const minLiveHeaderRow = Math.max(
         hasConfirmedEnclosedModal ? 0 : 3,
         bottomChromeStart - MAX_LIVE_STATUS_BLOCK_ROWS
@@ -1290,30 +1297,32 @@ function detectAltScreenFrameRegions(
     // was absorbed, or up to 3 rows above when a composer pill sits between `↓ N lines` and the
     // composer's top divider) for an ephemeral standalone scroll-depth badge (`↓ N lines · M turns`).
     bodyEndExclusive = bottomChromeStart;
-    const minBadgeRow = Math.max(
-      3,
-      bottomChromeStart - (liveStatusHeaderRow !== null ? 1 : 3)
-    );
-    for (let k = bottomChromeStart - 1; k >= minBadgeRow; k--) {
-      const parsed = parseScrollDepthOverlay(normLines[k]);
-      if (parsed) {
-        // Any non-empty rows sandwiched between `↓ N lines` (k) and the composer's top divider
-        // (`composerAnchor`) belong to the composer UI (e.g. attachment bar), never body.
-        let sandwichedValid = true;
-        for (let s = k + 1; s < bottomChromeStart; s++) {
-          const st = normLines[s].trim();
-          if (st.length === 0 || isHorizontalDivider(normLines[s]) || PROMPT_LINE_RE.test(normLines[s])) {
-            sandwichedValid = false;
+    if (bottomChromeStart >= 4) {
+      const minBadgeRow = Math.max(
+        3,
+        bottomChromeStart - (liveStatusHeaderRow !== null ? 1 : 3)
+      );
+      for (let k = bottomChromeStart - 1; k >= minBadgeRow; k--) {
+        const parsed = parseScrollDepthOverlay(normLines[k]);
+        if (parsed) {
+          // Any non-empty rows sandwiched between `↓ N lines` (k) and the composer's top divider
+          // (`composerAnchor`) belong to the composer UI (e.g. attachment bar), never body.
+          let sandwichedValid = true;
+          for (let s = k + 1; s < bottomChromeStart; s++) {
+            const st = normLines[s].trim();
+            if (st.length === 0 || isHorizontalDivider(normLines[s]) || PROMPT_LINE_RE.test(normLines[s])) {
+              sandwichedValid = false;
+              break;
+            }
+          }
+          if (k === bottomChromeStart - 1 || (sandwichedValid && isHorizontalDivider(normLines[composerAnchor]))) {
+            bottomChromeStart = k + 1;
+            bodyEndExclusive = k;
+            ephemeralBottomCount = 1;
+            ephemeralBottomScrollDir = parsed.direction;
+            ephemeralBottomScrollCount = parsed.count;
             break;
           }
-        }
-        if (k === bottomChromeStart - 1 || (sandwichedValid && isHorizontalDivider(normLines[composerAnchor]))) {
-          bottomChromeStart = k + 1;
-          bodyEndExclusive = k;
-          ephemeralBottomCount = 1;
-          ephemeralBottomScrollDir = parsed.direction;
-          ephemeralBottomScrollCount = parsed.count;
-          break;
         }
       }
     }
@@ -1397,10 +1406,11 @@ function detectAltScreenFrameRegions(
 export function detectAltScreenOverlayRegions(
   rawLines: readonly string[],
   cursorY: number,
-  paneWidth?: number
+  paneWidth?: number,
+  cursorVisible = true
 ): AltScrollFrameOverlayRegions {
   const normLines = rawLines.map((l) => normalizeAltScrollLineForMatch(l, paneWidth));
-  return detectAltScreenFrameRegions(rawLines, normLines, cursorY, paneWidth);
+  return detectAltScreenFrameRegions(rawLines, normLines, cursorY, paneWidth, cursorVisible);
 }
 
 /**
@@ -1410,10 +1420,57 @@ export function detectAltScreenOverlayRegions(
 export function detectAltScreenChromeBounds(
   rawLines: readonly string[],
   cursorY: number,
-  paneWidth?: number
+  paneWidth?: number,
+  cursorVisible = true
 ): { topChromeCount: number; bottomChromeStart: number } {
-  const regions = detectAltScreenOverlayRegions(rawLines, cursorY, paneWidth);
+  const regions = detectAltScreenOverlayRegions(rawLines, cursorY, paneWidth, cursorVisible);
   return { topChromeCount: 0, bottomChromeStart: regions.bottomChromeStart };
+}
+
+/**
+ * Detects a post-zoom/resize `SIGWINCH` full-screen width reflow where `prevNorm` was captured
+ * immediately after `tmux resize-pane -Z` (before the TUI finished handling `SIGWINCH`, so its
+ * entire layout and dividers are still confined to the old narrow pane width) and `nextNorm`
+ * now renders full-width dividers matching `frameWidth`.
+ */
+function detectPreSigwinchWidthReflow(
+  prevNorm: readonly string[],
+  nextNorm: readonly string[],
+  frameWidth: number
+): boolean {
+  if (frameWidth < 80) return false;
+  let prevMaxDiv = 0;
+  let prevMaxLineWidth = 0;
+  for (let i = 0; i < prevNorm.length; i++) {
+    const line = prevNorm[i];
+    if (!line) continue;
+    const w = measurePlainDisplayWidth(line);
+    if (w > prevMaxLineWidth) prevMaxLineWidth = w;
+    if (isHorizontalDivider(line)) {
+      const dw = measurePlainDisplayWidth(line.trim());
+      if (dw > prevMaxDiv) prevMaxDiv = dw;
+    }
+  }
+  if (prevMaxDiv < 30 || prevMaxDiv >= Math.floor(frameWidth * 0.78)) {
+    return false;
+  }
+  if (prevMaxLineWidth > prevMaxDiv + 6) {
+    return false;
+  }
+
+  let nextMaxDiv = 0;
+  for (let i = 0; i < nextNorm.length; i++) {
+    const line = nextNorm[i];
+    if (line && isHorizontalDivider(line)) {
+      const dw = measurePlainDisplayWidth(line.trim());
+      if (dw > nextMaxDiv) nextMaxDiv = dw;
+    }
+  }
+  return (
+    nextMaxDiv >= Math.floor(frameWidth * 0.88) &&
+    nextMaxDiv - prevMaxDiv >= 24 &&
+    nextMaxDiv >= Math.floor(prevMaxDiv * 1.35)
+  );
 }
 
 function buildLineWeights(
@@ -1826,6 +1883,41 @@ function findBestBodyShiftAlignment(
           }
         }
 
+        // Rigid-shift overlap consistency guard: in a genuine vertical scroll over a large
+        // overlap (>= 8 non-blank rows on both frames), most overlapping rows move together.
+        // Reject accidental 3-line coincidences during full-screen SIGWINCH reflows or redraws
+        // where >60% of overlapping non-blank lines completely disagree.
+        const prevBodyStartEst = Math.max(
+          prevSearchStart,
+          allowStaticTopChrome ? bodyTop : prevSearchStart
+        );
+        const prevBodyEndEst = Math.min(
+          prevSearchEnd - 1,
+          allowStaticBottomChrome ? bodyBottom : prevSearchEnd - 1
+        );
+        const ovNextLo = Math.max(bodyTop, prevBodyStartEst + absShift);
+        const ovNextHi = Math.min(bodyBottom, prevBodyEndEst + absShift);
+        if (ovNextHi >= ovNextLo) {
+          let ovPrevNb = 0;
+          let ovNextNb = 0;
+          let ovMatchedNb = 0;
+          for (let r = ovNextLo; r <= ovNextHi; r++) {
+            const pIdx = r - absShift;
+            if (pIdx < prevSearchStart || pIdx >= prevSearchEnd) continue;
+            const pLine = normPrev[pIdx];
+            const nLine = normNext[r];
+            const pHas = pLine.trim().length > 0;
+            const nHas = nLine.trim().length > 0;
+            if (pHas) ovPrevNb += 1;
+            if (nHas) ovNextNb += 1;
+            if (pHas && nHas && pLine === nLine) ovMatchedNb += 1;
+          }
+          const minOvNb = Math.min(ovPrevNb, ovNextNb);
+          if (minOvNb >= 8 && ovMatchedNb / minOvNb < 0.4) {
+            continue;
+          }
+        }
+
         const candidate: ShiftAlignmentMatch = {
           shift: absShift,
           bodyDelta: d,
@@ -2167,7 +2259,13 @@ export class AltScrollStitcher {
 
     const rawLines = propagateCrossLineSgr(frame.lines);
     const normLines = rawLines.map((l) => normalizeAltScrollLineForMatch(l, frame.width));
-    const regions = detectAltScreenFrameRegions(rawLines, normLines, this.cursorY, frame.width);
+    const regions = detectAltScreenFrameRegions(
+      rawLines,
+      normLines,
+      this.cursorY,
+      frame.width,
+      this.cursorVisible
+    );
 
     this.topChrome = [];
     const bodyRaw = rawLines.slice(regions.bodyStart, regions.bodyEndExclusive);
@@ -2370,7 +2468,20 @@ export class AltScrollStitcher {
       };
     }
 
-    const nextRegions = detectAltScreenFrameRegions(nextRaw, nextNorm, nextCursorY, frame.width);
+    // If `prev` was a stale pre-SIGWINCH narrow layout captured right after `tmux resize-pane -Z`
+    // and `next` now renders full-width dividers matching `frame.width`, reset cleanly instead of
+    // stitching old narrow-wrapped lines alongside the reflowed wide layout.
+    if (detectPreSigwinchWidthReflow(this.prevNormLines, nextNorm, frame.width)) {
+      return this.initFromFrame(frame, 'reset');
+    }
+
+    const nextRegions = detectAltScreenFrameRegions(
+      nextRaw,
+      nextNorm,
+      nextCursorY,
+      frame.width,
+      nextCursorVisible
+    );
     const allowStaticTopChrome = nextRegions.stickyTopCount === 0 && this.prevStickyTopCount === 0;
     const allowStaticBottomChrome =
       nextRegions.ephemeralBottomCount === 0 && nextRegions.liveStatusHeaderRow === null;
@@ -2640,22 +2751,29 @@ export class AltScrollStitcher {
     }
 
     const prevBottomChromeLen = Math.max(0, this.prevRawLines.length - prevBottomChromeStart);
+    const nextBottomChromeLen = Math.max(0, nextRaw.length - nextBottomChromeStart);
     const bottomChromeDelta = prevBottomChromeStart - nextBottomChromeStart;
     const prevRemoteEndInNewCoords = prevRemoteEnd + prependedLines - headDrop;
     const nextRemoteEnd = this.remoteWindowStart + nextBodyHeight;
-    if (
-      d > 0 &&
+    const hasRemoteDownScrollIndicator =
+      nextRegions.ephemeralBottomCount > 0 || nextRegions.ephemeralBottomScrollDir === 'down';
+    const restoredChromeFromUnframedPrev =
+      prevBottomChromeLen <= 2 && nextBottomChromeLen >= 4 && bottomChromeDelta >= 2;
+    const restoredChromeFromModalShift =
       bottomChromeDelta >= 2 &&
-      nextRegions.ephemeralBottomCount === 0 &&
       nextRegions.stickyTopCount === 0 &&
       nextRegions.liveStatusHeaderRow === null &&
-      (prevBottomChromeLen <= 2 || d >= 6) &&
+      (prevBottomChromeLen <= 2 || d >= 6);
+    if (
+      d > 0 &&
+      !hasRemoteDownScrollIndicator &&
+      (restoredChromeFromUnframedPrev || restoredChromeFromModalShift) &&
       nextRemoteEnd < this.body.length
     ) {
-      // An unclassified bottom modal/overlay (which had replaced bottom chrome and pushed
-      // transcript lines upward) just closed and restored the normal bottom composer while
-      // transcript shifted back down: discard the dead modal tail rows instead of stranding
-      // them below `remoteWindowStart` as phantom `remoteScrolledUp` history.
+      // An unclassified bottom modal/overlay or pre-SIGWINCH unframed screen (which had replaced
+      // bottom chrome and pushed transcript lines upward) just closed/reflowed and restored the
+      // normal bottom composer while transcript shifted back down: discard the dead tail rows
+      // instead of stranding them below `remoteWindowStart` as phantom `remoteScrolledUp` history.
       const removedModalTail = this.body.splice(nextRemoteEnd);
       for (const l of removedModalTail) this.evictLineCache(l.id);
       this.bottomChromeCoveredCount = 0;

@@ -4250,4 +4250,477 @@ describe('Backend P2 scroll latency & driver optimizations', () => {
     expect(v2.lines.some((l) => l === `\x1b[94m> ${OPT2.slice(2)}\x1b[0m`)).toBe(true);
     expect(v2.lines.some((l) => l === OPT3)).toBe(true);
   });
+
+  it('keeps /usage modal classified across cursor-hidden live-spinner ticks on running panes (213x56 & 105x19) and clears unclassified running modals on Esc', () => {
+    const RESIDUE_RE =
+      /Account: yy1695651|GEMINI MODELS|CLAUDE AND GPT MODELS|Weekly Limit Remaining|Five Hour Limit Remaining|Models & Quota|esc Close/;
+
+    // Case 1: Exact go2:2.5 213x56 running pane (stickyTop + liveStatus + Swarm + esc to cancel)
+    // with 100-line history -> /usage open -> spinner tick parks hidden cursor at row 12 ->
+    // Goal checklist expands parking cursor at row 10 -> cursor at row 0 -> Esc restores history cleanly.
+    {
+      const W = 213;
+      const H = 56;
+      const DIV = '─'.repeat(W);
+      const sticky = ['> /swarm 开始实现', DIV];
+      const all = Array.from(
+        { length: 100 },
+        (_, i) => `  • hist row ${String(i).padStart(3, '0')}: PCHIP trajectory check`
+      );
+      const makeNormal = (start: number, sec: number, extra: string[] = []) => [
+        ...sticky,
+        ...all.slice(start, start + 46 - extra.length),
+        `⣿ All worker suites pass completely, confirming cross-language PCHIP and schema parity... ${sec}s`,
+        ...extra,
+        '└ Tip: Use /context to see what files are in the conversation.',
+        DIV,
+        '>',
+        DIV,
+        '  ● Swarm(2-Tier Handheld Takeover & Stair-Safe Obstacle Avoidance)  Done · 140 posts · alt+s board · alt+x dismiss',
+        DIV,
+        `esc to cancel${' '.repeat(W - 32)}Gemini Neon · xhigh`,
+      ];
+      const quotaLines = [
+        '└ Models & Quota',
+        '',
+        '  Account: yy1695651@gmail.com',
+        '',
+        'GEMINI MODELS',
+        '  Models within this group: Gemini Neon, Gemini Carbon, Gemini Helium, Gemini Hydrogen, Orchestrator (Neon), Orchestrator (Carbon)',
+        '',
+        '  Weekly Limit Remaining',
+        '    [██████████████████████████████████████░░░░░░░░░░░░] 73.02%',
+        '    Refreshes in 3d 18h 35m',
+        '',
+        '  Five Hour Limit Remaining',
+        '    [██████████████████████████████████████████████████] 99.80%',
+        '    Refreshes in 4h 56m',
+        '',
+        '',
+        'CLAUDE AND GPT MODELS',
+        '  Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+        '',
+        '  Weekly Limit Remaining',
+        '    [██████████████████████████████████████████████████] 100.00%',
+        '    Quota available',
+        '',
+        '  Five Hour Limit Remaining',
+        '    [██████████████████████████████████████████████████] 100.00%',
+        '    Quota available',
+        '',
+        'PLAN  Google AI Ultra',
+        '  You are subscribed to the best Google AI plan.',
+        '',
+        '  │Within each group, models share a weekly limit and a 5-hour limit.',
+        '  │consumed proportionally.',
+        '  │longer with shorter tasks.',
+        '  │limit smooths out aggregate demand.',
+        '  │across all users.',
+        '  │tier.',
+        '',
+        '  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close',
+        `${' '.repeat(W - 19)}Gemini Neon · xhigh`,
+      ];
+      const makeUsage = (start: number, sec: number, extra: string[] = []) => [
+        ...sticky,
+        ...all.slice(start, start + 10 - extra.length),
+        `⣿ All worker suites pass completely, confirming cross-language PCHIP and schema parity... ${sec}s`,
+        ...extra,
+        '└ Tip: Use /context to see what files are in the conversation.',
+        DIV,
+        '>',
+        DIV,
+        ...quotaLines,
+      ];
+
+      expect(detectAltScreenOverlayRegions(makeUsage(90, 44), 12, W, false).bottomChromeStart).toBe(12);
+      expect(detectAltScreenOverlayRegions(makeUsage(90, 44), 0, W, false).bottomChromeStart).toBe(12);
+
+      const s = new AltScrollStitcher();
+      for (const st of [0, 12, 24, 36, 48, 54]) {
+        s.ingestFrame({
+          paneKey: 'local::%105-running',
+          width: W,
+          height: H,
+          lines: makeNormal(st, 40),
+          cursorX: 2,
+          cursorY: 51,
+          alternateOn: true,
+        });
+      }
+      expect(s.getBodyLineCount()).toBe(100);
+
+      // Open /usage, then live spinner ticks & expands while cursorVisible === false
+      s.ingestFrame({
+        paneKey: 'local::%105-running',
+        width: W,
+        height: H,
+        lines: makeUsage(90, 41),
+        cursorX: 195,
+        cursorY: 55,
+        cursorVisible: false,
+        alternateOn: true,
+      });
+      s.ingestFrame({
+        paneKey: 'local::%105-running',
+        width: W,
+        height: H,
+        lines: makeUsage(90, 42),
+        cursorX: 120,
+        cursorY: 12,
+        cursorVisible: false,
+        alternateOn: true,
+      });
+      s.ingestFrame({
+        paneKey: 'local::%105-running',
+        width: W,
+        height: H,
+        lines: makeUsage(92, 43, ['  ✓ Check 1', '  ● Check 2']),
+        cursorX: 30,
+        cursorY: 10,
+        cursorVisible: false,
+        alternateOn: true,
+      });
+      s.ingestFrame({
+        paneKey: 'local::%105-running',
+        width: W,
+        height: H,
+        lines: makeUsage(90, 44),
+        cursorX: 0,
+        cursorY: 0,
+        cursorVisible: false,
+        alternateOn: true,
+      });
+
+      // Press Esc: normal running frame returns
+      s.ingestFrame({
+        paneKey: 'local::%105-running',
+        width: W,
+        height: H,
+        lines: makeNormal(54, 45),
+        cursorX: 2,
+        cursorY: 51,
+        alternateOn: true,
+      });
+
+      const snap = s.getSnapshot();
+      expect(snap.bodyLines.length).toBe(100);
+      expect(snap.remoteScrolledUp).toBe(false);
+      expect(snap.bodyLines.some((b) => RESIDUE_RE.test(b.raw))).toBe(false);
+      expect(snap.bodyLines[0].raw).toContain('hist row 000');
+      expect(snap.bodyLines[99].raw).toContain('hist row 099');
+      const vp = s.renderViewport({ viewportRows: 37, wrapCols: 184, chromeMode: 'pinned' });
+      expect(vp.isAtLiveBottom).toBe(true);
+      expect(vp.remoteScrolledUp).toBe(false);
+      expect(vp.lines.some((l) => RESIDUE_RE.test(l))).toBe(false);
+    }
+
+    // Case 2: Unzoomed 6-split 105x19 running pane where liveStatus sits at rows 0..1 above composer rows 2..4
+    {
+      const W = 105;
+      const H = 19;
+      const DIV = '─'.repeat(W);
+      const body11 = Array.from({ length: 11 }, (_, i) => `  • row ${String(i).padStart(2, '0')}: 6-split log`);
+      const makeNormal19 = (sec: number) => [
+        ...body11,
+        `⣿ All worker suites pass... ${sec}s`,
+        '└ Tip: Use /context',
+        DIV,
+        '>',
+        DIV,
+        '  ● Swarm(...) Done',
+        DIV,
+        `esc to cancel${' '.repeat(W - 32)}Gemini Neon · xhigh`,
+      ];
+      const makeUsage19 = (sec: number) => [
+        `⣿ All worker suites pass... ${sec}s`,
+        '└ Tip: Use /context',
+        DIV,
+        '>',
+        DIV,
+        '└ Models & Quota',
+        '',
+        '  Account: yy1695651@gmail.com',
+        '',
+        'GEMINI MODELS',
+        '  Models within this group: Gemini Neon',
+        '',
+        '  Weekly Limit Remaining',
+        '    [██████████] 73.02%',
+        '  (1–6 of 33 lines)',
+        '',
+        '',
+        '  ↑/↓ Scroll · pgup/pgdown Page · esc Close',
+        `${' '.repeat(W - 19)}Gemini Neon · xhigh`,
+      ];
+
+      expect(detectAltScreenOverlayRegions(makeUsage19(44), 0, W, false).bottomChromeStart).toBe(0);
+      const s = new AltScrollStitcher();
+      s.ingestFrame({ paneKey: 'local::%105-19', width: W, height: H, lines: makeNormal19(43), cursorX: 2, cursorY: 14, alternateOn: true });
+      s.ingestFrame({ paneKey: 'local::%105-19', width: W, height: H, lines: makeUsage19(43), cursorX: 90, cursorY: 18, cursorVisible: false, alternateOn: true });
+      s.ingestFrame({ paneKey: 'local::%105-19', width: W, height: H, lines: makeUsage19(44), cursorX: 10, cursorY: 0, cursorVisible: false, alternateOn: true });
+      s.ingestFrame({ paneKey: 'local::%105-19', width: W, height: H, lines: makeNormal19(45), cursorX: 2, cursorY: 14, alternateOn: true });
+
+      const snap = s.getSnapshot();
+      expect(snap.bodyLines.length).toBe(11);
+      expect(snap.remoteScrolledUp).toBe(false);
+      expect(snap.bodyLines.some((b) => RESIDUE_RE.test(b.raw) || /^⣿/.test(b.raw))).toBe(false);
+    }
+
+    // Case 3: Unclassified running modal without composer box -> Esc cleans tail, while genuine
+    // scroll-up with Goal checklist growth + inline ↓ 10 lines preserves cached newer history.
+    {
+      const W = 213;
+      const H = 56;
+      const DIV = '─'.repeat(W);
+      const sticky = ['> /swarm 开始实现', DIV];
+      const transcript = Array.from({ length: 60 }, (_, i) => `  • line ${String(i).padStart(2, '0')}: telemetry`);
+      const liveBottom = [
+        '⣿ Running workers... 45s',
+        '└ Tip: Use /context',
+        DIV,
+        '>',
+        DIV,
+        '  ● Swarm(...) Done',
+        DIV,
+        `esc to cancel${' '.repeat(W - 32)}Gemini Neon · xhigh`,
+      ];
+      const normal = [...sticky, ...transcript.slice(14, 60), ...liveBottom];
+      const unclassModal = [
+        ...sticky,
+        ...transcript.slice(48, 60),
+        ...Array.from({ length: 40 }, (_, i) => `  GEMINI MODELS unclassified row ${i}`),
+        '  ↑/↓ Scroll · esc Close',
+        `${' '.repeat(W - 19)}Gemini Neon · xhigh`,
+      ];
+      const s = new AltScrollStitcher();
+      s.ingestFrame({ paneKey: 'local::%unclass-run', width: W, height: H, lines: normal, cursorX: 2, cursorY: 51, alternateOn: true });
+      s.ingestFrame({ paneKey: 'local::%unclass-run', width: W, height: H, lines: unclassModal, cursorX: 0, cursorY: 0, cursorVisible: false, alternateOn: true });
+      s.ingestFrame({ paneKey: 'local::%unclass-run', width: W, height: H, lines: normal, cursorX: 2, cursorY: 51, alternateOn: true });
+      expect(s.isRemoteScrolledUp()).toBe(false);
+      expect(s.getSnapshot().bodyLines.some((b) => RESIDUE_RE.test(b.raw))).toBe(false);
+
+      // Genuine scroll-up + checklist growth + inline ↓ 10 lines must preserve cached newer tail
+      const scrolledUp = [
+        ...sticky,
+        ...transcript.slice(6, 50),
+        `⣿ Running workers... 46s${' '.repeat(120)}↓ 10 lines`,
+        '  ✓ Step 1 done',
+        '  ● Step 2 running',
+        '└ Tip: Use /context',
+        DIV,
+        '>',
+        DIV,
+        '  ● Swarm(...) Done',
+        DIV,
+        `esc to cancel${' '.repeat(W - 32)}Gemini Neon · xhigh`,
+      ];
+      s.ingestFrame({ paneKey: 'local::%unclass-run', width: W, height: H, lines: scrolledUp, cursorX: 2, cursorY: 51, alternateOn: true });
+      expect(s.isRemoteScrolledUp()).toBe(true);
+      expect(s.getSnapshot().bodyLines.some((b) => b.raw.includes('line 59'))).toBe(true);
+    }
+  });
+
+  it('resets cleanly on pre-SIGWINCH zoom/unzoom width reflows (106x37 -> 213x56, 106x56 -> 213x56, 213x56 -> 106x37, divider-free) without duplicating text or stranding narrow tail lines', () => {
+    const shared3 = [
+      '      • 新增缓存与批量采集单测：apps/server/src/__tests__/poll-performance.test.ts。',
+      '  • e096d78 — perf(server): stagger remote polls, cache extra tmux sockets & add adaptive idle backoff：',
+      '      • apps/server/src/drivers/local-tmux-sockets.ts：缓存 /proc/net/unix 额外 socket 发现（10s）。',
+    ];
+
+    // Case 1: 106x37 -> 213x56 pre-SIGWINCH zoom (host:7.1 regression)
+    {
+      const W = 213;
+      const H = 56;
+      const DIV = '─'.repeat(W);
+      const DIV106 = '─'.repeat(106);
+      const preZoom106 = [
+        '> 可以帮我优化下这个扫描',
+        DIV106,
+        ...shared3,
+        '      • apps/server/src/ws/pane-term.ts：单窗格终端 WebSocket 在连续 2.5s 无画面变动后自动降频至 450',
+        '      ms (本机) / 750 ms (远端)，输入/滚动或输出变化瞬间切回快速轮询。',
+        '',
+        '',
+        '  3. 验证与后续进一步压低 CPU 说明',
+        '',
+        '  • 验证：shared / server / web 编译通过，服务端 Vitest 33/33 文件、328/328 用例通过，前端单测 27/27',
+        '  通过，零残留 tmux socket；agent-monitor.service 已重启 active，/api/health 与静态资源均返回 HTTP',
+        '  200。',
+        '  • 关于剩余 ~12.9% CPU（其中 sys=5.8%）：V8 CPU Profile 确认剩余开销大头已不再是同步 JS 解析，而是每',
+        '  1.5s 轮询 4 台主机 + 打开的实时终端标签页频繁 fork()/execFile() 拉起 tmux/ssh/kitten 子进程（190 MB',
+        '  Node 进程每次 uv_spawn 约占 2~3 ms 内核 sys 时间）。如果希望把常驻 CPU 进一步压到',
+        '  ~3~5%，后续可以在设置中将轮询周期调至 2500~3000 ms，或把本机/远端 list-panes + capture-pane',
+        '  合并为单次命令 / 持久控制连接。',
+        ...Array.from({ length: 12 }, () => ''),
+        DIV106,
+        '>',
+        DIV106,
+        '  ● Swarm(Edge-to-Edge Terminal Fill & Live Agy Account Switcher) Done · 318 posts · alt+s board',
+        DIV106,
+        '-- INSERT -- ? for shortcuts                                                     Gemini Neon · xhigh',
+        ...Array.from({ length: 19 }, () => ''),
+      ];
+      const postZoom213 = [
+        '> 可以帮我优化下这个扫描',
+        DIV,
+        ...Array.from({ length: 29 }, (_, i) => `  • earlier 213-col item ${i}`),
+        ...shared3,
+        '      • apps/server/src/ws/pane-term.ts：单窗格终端 WebSocket 在连续 2.5s 无画面变动后自动降频至 450 ms（本机）/ 750 ms（远端），输入/滚动或输出变化瞬间切回快速轮询。',
+        '',
+        '',
+        '  3. 验证与后续进一步压低 CPU 说明',
+        '',
+        '  • 验证：shared / server / web 编译通过，服务端 Vitest 33/33 文件、328/328 用例通过，前端单测 27/27 通过，零残留 tmux socket；agent-monitor.service 已重启 active，/api/health 与静态资源均返回 HTTP 200。',
+        '  • 关于剩余 ~12.9% CPU（其中 sys=5.8%）：V8 CPU Profile 确认剩余开销大头已不再是同步 JS 解析，而是每 1.5s 轮询 4 台主机 + 打开的实时终端标签页频繁 fork()/execFile() 拉起 tmux/ssh/kitten 子进程（190 MB Node',
+        '  进程每次 uv_spawn 约占 2~3 ms 内核 sys 时间）。如果希望把常驻 CPU 进一步压到 ~3~5%，后续可以在设置中将轮询周期调至 2500~3000 ms，或把本机/远端 list-panes + capture-pane 合并为单次命令 / 持久控制连接。',
+        '',
+        '─'.repeat(60),
+        '> 这个/usage按了esc还是不会关掉有问题，但是刷新下就好了',
+        '  ▸ 📎 1 image(s) (233 KB)  (ctrl+o to expand)',
+        '',
+        '⣿ Loading...',
+        DIV,
+        '>',
+        DIV,
+        '  ● Swarm(Edge-to-Edge Terminal Fill & Live Agy Account Switcher)  Done · 318 posts · alt+s board · alt+x dismiss',
+        DIV,
+        `-- INSERT -- esc to cancel${' '.repeat(W - 45)}Gemini Neon · xhigh`,
+      ];
+
+      const s = new AltScrollStitcher();
+      s.ingestFrame({ paneKey: 'local::%158', width: W, height: H, lines: preZoom106, cursorX: 2, cursorY: 32, alternateOn: true });
+      const res = s.ingestFrame({ paneKey: 'local::%158', width: W, height: H, lines: postZoom213, cursorX: 2, cursorY: 51, alternateOn: true });
+      expect(res.outcome).toBe('reset');
+      const snap = s.getSnapshot();
+      expect(snap.remoteScrolledUp).toBe(false);
+      expect(snap.bodyLines.filter((b) => b.raw.includes('3. 验证与后续进一步压低 CPU 说明'))).toHaveLength(1);
+      expect(snap.bodyLines.some((b) => b.raw.includes('ms (本机) / 750 ms'))).toBe(false);
+      const vp = s.renderViewport({ viewportRows: 37, wrapCols: 184, chromeMode: 'pinned' });
+      expect(vp.isAtLiveBottom).toBe(true);
+    }
+
+    // Case 2: 106x56 -> 213x56 pre-SIGWINCH zoom where narrow composer was classified as bottomChrome
+    {
+      const W = 213;
+      const H = 56;
+      const DIV = '─'.repeat(W);
+      const DIV106 = '─'.repeat(106);
+      const preZoom106_56 = [
+        '> 可以帮我优化下这个扫描',
+        DIV106,
+        ...Array.from({ length: 30 }, (_, i) => `  pre-106 wrapped line ${i}`),
+        ...shared3,
+        '      ms (本机) / 750 ms (远端)，输入/滚动或输出变化瞬间切回快速轮询。',
+        '',
+        '',
+        '  3. 验证与后续进一步压低 CPU 说明',
+        '',
+        '  • 验证：shared / server / web 编译通过，服务端 Vitest 33/33 文件、328/328 用例通过，前端单测 27/27',
+        '  通过，零残留 tmux socket；agent-monitor.service 已重启 active，/api/health 与静态资源均返回 HTTP',
+        '  200。',
+        '  • 关于剩余 ~12.9% CPU（其中 sys=5.8%）：V8 CPU Profile 确认剩余开销大头已不再是同步 JS 解析，而是每',
+        '  1.5s 轮询 4 台主机 + 打开的实时终端标签页频繁 fork()/execFile() 拉起 tmux/ssh/kitten 子进程（190 MB',
+        '  Node 进程每次 uv_spawn 约占 2~3 ms 内核 sys 时间）。如果希望把常驻 CPU 进一步压到',
+        '  ~3~5%，后续可以在设置中将轮询周期调至 2500~3000 ms，或把本机/远端 list-panes + capture-pane',
+        '  合并为单次命令 / 持久控制连接。',
+        '',
+        DIV106,
+        '>',
+        DIV106,
+        '  ● Swarm(Edge-to-Edge Terminal Fill & Live Agy Account Switcher) Done · 318 posts · alt+s board',
+        DIV106,
+        '-- INSERT -- ? for shortcuts                                                     Gemini Neon · xhigh',
+      ];
+      const postZoom213 = [
+        '> 可以帮我优化下这个扫描',
+        DIV,
+        ...Array.from({ length: 31 }, (_, i) => `  • earlier 213-col item ${i}`),
+        ...shared3,
+        '',
+        '',
+        '  3. 验证与后续进一步压低 CPU 说明',
+        '',
+        '  • 验证：shared / server / web 编译通过，服务端 Vitest 33/33 文件、328/328 用例通过，前端单测 27/27 通过，零残留 tmux socket；agent-monitor.service 已重启 active，/api/health 与静态资源均返回 HTTP 200。',
+        '  • 关于剩余 ~12.9% CPU（其中 sys=5.8%）：V8 CPU Profile 确认剩余开销大头已不再是同步 JS 解析，而是每 1.5s 轮询 4 台主机 + 打开的实时终端标签页频繁 fork()/execFile() 拉起 tmux/ssh/kitten 子进程（190 MB Node',
+        '  进程每次 uv_spawn 约占 2~3 ms 内核 sys 时间）。如果希望把常驻 CPU 进一步压到 ~3~5%，后续可以在设置中将轮询周期调至 2500~3000 ms，或把本机/远端 list-panes + capture-pane 合并为单次命令 / 持久控制连接。',
+        '',
+        '─'.repeat(60),
+        '> 这个/usage按了esc还是不会关掉有问题，但是刷新下就好了',
+        '  ▸ 📎 1 image(s) (233 KB)  (ctrl+o to expand)',
+        '',
+        '⣿ Loading...',
+        DIV,
+        '>',
+        DIV,
+        '  ● Swarm(Edge-to-Edge Terminal Fill & Live Agy Account Switcher)  Done · 318 posts · alt+s board · alt+x dismiss',
+        DIV,
+        `-- INSERT -- esc to cancel${' '.repeat(W - 45)}Gemini Neon · xhigh`,
+      ];
+
+      const s = new AltScrollStitcher();
+      s.ingestFrame({ paneKey: 'local::%158-56', width: W, height: H, lines: preZoom106_56, cursorX: 2, cursorY: 51, alternateOn: true });
+      const res = s.ingestFrame({ paneKey: 'local::%158-56', width: W, height: H, lines: postZoom213, cursorX: 2, cursorY: 51, alternateOn: true });
+      expect(res.outcome).toBe('reset');
+      expect(s.isRemoteScrolledUp()).toBe(false);
+      expect(s.getSnapshot().bodyLines.filter((b) => b.raw.includes('3. 验证与后续进一步压低 CPU 说明'))).toHaveLength(1);
+    }
+
+    // Case 3: 213x56 -> 106x37 unzoom pre-SIGWINCH truncated lines -> post-SIGWINCH
+    {
+      const W = 106;
+      const H = 37;
+      const DIV = '─'.repeat(W);
+      const preUnzoom = [
+        '> 可以帮我优化下这个扫描',
+        DIV,
+        ...Array.from({ length: 12 }, (_, i) => `  • truncated 213-col line ${i} cut at 106`),
+        ...shared3,
+        ...Array.from({ length: 20 }, (_, i) => `  • truncated wide line ${i} missing right half`),
+      ];
+      const postUnzoom = [
+        '> 可以帮我优化下这个扫描',
+        DIV,
+        ...shared3,
+        ...Array.from({ length: 26 }, (_, i) => `  • properly 106-col rewrapped line ${i}`),
+        DIV,
+        '>',
+        DIV,
+        '  ● Swarm(...) Done',
+        DIV,
+        `-- INSERT -- ? for shortcuts${' '.repeat(W - 47)}Gemini Neon · xhigh`,
+      ];
+
+      const s = new AltScrollStitcher();
+      s.ingestFrame({ paneKey: 'local::%158-unzoom', width: W, height: H, lines: preUnzoom, cursorX: 2, cursorY: 36, alternateOn: true });
+      const res = s.ingestFrame({ paneKey: 'local::%158-unzoom', width: W, height: H, lines: postUnzoom, cursorX: 2, cursorY: 32, alternateOn: true });
+      expect(res.outcome).toBe('reset');
+      expect(s.isRemoteScrolledUp()).toBe(false);
+      expect(s.getSnapshot().bodyLines.some((b) => b.raw.includes('truncated'))).toBe(false);
+    }
+
+    // Case 4: Divider-free TUI width reflow with 3 shared short lines + 15+ rewrapped overlap lines
+    {
+      const W = 213;
+      const H = 40;
+      const shortShared = ['  Section A: summary', '  Section B: metrics', '  Section C: details'];
+      const pre = [
+        ...shortShared,
+        ...Array.from({ length: 20 }, (_, i) => `  narrow 100-col wrapped fragment ${i}`),
+        ...Array.from({ length: 17 }, () => ''),
+      ];
+      const post = [
+        ...Array.from({ length: 15 }, (_, i) => `  wide 200-col earlier paragraph ${i}`),
+        ...shortShared,
+        ...Array.from({ length: 22 }, (_, i) => `  wide 200-col reflowed paragraph ${i}`),
+      ];
+
+      const s = new AltScrollStitcher();
+      s.ingestFrame({ paneKey: 'local::%nodiv-reflow', width: W, height: H, lines: pre, cursorX: 0, cursorY: 22, alternateOn: true });
+      const res = s.ingestFrame({ paneKey: 'local::%nodiv-reflow', width: W, height: H, lines: post, cursorX: 0, cursorY: 39, alternateOn: true });
+      expect(res.outcome).toBe('reset');
+      expect(s.isRemoteScrolledUp()).toBe(false);
+      expect(s.getSnapshot().bodyLines.some((b) => b.raw.includes('narrow 100-col'))).toBe(false);
+    }
+  });
 });
