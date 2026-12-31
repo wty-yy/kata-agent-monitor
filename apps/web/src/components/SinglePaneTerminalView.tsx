@@ -144,10 +144,10 @@ const MIN_CHAR_HEIGHT_RATIO = 1.0;
 const MAX_CHAR_HEIGHT_RATIO = 1.48;
 const AUTO_FIT_MIN_FONT_SIZE = 6;
 const AUTO_FIT_CHROME_PX = 13; // 12px .xterm horizontal padding (6px left + 6px right) + 1px crisp subpixel guard
-const MOBILE_WRAP_CHROME_PX = 18; // 12-16px mobile .xterm horizontal padding + 2-6px crisp right margin
+const MOBILE_WRAP_CHROME_PX = 8; // exact 8px mobile .xterm horizontal padding (4px left + 4px right)
 const PREFERRED_CONTENT_CHROME_PX = 24;
 const RIGHT_EDGE_GUARD_PX = 4;
-const MOBILE_RIGHT_EDGE_GUARD_PX = 14;
+const MOBILE_RIGHT_EDGE_GUARD_PX = 8;
 const MIN_DESKTOP_WRAP_COLS = 30;
 const MIN_MOBILE_WRAP_COLS = 24;
 const MAX_NATIVE_ALT_VISUAL_ROWS = 600;
@@ -408,7 +408,7 @@ function computeViewportFitCols(
   const minCols = isMobileLayout ? MIN_MOBILE_WRAP_COLS : MIN_DESKTOP_WRAP_COLS;
   const innerCanvasPx = Math.max(120, hostClientWidth - chromePx);
   const estCellW = Math.max(2.5, fontSize * cellRatio);
-  return Math.max(minCols, Math.floor((innerCanvasPx - (isMobileLayout ? 2 : 0)) / estCellW));
+  return Math.max(minCols, Math.floor((innerCanvasPx - (isMobileLayout ? 0.5 : 0)) / estCellW));
 }
 
 function splitCaptureLines(ansi: string): string[] {
@@ -695,6 +695,7 @@ export function SinglePaneTerminalView({
     hostWidth: number;
     fontSize: number;
     maxCols: number;
+    cellW: number;
   } | null>(null);
   const lockedMaxDesktopRowsRef = useRef<{
     frameWidth: number;
@@ -1598,12 +1599,12 @@ export function SinglePaneTerminalView({
           ? DESKTOP_SCROLLBAR_CHROME_PX
           : 0;
       const rightMarginGuardPx = isMobileLayout
-        ? 4
+        ? 2
         : Math.max(RIGHT_EDGE_GUARD_PX, desktopScrollbarReservePx > 0 ? desktopScrollbarReservePx + 2 : 0);
       const maxAllowedScreenWidth = Math.max(
         120,
         isMobileLayout
-          ? hostEl.clientWidth - MOBILE_RIGHT_EDGE_GUARD_PX
+          ? hostEl.clientWidth - Math.max(xtermPadXNow, MOBILE_RIGHT_EDGE_GUARD_PX)
           : hostEl.clientWidth - xtermPadXNow - desktopScrollbarReservePx - 1,
       );
       const renderedCols = activeWrapColsRef.current ?? frame.width;
@@ -1726,7 +1727,7 @@ export function SinglePaneTerminalView({
         if (needWrapNudge) {
           const maxFitCols = Math.max(
             minWrapCols,
-            Math.floor((maxAllowedScreenWidth - 2) / Math.max(2.5, cellW)),
+            Math.floor((maxAllowedScreenWidth - (isMobileLayout ? 0.5 : 2)) / Math.max(2.5, cellW)),
           );
           const candidateCols = Math.min(maxFitCols, term.cols - 1);
           if (candidateCols >= minWrapCols && candidateCols < term.cols) {
@@ -1736,6 +1737,7 @@ export function SinglePaneTerminalView({
               hostWidth: hostEl.clientWidth,
               fontSize: appliedSize,
               maxCols: candidateCols,
+              cellW,
             };
           }
         }
@@ -1785,6 +1787,40 @@ export function SinglePaneTerminalView({
               0,
               nudgedRows ?? null,
             );
+          }
+          return;
+        }
+      }
+
+      // Mobile wrap upward recalibration: if actual measured cellW (e.g. after webfont loads or
+      // narrower cell ratio than initial DEFAULT_CELL_RATIO) fits MORE columns cleanly inside the
+      // viewport, expand up to exact edge-to-edge width without ever oscillating past lockedWrapColsRef.
+      if (
+        canNudgeLayout &&
+        isMobileWrapActive &&
+        !overflowsRight &&
+        term.cols < frame.width &&
+        (frame.alternateOn || stickToBottomRef.current) &&
+        verifyPassCountRef.current < MAX_VERIFY_PASSES
+      ) {
+        const exactFitCols = Math.max(
+          minWrapCols,
+          Math.min(frame.width, Math.floor((maxAllowedScreenWidth - 0.5) / Math.max(2.5, cellW))),
+        );
+        const wLock = lockedWrapColsRef.current;
+        const lockMatches =
+          wLock !== null &&
+          wLock.frameWidth === frame.width &&
+          Math.abs(wLock.fontSize - appliedSize) < 0.05 &&
+          Math.abs(wLock.hostWidth - hostEl.clientWidth) < 4 &&
+          Math.abs(wLock.cellW - cellW) <= 0.08;
+        const targetExpandCols = lockMatches ? Math.min(exactFitCols, wLock.maxCols) : exactFitCols;
+        if (targetExpandCols > term.cols) {
+          verifyPassCountRef.current += 1;
+          if (renderFrameToXtermRef.current) {
+            renderFrameToXtermRef.current(frame, {
+              overrideWrapCols: targetExpandCols,
+            });
           }
           return;
         }
@@ -2071,11 +2107,13 @@ export function SinglePaneTerminalView({
           !frame.alternateOn,
         );
         const wLock = lockedWrapColsRef.current;
+        const estCellWNow = nextFontSize * cellRatioRef.current;
         if (
           wLock &&
           wLock.frameWidth === frame.width &&
           Math.abs(wLock.fontSize - nextFontSize) < 0.05 &&
-          Math.abs(wLock.hostWidth - hostWidth) < 4
+          Math.abs(wLock.hostWidth - hostWidth) < 4 &&
+          estCellWNow >= wLock.cellW - 0.08
         ) {
           fitCols = Math.min(fitCols, wLock.maxCols);
         }
@@ -5690,6 +5728,8 @@ export function SinglePaneTerminalView({
         }
         const frame = lastFrameRef.current;
         if (frame && (frame.alternateOn || stickToBottomRef.current)) {
+          verifyPassCountRef.current = 0;
+          lockedWrapColsRef.current = null;
           lastPaintedRowsRef.current = null;
           renderFrameToXterm(frame);
         } else if (frame) {
@@ -5755,10 +5795,15 @@ export function SinglePaneTerminalView({
     const fontSet = typeof document !== 'undefined' ? document.fonts : null;
     const onFontsLoaded = () => {
       if (!disposed && lastFrameRef.current) {
+        lockedWrapColsRef.current = null;
+        verifyPassCountRef.current = 0;
         scheduleHostResync();
       }
     };
     fontSet?.addEventListener?.('loadingdone', onFontsLoaded);
+    if (fontSet && fontSet.status !== 'loaded') {
+      void fontSet.ready.then(onFontsLoaded);
+    }
     const vv = typeof window !== 'undefined' ? window.visualViewport : null;
     const onVisualViewportSync = () => {
       if (disposed || !disableAutoShrinkRef.current) return;
@@ -6503,6 +6548,8 @@ export function SinglePaneTerminalView({
       {showMobileKeybar && (
         <MobileTerminalKeybar
           paneKey={pane.key}
+          agentKind={pane.agentKind}
+          agyVariant={pane.agyVariant}
           modifiers={modifiers}
           onToggleModifier={handleToggleModifier}
           onSendSequence={(seq) => sendRawInputRef.current?.(seq, { snapToBottom: false })}

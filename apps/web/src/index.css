@@ -339,7 +339,7 @@
 .am-xterm-host-mobile .xterm {
   width: max-content;
   min-width: 100%;
-  padding: 6px 8px;
+  padding: 4px 4px;
 }
 
 /* Mobile alt-screen TUI (legacy fallback): full pane rows rendered cleanly */
@@ -374,15 +374,19 @@
 .am-xterm-host-mobile-wrap .xterm {
   width: 100%;
   height: 100%;
-  padding: 4px 6px;
+  padding: 4px 4px;
   overflow: hidden;
   overflow: clip;
   clip-path: inset(4px 0 4px 0);
 }
 
+.am-xterm-host-mobile-wrap .xterm-screen {
+  margin-inline: auto;
+}
+
 .am-xterm-host-mobile .xterm {
   height: 100%;
-  padding: 4px 6px;
+  padding: 4px 4px;
   overflow: hidden;
   overflow: clip;
   clip-path: inset(4px 0 4px 0);
@@ -547,7 +551,7 @@
   background-color: var(--term-toolbar-bg);
   border-color: var(--term-border);
   max-width: 100%;
-  overflow: hidden;
+  overflow: visible;
   user-select: none;
   -webkit-user-select: none;
   touch-action: manipulation;
