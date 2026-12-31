@@ -1324,6 +1324,8 @@ export function InteractiveTerminalView({
       {showMobileKeybar && (
         <MobileTerminalKeybar
           paneKey={pane.key}
+          agentKind={pane.agentKind}
+          agyVariant={pane.agyVariant}
           modifiers={modifiers}
           onToggleModifier={handleToggleModifier}
           onSendSequence={(seq) => sendRawInputRef.current?.(seq)}

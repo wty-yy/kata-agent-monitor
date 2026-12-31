@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ChangeEvent as ReactChangeEvent,
@@ -20,9 +21,11 @@ import {
   ImagePlus,
   Keyboard,
   Loader2,
+  Slash,
   TextSelect,
   X,
 } from 'lucide-react';
+import type { AgentKind } from '@agent-monitor/shared';
 import {
   applyModifiersToData,
   formatActiveModifiersLabel,
@@ -32,11 +35,21 @@ import {
   type TerminalSpecialKey,
 } from '../utils/terminal-modifiers';
 import { isLikelyImageFile } from '../utils/terminal-clipboard';
+import {
+  applySlashCommandSelection,
+  extractSlashDraftQuery,
+  getSlashAgentBadgeLabel,
+  getSlashCommandsForAgent,
+  matchSlashCommands,
+  type SlashCommandItem,
+} from '../utils/slash-commands';
 import { useI18n } from '../hooks/useI18n';
 import type { MessageKey } from '../i18n';
 
 export interface MobileTerminalKeybarProps {
   paneKey?: string;
+  agentKind?: AgentKind | null;
+  agyVariant?: string | null;
   modifiers: TerminalModifierState;
   onToggleModifier: (mod: TerminalModifierKey) => void;
   onSendSequence?: (seq: string) => void;
@@ -72,6 +85,8 @@ const KEYCAP_MOD_ACTIVE_CLASS =
 
 export function MobileTerminalKeybar({
   paneKey,
+  agentKind,
+  agyVariant,
   modifiers,
   onToggleModifier,
   onSendSequence,
@@ -85,15 +100,18 @@ export function MobileTerminalKeybar({
   disabled = false,
   className,
 }: MobileTerminalKeybarProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const onSpecialKeyRef = useRef(onSpecialKey);
   onSpecialKeyRef.current = onSpecialKey;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const slashListRef = useRef<HTMLDivElement | null>(null);
 
   const [draft, setDraft] = useState<string>(() => (paneKey ? draftByPaneMap.get(paneKey) ?? '' : ''));
   const [moreKeysOpen, setMoreKeysOpen] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
+  const [dismissedSlashDraft, setDismissedSlashDraft] = useState<string | null>(null);
+  const [activeSlashIndex, setActiveSlashIndex] = useState(0);
 
   const delayTimerRef = useRef<number | null>(null);
   const repeatTimerRef = useRef<number | null>(null);
@@ -107,11 +125,14 @@ export function MobileTerminalKeybar({
     if (prevPaneKeyRef.current === paneKey) return;
     prevPaneKeyRef.current = paneKey;
     setDraft(paneKey ? draftByPaneMap.get(paneKey) ?? '' : '');
+    setDismissedSlashDraft(null);
+    setActiveSlashIndex(0);
   }, [paneKey]);
 
   const updateDraft = useCallback(
     (next: string) => {
       setDraft(next);
+      setDismissedSlashDraft((prev) => (prev !== null && prev !== next ? null : prev));
       if (paneKey) {
         if (next) {
           if (draftByPaneMap.size > 64) {
@@ -126,6 +147,115 @@ export function MobileTerminalKeybar({
     },
     [paneKey],
   );
+
+  // Slash-command autocomplete catalog & live closest-match ranking
+  const slashCommands = useMemo(() => getSlashCommandsForAgent(agentKind), [agentKind]);
+  const slashTrigger = useMemo(
+    () => extractSlashDraftQuery(draft, slashCommands),
+    [draft, slashCommands],
+  );
+  const slashMatches = useMemo(
+    () => (slashTrigger ? matchSlashCommands(slashTrigger.query, slashCommands, locale) : []),
+    [locale, slashCommands, slashTrigger],
+  );
+  const slashMenuOpen = Boolean(
+    !disabled &&
+      onSendText &&
+      slashTrigger !== null &&
+      dismissedSlashDraft !== draft &&
+      slashMatches.length > 0,
+  );
+  const safeActiveSlashIndex =
+    slashMatches.length > 0 ? Math.min(activeSlashIndex, slashMatches.length - 1) : 0;
+  const slashAgentLabel = useMemo(
+    () => getSlashAgentBadgeLabel(agentKind, agyVariant),
+    [agentKind, agyVariant],
+  );
+
+  // Always highlight the closest match (index 0) whenever the query changes
+  const prevSlashQueryRef = useRef<string | null>(null);
+  useEffect(() => {
+    const nextQuery = slashTrigger ? slashTrigger.query : null;
+    if (prevSlashQueryRef.current !== nextQuery) {
+      prevSlashQueryRef.current = nextQuery;
+      setActiveSlashIndex(0);
+    }
+  }, [slashTrigger]);
+
+  // Keep the highlighted slash command row scrolled into view when navigating via ↑/↓
+  useEffect(() => {
+    if (!slashMenuOpen) return;
+    const listEl = slashListRef.current;
+    if (!listEl) return;
+    const activeEl = listEl.querySelector<HTMLElement>('[data-slash-active="true"]');
+    activeEl?.scrollIntoView({ block: 'nearest' });
+  }, [safeActiveSlashIndex, slashMenuOpen]);
+
+  const handleSelectSlashCommand = useCallback(
+    (item: SlashCommandItem) => {
+      const nextText = applySlashCommandSelection(slashTrigger?.leadingSpace ?? '', item);
+      setDismissedSlashDraft(nextText);
+      setActiveSlashIndex(0);
+      setDraft(nextText);
+      if (paneKey) {
+        draftByPaneMap.set(paneKey, nextText);
+      }
+      window.requestAnimationFrame(() => {
+        const ta = textareaRef.current;
+        if (!ta) return;
+        try {
+          ta.focus({ preventScroll: true });
+        } catch {
+          ta.focus();
+        }
+        const pos = nextText.length;
+        try {
+          ta.setSelectionRange(pos, pos);
+        } catch {
+          // ignore
+        }
+      });
+    },
+    [paneKey, slashTrigger],
+  );
+
+  const handleStepSlashSelection = useCallback(
+    (delta: number) => {
+      setActiveSlashIndex((prev) => {
+        const len = slashMatches.length;
+        if (len <= 0) return 0;
+        const clamped = Math.min(prev, len - 1);
+        return (clamped + delta + len) % len;
+      });
+    },
+    [slashMatches.length],
+  );
+
+  const dispatchKeybarSpecialKeyRef = useRef<(key: TerminalSpecialKey) => void>(onSpecialKey);
+  dispatchKeybarSpecialKeyRef.current = (key: TerminalSpecialKey) => {
+    if (slashMenuOpen) {
+      if (key === 'up') {
+        handleStepSlashSelection(-1);
+        return;
+      }
+      if (key === 'down') {
+        handleStepSlashSelection(1);
+        return;
+      }
+      if (key === 'tab') {
+        const selected = slashMatches[safeActiveSlashIndex];
+        if (selected) {
+          handleSelectSlashCommand(selected.item);
+          return;
+        }
+      }
+      if (key === 'esc') {
+        setDismissedSlashDraft(draft);
+        return;
+      }
+    }
+    onSpecialKeyRef.current(key);
+  };
 
   // Exact single-line (32px) -> auto-grow up to 108px without visible scrollbars
   const syncTextareaHeight = useCallback(() => {
@@ -216,12 +346,12 @@ export function MobileTerminalKeybar({
         // Ignore synthetic pointer events without an active pointer ID
       }
 
-      onSpecialKeyRef.current(key);
+      dispatchKeybarSpecialKeyRef.current(key);
 
       delayTimerRef.current = window.setTimeout(() => {
         delayTimerRef.current = null;
         repeatTimerRef.current = window.setInterval(() => {
-          onSpecialKeyRef.current(key);
+          dispatchKeybarSpecialKeyRef.current(key);
         }, REPEAT_INTERVAL_MS);
       }, REPEAT_INITIAL_DELAY_MS);
     },
@@ -254,7 +384,7 @@ export function MobileTerminalKeybar({
       if (performance.now() - lastArrowPointerDownAtRef.current < 500) {
         return;
       }
-      onSpecialKeyRef.current(key);
+      dispatchKeybarSpecialKeyRef.current(key);
     },
     [disabled],
   );
@@ -339,6 +469,31 @@ export function MobileTerminalKeybar({
   const handleComposerKeyDown = useCallback(
     (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
       if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+
+      if (slashMenuOpen) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          handleStepSlashSelection(1);
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          handleStepSlashSelection(-1);
+          return;
+        }
+        if (e.key === 'Tab') {
+          e.preventDefault();
+          const selected = slashMatches[safeActiveSlashIndex];
+          if (selected) handleSelectSlashCommand(selected.item);
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setDismissedSlashDraft(draft);
+          return;
+        }
+      }
+
       // On desktop narrow windows (fine pointer), Enter submits & Shift+Enter adds newline;
       // on touch phones (coarse pointer), Return adds newline cleanly like WeChat and the ↑ button sends.
       const isCoarse =
@@ -346,11 +501,27 @@ export function MobileTerminalKeybar({
         typeof window.matchMedia === 'function' &&
         window.matchMedia('(pointer: coarse)').matches;
       if (!isCoarse && e.key === 'Enter' && !e.shiftKey) {
+        if (slashMenuOpen) {
+          const selected = slashMatches[safeActiveSlashIndex];
+          if (selected && draft.trim().toLowerCase() !== selected.item.command.toLowerCase()) {
+            e.preventDefault();
+            handleSelectSlashCommand(selected.item);
+            return;
+          }
+        }
         e.preventDefault();
         handleSendComposer(true);
       }
     },
-    [handleSendComposer],
+    [
+      draft,
+      handleSelectSlashCommand,
+      handleSendComposer,
+      handleStepSlashSelection,
+      safeActiveSlashIndex,
+      slashMatches,
+      slashMenuOpen,
+    ],
   );
 
   const handleComposerPaste = useCallback(
@@ -414,7 +585,7 @@ export function MobileTerminalKeybar({
       role="toolbar"
       aria-label={t('keybar.toolbarAria')}
       className={clsx(
-        'w-full max-w-full shrink-0 touch-manipulation overflow-hidden border-t px-1.5 pt-1 pb-1.5',
+        'relative z-30 w-full max-w-full shrink-0 touch-manipulation overflow-visible border-t px-1.5 pt-1 pb-1.5',
         className,
       )}
       style={{
@@ -423,6 +594,131 @@ export function MobileTerminalKeybar({
         color: 'var(--term-fg, #e6edf3)',
       }}
     >
+      {/* Gemini-style upward slash-command autocomplete popup */}
+      <AnimatePresence>
+        {slashMenuOpen && (
+          <motion.div
+            key="mobile-slash-command-menu"
+            initial={{ opacity: 0, y: 8, scale: 0.985 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 6, scale: 0.985 }}
+            transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+            role="listbox"
+            data-mobile-slash-menu="true"
+            aria-label={t('keybar.slashMenuAria')}
+            onPointerDown={stopBubbleOnly}
+            className="absolute inset-x-1.5 bottom-full z-40 mb-1.5 overflow-hidden rounded-xl border border-[var(--term-border,#2b3441)] bg-[var(--bg-elevated,#161b22)]/96 backdrop-blur-md"
+            style={{ boxShadow: 'var(--shadow-floating)' }}
+          >
+            {/* Compact header */}
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--term-border,#2b3441)]/80 bg-[var(--term-toolbar-bg,#161b22)]/90 px-2.5 py-1.5">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <Slash
+                  className="h-3 w-3 shrink-0 text-[var(--color-accent,#60a5fa)]"
+                  aria-hidden="true"
+                />
+                <span className="truncate text-[11px] font-semibold text-[var(--term-fg,#e6edf3)]">
+                  {t('keybar.slashMenuHeader', { agent: slashAgentLabel })}
+                </span>
+                <span className="shrink-0 rounded bg-[var(--bg-surface-2,rgba(148,163,184,0.14))] px-1.5 py-[1px] font-mono-code text-[10px] text-[var(--term-muted,#8b949e)] tabular-nums">
+                  {t('keybar.slashMenuCount', { count: slashMatches.length })}
+                </span>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <span className="hidden text-[10px] text-[var(--term-muted,#8b949e)] min-[360px]:inline">
+                  {t('keybar.slashMenuTabHint')}
+                </span>
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  data-mobile-slash-close="true"
+                  aria-label={t('keybar.slashMenuClose')}
+                  onMouseDown={preventFocusLoss}
+                  onClick={() => setDismissedSlashDraft(draft)}
+                  className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--term-muted,#8b949e)] hover:bg-[var(--bg-hover)] hover:text-[var(--term-fg,#e6edf3)]"
+                >
+                  <X className="h-3 w-3" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            {/* Scrollable closest-match command rows */}
+            <div
+              ref={slashListRef}
+              className="max-h-[212px] touch-pan-y overflow-y-auto overscroll-contain py-1"
+            >
+              {slashMatches.map((match, idx) => {
+                const isActive = idx === safeActiveSlashIndex;
+                const matchedSet = new Set(match.matchedIndices);
+                const desc = locale === 'zh-CN' ? match.item.zh : match.item.en;
+                return (
+                  <button
+                    key={match.item.command}
+                    type="button"
+                    role="option"
+                    tabIndex={-1}
+                    aria-selected={isActive}
+                    data-slash-command={match.item.command}
+                    data-slash-active={isActive ? 'true' : 'false'}
+                    onMouseDown={preventFocusLoss}
+                    onClick={() => handleSelectSlashCommand(match.item)}
+                    className={clsx(
+                      'relative flex w-full items-center justify-between gap-2.5 px-2.5 py-2 text-left transition-colors active:scale-[0.995]',
+                      isActive
+                        ? 'bg-[var(--bg-accent-tint,rgba(59,130,246,0.16))]'
+                        : 'hover:bg-[var(--bg-hover,rgba(148,163,184,0.08))]',
+                    )}
+                  >
+                    {isActive && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute inset-y-1 left-0 w-[3px] rounded-r bg-[var(--color-accent,#3b82f6)]"
+                      />
+                    )}
+                    <div className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-0.5 font-mono-code text-[12.5px] leading-tight">
+                        <span className="font-semibold text-[var(--term-fg,#e6edf3)]">
+                          {Array.from(match.item.command).map((ch, ci) => (
+                            <span
+                              key={ci}
+                              className={
+                                matchedSet.has(ci)
+                                  ? 'text-[var(--color-accent,#60a5fa)]'
+                                  : undefined
+                              }
+                            >
+                              {ch}
+                            </span>
+                          ))}
+                        </span>
+                        {match.item.argHint && (
+                          <span className="text-[11px] font-normal text-[var(--term-muted,#8b949e)]">
+                            {match.item.argHint}
+                          </span>
+                        )}
+                        {match.matchedAlias && (
+                          <span className="rounded bg-[var(--bg-surface-2,rgba(148,163,184,0.14))] px-1 py-[0.5px] text-[10px] font-normal text-[var(--color-accent,#60a5fa)]">
+                            = {match.matchedAlias}
+                          </span>
+                        )}
+                      </div>
+                      <span className="truncate font-sans text-[11px] leading-snug text-[var(--term-muted,#8b949e)]">
+                        {desc}
+                      </span>
+                    </div>
+                    {isActive && (
+                      <span className="shrink-0 rounded border border-[var(--border-accent,rgba(96,165,250,0.42))] bg-[var(--bg-accent-tint,rgba(59,130,246,0.14))] px-1.5 py-0.5 font-mono-code text-[9.5px] font-semibold text-[var(--color-accent,#60a5fa)]">
+                        Tab
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Row 1: Compact 1-tap quick terminal keys (always accessible right above the WeChat composer) */}
       <div className="flex w-full items-center gap-1 select-none">
         <button
@@ -432,7 +728,7 @@ export function MobileTerminalKeybar({
           data-keybar-key="esc"
           onPointerDown={preventFocusLoss}
           onMouseDown={preventFocusLoss}
-          onClick={() => onSpecialKey('esc')}
+          onClick={() => dispatchKeybarSpecialKeyRef.current('esc')}
           className={clsx(KEYCAP_BASE_CLASS, KEYCAP_IDLE_CLASS, 'flex-1')}
           aria-label={t('keybar.sendEsc')}
         >
@@ -463,8 +759,12 @@ export function MobileTerminalKeybar({
           data-keybar-key="tab"
           onPointerDown={preventFocusLoss}
           onMouseDown={preventFocusLoss}
-          onClick={() => onSpecialKey('tab')}
-          className={clsx(KEYCAP_BASE_CLASS, KEYCAP_IDLE_CLASS, 'flex-[0.95]')}
+          onClick={() => dispatchKeybarSpecialKeyRef.current('tab')}
+          className={clsx(
+            KEYCAP_BASE_CLASS,
+            slashMenuOpen ? KEYCAP_MOD_ACTIVE_CLASS : KEYCAP_IDLE_CLASS,
+            'flex-[0.95]',
+          )}
           aria-label={t('keybar.sendTab')}
         >
           Tab
