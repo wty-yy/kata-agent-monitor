@@ -60,6 +60,7 @@ import { localizeHostName, localizeServerText } from '../i18n';
 import { useI18n } from '../hooks/useI18n';
 import { AgentBadge, GoalChecklistView, StatusLamp } from './StatusPrimitives';
 import { AgyAccountSwitcher } from './AgyAccountSwitcher';
+import { MobilePaneMetaBadge } from './MobilePaneMetaBadge';
 import {
   SinglePaneTerminalView,
   type SinglePaneContentSize,
@@ -1567,20 +1568,6 @@ export function PaneWorkspace({
     writeStoredSideReaderWidth(null);
   }, []);
 
-  const mobileMetaLabel = isFeishu
-    ? `${t('common.feishuTag')}·${pane.target.replace(/^feishu:/, '')}`
-    : isAntigravityApp
-      ? pane.antigravityAppMeta?.projectName
-        ? `App·${pane.antigravityAppMeta.projectName}`
-        : t('common.antigravityTag')
-      : isKitty
-        ? pane.kittyMeta
-          ? `Kitty#${pane.kittyMeta.windowId}`
-          : t('common.kittyTag')
-        : isStandalone
-          ? pane.standaloneMeta?.terminalLabel || t('common.standaloneTag')
-          : `${localizedHostName}·${pane.sessionName}:${pane.windowIndex}.${pane.paneIndex}`;
-
   const mobileMetaTooltip = isFeishu
     ? `${localizedHostName} / ${t('common.feishuAgent')} · ${pane.target}`
     : isAntigravityApp
@@ -1679,13 +1666,15 @@ export function PaneWorkspace({
                       {displayTitle}
                     </h1>
                   </button>
-                  <span
-                    data-mobile-pane-meta="true"
-                    className="max-w-[96px] shrink-0 truncate rounded bg-[var(--bg-surface-2)]/85 px-1.5 py-[1px] font-mono-code text-[10px] font-medium text-[var(--text-secondary)] tabular-nums"
-                    title={mobileMetaTooltip}
-                  >
-                    {mobileMetaLabel}
-                  </span>
+                  <MobilePaneMetaBadge
+                    pane={pane}
+                    localizedHostName={localizedHostName}
+                    displayTitle={displayTitle}
+                    isFeishu={isFeishu}
+                    isAntigravityApp={isAntigravityApp}
+                    isKitty={isKitty}
+                    isStandalone={isStandalone}
+                  />
                   {canSwitchAgy && (
                     <AgyAccountSwitcher
                       pane={pane}
