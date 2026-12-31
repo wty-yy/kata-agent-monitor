@@ -236,6 +236,7 @@ export interface AltScrollFrameOverlayRegions {
   ephemeralBottomScrollCount: number;
   liveStatusHeaderRow: number | null;
   inlineBottomScrollRow: number | null;
+  ephemeralGapRow?: number | null;
   bottomChromeStart: number;
 }
 
@@ -852,6 +853,7 @@ function detectAltScreenFrameRegions(
       ephemeralBottomScrollCount: 0,
       liveStatusHeaderRow: null,
       inlineBottomScrollRow: null,
+      ephemeralGapRow: null,
       bottomChromeStart: H,
     };
   }
@@ -1196,6 +1198,7 @@ function detectAltScreenFrameRegions(
   let ephemeralBottomScrollCount = 0;
   let liveStatusHeaderRow: number | null = null;
   let inlineBottomScrollRow: number | null = null;
+  let ephemeralGapRow: number | null = null;
 
   if (
     bottomChromeStart < H &&
@@ -1246,49 +1249,85 @@ function detectAltScreenFrameRegions(
     }
 
     // 3b. Absorb `agy`'s bottom-anchored live status / spinner / Goal checklist / `⎿`/`└ Tip:`
-    // block sitting strictly contiguous above `bottomChromeStart`.
+    // block sitting strictly contiguous above `bottomChromeStart` (or directly above a standalone
+    // `↓ N lines` badge sandwiched between `└ Tip:` and the composer's top divider).
     let inlineScroll: { direction: 'down' | 'up'; count: number } | null = null;
     if (bottomChromeStart >= 4 || (hasConfirmedEnclosedModal && bottomChromeStart >= 1)) {
-      const minLiveHeaderRow = Math.max(
-        hasConfirmedEnclosedModal ? 0 : 3,
-        bottomChromeStart - MAX_LIVE_STATUS_BLOCK_ROWS
-      );
-      let candidateHeader = -1;
-      for (let r = bottomChromeStart - 1; r >= minLiveHeaderRow; r--) {
-        const nLine = normLines[r];
-        if (nLine.trim().length === 0) break;
-        if (LIVE_SPINNER_HEADER_RE.test(nLine)) {
-          candidateHeader = r;
-          break;
+      const scanLiveStatusBlockAbove = (endExclusive: number): number => {
+        const minLiveHeaderRow = Math.max(
+          hasConfirmedEnclosedModal ? 0 : 3,
+          endExclusive - MAX_LIVE_STATUS_BLOCK_ROWS
+        );
+        let candidateHeader = -1;
+        for (let r = endExclusive - 1; r >= minLiveHeaderRow; r--) {
+          const nLine = normLines[r];
+          if (nLine.trim().length === 0) break;
+          if (LIVE_SPINNER_HEADER_RE.test(nLine)) {
+            candidateHeader = r;
+            break;
+          }
+          if (
+            isHorizontalDivider(nLine) ||
+            PROMPT_LINE_RE.test(nLine) ||
+            parseScrollDepthOverlay(nLine) !== null ||
+            COMPOSER_MEDIA_ATTACHED_RE.test(nLine) ||
+            GENERIC_ATTACHMENT_PILL_RE.test(nLine)
+          ) {
+            break;
+          }
+          const isPlausibleChild =
+            LIVE_STATUS_BRANCH_RE.test(nLine) ||
+            LIVE_CHECKLIST_STEP_RE.test(nLine) ||
+            /^\s{2,}\S/.test(nLine);
+          if (!isPlausibleChild) {
+            break;
+          }
         }
         if (
-          isHorizontalDivider(nLine) ||
-          PROMPT_LINE_RE.test(nLine) ||
-          parseScrollDepthOverlay(nLine) !== null ||
-          COMPOSER_MEDIA_ATTACHED_RE.test(nLine) ||
-          GENERIC_ATTACHMENT_PILL_RE.test(nLine)
+          candidateHeader >= minLiveHeaderRow &&
+          isValidLiveStatusBlock(normLines, candidateHeader, endExclusive)
         ) {
-          break;
+          return candidateHeader;
         }
-        const isPlausibleChild =
-          LIVE_STATUS_BRANCH_RE.test(nLine) ||
-          LIVE_CHECKLIST_STEP_RE.test(nLine) ||
-          /^\s{2,}\S/.test(nLine);
-        if (!isPlausibleChild) {
-          break;
+        return -1;
+      };
+
+      const liveEndDirectlyAbove = bottomChromeStart;
+      let candidateHeader = scanLiveStatusBlockAbove(liveEndDirectlyAbove);
+      let liveBlockEndExclusive = liveEndDirectlyAbove;
+
+      // Also check for a standalone `↓ N lines` row sitting between `└ Tip:` and the composer top
+      // divider (e.g. `agy` running + scrolled up on short split panes like 106x18).
+      if (candidateHeader < 0 && bottomChromeStart >= 5) {
+        const gapRow = bottomChromeStart - 1;
+        const parsedGapBadge = parseScrollDepthOverlay(normLines[gapRow]);
+        if (parsedGapBadge) {
+          const headerAboveGap = scanLiveStatusBlockAbove(gapRow);
+          if (headerAboveGap >= 0) {
+            candidateHeader = headerAboveGap;
+            liveBlockEndExclusive = gapRow;
+            ephemeralGapRow = gapRow;
+            ephemeralBottomCount = 1;
+            ephemeralBottomScrollDir = parsedGapBadge.direction;
+            ephemeralBottomScrollCount = parsedGapBadge.count;
+          }
         }
       }
 
-      if (
-        candidateHeader >= minLiveHeaderRow &&
-        isValidLiveStatusBlock(normLines, candidateHeader, bottomChromeStart)
-      ) {
+      if (candidateHeader >= 0) {
         bottomChromeStart = candidateHeader;
         liveStatusHeaderRow = candidateHeader;
-        const parsedInline = parseInlineScrollDepthSuffix(normLines[candidateHeader]);
-        if (parsedInline) {
-          inlineScroll = { direction: parsedInline.direction, count: parsedInline.count };
-          inlineBottomScrollRow = candidateHeader;
+        // `agy` may render right-aligned `↓ N lines` on either the spinner header row OR a child
+        // row such as `└ Tip: Use /context ... ↓ 9 lines`. Scan the entire live status block.
+        if (ephemeralGapRow === null) {
+          for (let r = liveBlockEndExclusive - 1; r >= candidateHeader; r--) {
+            const parsedInline = parseInlineScrollDepthSuffix(normLines[r]);
+            if (parsedInline) {
+              inlineScroll = { direction: parsedInline.direction, count: parsedInline.count };
+              inlineBottomScrollRow = r;
+              break;
+            }
+          }
         }
       }
     }
@@ -1297,7 +1336,7 @@ function detectAltScreenFrameRegions(
     // was absorbed, or up to 3 rows above when a composer pill sits between `↓ N lines` and the
     // composer's top divider) for an ephemeral standalone scroll-depth badge (`↓ N lines · M turns`).
     bodyEndExclusive = bottomChromeStart;
-    if (bottomChromeStart >= 4) {
+    if (ephemeralBottomCount === 0 && bottomChromeStart >= 4) {
       const minBadgeRow = Math.max(
         3,
         bottomChromeStart - (liveStatusHeaderRow !== null ? 1 : 3)
@@ -1344,6 +1383,7 @@ function detectAltScreenFrameRegions(
     ephemeralBottomScrollCount = 0;
     liveStatusHeaderRow = null;
     inlineBottomScrollRow = null;
+    ephemeralGapRow = null;
   }
 
   // 4. Detect `agy` dynamic sticky top prompt overlay at rows `0..stickyEnd`:
@@ -1394,6 +1434,7 @@ function detectAltScreenFrameRegions(
     ephemeralBottomScrollCount,
     liveStatusHeaderRow,
     inlineBottomScrollRow,
+    ephemeralGapRow,
     bottomChromeStart,
   };
 }
@@ -2047,6 +2088,7 @@ export class AltScrollStitcher {
   private prevBottomChromeStart = 0;
   private prevStickyTopCount = 0;
   private prevEphemeralBottomCount = 0;
+  private prevEphemeralGapRow: number | null = null;
   private hasEmpiricalChrome = false;
 
   private remoteHasDownScrollBadge = false;
@@ -2107,6 +2149,7 @@ export class AltScrollStitcher {
     this.prevBottomChromeStart = 0;
     this.prevStickyTopCount = 0;
     this.prevEphemeralBottomCount = 0;
+    this.prevEphemeralGapRow = null;
     this.hasEmpiricalChrome = false;
     this.remoteHasDownScrollBadge = false;
     this.liveBottomHadStickyOverlay = false;
@@ -2186,6 +2229,7 @@ export class AltScrollStitcher {
   ): void {
     this.prevStickyTopCount = regions.stickyTopCount;
     this.prevEphemeralBottomCount = regions.ephemeralBottomCount;
+    this.prevEphemeralGapRow = regions.ephemeralGapRow ?? null;
     this.remoteHasDownScrollBadge =
       regions.ephemeralBottomScrollDir === 'down' && regions.ephemeralBottomScrollCount > 0;
 
@@ -2242,6 +2286,16 @@ export class AltScrollStitcher {
       const relIdx = regions.inlineBottomScrollRow - bottomChromeStart;
       if (relIdx >= 0 && relIdx < slice.length) {
         slice[relIdx] = stripInlineScrollDepthSuffixFromAnsi(slice[relIdx]).strippedRaw;
+      }
+    }
+    if (
+      regions.ephemeralGapRow !== undefined &&
+      regions.ephemeralGapRow !== null &&
+      regions.ephemeralGapRow >= bottomChromeStart
+    ) {
+      const gapRel = regions.ephemeralGapRow - bottomChromeStart;
+      if (gapRel >= 0 && gapRel < slice.length) {
+        slice.splice(gapRel, 1);
       }
     }
     return slice;
@@ -3673,6 +3727,14 @@ export class AltScrollStitcher {
     const units: VisualUnit[] = [];
     if (chromeLines.length === 0) return units;
     const idBase = sourceKind === 'top' ? -1000 : -2000;
+    const gapOffset =
+      sourceKind === 'bottom' &&
+      this.prevEphemeralGapRow !== null &&
+      this.prevEphemeralGapRow >= remoteStartRow
+        ? this.prevEphemeralGapRow - remoteStartRow
+        : -1;
+    const toRemoteRow = (idx: number) =>
+      remoteStartRow + idx + (gapOffset >= 0 && idx >= gapOffset ? 1 : 0);
 
     if (wrapCols === null) {
       for (let i = 0; i < chromeLines.length; i++) {
@@ -3680,7 +3742,7 @@ export class AltScrollStitcher {
           lineId: idBase - i,
           subRow: 0,
           text: chromeLines[i],
-          mapping: { logicalLine: remoteStartRow + i, colOffset: 0 },
+          mapping: { logicalLine: toRemoteRow(i), colOffset: 0 },
           sourceKind,
           sourceIdx: i,
         });
@@ -3705,14 +3767,14 @@ export class AltScrollStitcher {
       subRowCounter.set(lineId, subRow + 1);
       const translatedSegments = m.segments?.map((seg) => ({
         ...seg,
-        logicalLine: remoteStartRow + seg.logicalLine,
+        logicalLine: toRemoteRow(seg.logicalLine),
       }));
       units.push({
         lineId,
         subRow,
         text: adapted.lines[r],
         mapping: {
-          logicalLine: remoteStartRow + localIdx,
+          logicalLine: toRemoteRow(localIdx),
           colOffset: m.colOffset,
           ...(m.softWrapped ? { softWrapped: true } : {}),
           ...(translatedSegments ? { segments: translatedSegments } : {}),
@@ -3996,8 +4058,16 @@ export class AltScrollStitcher {
       targetKind = 'body';
       targetSourceIdx = this.remoteWindowStart + (this.cursorY - this.prevBodyTop);
     } else if (this.cursorY >= this.prevBottomChromeStart) {
-      targetKind = 'bottom';
-      targetSourceIdx = this.cursorY - this.prevBottomChromeStart;
+      if (this.prevEphemeralGapRow !== null && this.cursorY === this.prevEphemeralGapRow) {
+        targetKind = 'overlay';
+        targetSourceIdx = -1;
+      } else {
+        targetKind = 'bottom';
+        targetSourceIdx =
+          this.cursorY -
+          this.prevBottomChromeStart -
+          (this.prevEphemeralGapRow !== null && this.cursorY > this.prevEphemeralGapRow ? 1 : 0);
+      }
     } else {
       targetKind = 'overlay';
       targetSourceIdx = -1;

@@ -630,6 +630,16 @@ export function SinglePaneTerminalView({
   const remoteBottomSyncActiveRef = useRef(false);
   const syncRemoteToBottomRef = useRef<((totalBelowLines: number) => void) | null>(null);
   const cancelRemoteBottomSyncRef = useRef<(() => void) | null>(null);
+  const mobileBackfillActiveRef = useRef(false);
+  const mobileBackfillStartedRemoteScrolledUpRef = useRef(false);
+  const mobileBackfillCompletedKeyRef = useRef<string | null>(null);
+  const maybeStartMobileBackfillRef = useRef<
+    ((frame: PaneTerminalFrame, vp: AltScrollViewportResult, visibleRows: number) => void) | null
+  >(null);
+  const onMobileBackfillUpProgressRef = useRef<
+    ((vp: AltScrollViewportResult, visibleRows: number) => void) | null
+  >(null);
+  const cancelMobileBackfillRef = useRef<(() => void) | null>(null);
   const cancelAllMomentumRef = useRef<(() => void) | null>(null);
   const cancelPendingRemoteWheelRef = useRef<(() => void) | null>(null);
   const resetScrollControlStateRef = useRef<(() => void) | null>(null);
@@ -2311,13 +2321,37 @@ export function SinglePaneTerminalView({
           cols,
         };
 
-        const atLiveBottom = remoteBottomSyncActiveRef.current ? true : vp.isAtLiveBottom;
-        const unseenNow = remoteBottomSyncActiveRef.current ? false : vp.hasUnseenOutput;
+        const hideTransientBottomBadge =
+          remoteBottomSyncActiveRef.current ||
+          (mobileBackfillActiveRef.current && !mobileBackfillStartedRemoteScrolledUpRef.current);
+        const atLiveBottom = hideTransientBottomBadge ? true : vp.isAtLiveBottom;
+        const unseenNow = hideTransientBottomBadge ? false : vp.hasUnseenOutput;
         setIsAtBottom((prev) => (prev === atLiveBottom ? prev : atLiveBottom));
         setHasUnseenOutput((prev) => (prev === unseenNow ? prev : unseenNow));
 
+        if (mobileBackfillActiveRef.current) {
+          if (ingest.outcome === 'scrolled_up' && ingest.prependedLines > 0) {
+            onMobileBackfillUpProgressRef.current?.(vp, visibleRows);
+          }
+        } else if (
+          disableAutoShrinkRef.current &&
+          !activelyScrolling &&
+          !selectModeRef.current &&
+          !remoteBottomSyncActiveRef.current &&
+          frame.height > 0 &&
+          frame.height < visibleRows &&
+          vp.totalScrollableRows < visibleRows
+        ) {
+          maybeStartMobileBackfillRef.current?.(frame, vp, visibleRows);
+        }
+
         const slicedOffset = overscan === 0 && vp.lines.length > rows ? vp.lines.length - rows : 0;
-        const safeDisplayLines = slicedOffset > 0 ? vp.lines.slice(slicedOffset) : vp.lines;
+        const safeDisplayLines =
+          slicedOffset > 0
+            ? vp.lines.slice(slicedOffset)
+            : vp.lines.length > rows
+              ? vp.lines.slice(0, rows)
+              : vp.lines;
         const cursorViewportRow1 = Math.max(1, Math.min(rows, vp.cursorViewportRow - slicedOffset + 1));
         const cursorViewportCol1 = Math.max(1, Math.min(cols, vp.cursorViewportCol + 1));
         const canDiff =
@@ -2612,7 +2646,12 @@ export function SinglePaneTerminalView({
       const cols = Math.max(1, term.cols);
       const overscan = meta.overscanRows;
       const slicedOffset = overscan === 0 && vp.lines.length > rows ? vp.lines.length - rows : 0;
-      const safeDisplayLines = slicedOffset > 0 ? vp.lines.slice(slicedOffset) : vp.lines;
+      const safeDisplayLines =
+        slicedOffset > 0
+          ? vp.lines.slice(slicedOffset)
+          : vp.lines.length > rows
+            ? vp.lines.slice(0, rows)
+            : vp.lines;
       const cursorViewportRow1 = Math.max(1, Math.min(rows, vp.cursorViewportRow - slicedOffset + 1));
       const cursorViewportCol1 = Math.max(1, Math.min(cols, vp.cursorViewportCol + 1));
       const canDiff = term.buffer.active.baseY === 0 && safeDisplayLines.length <= rows;
@@ -2825,6 +2864,7 @@ export function SinglePaneTerminalView({
     cancelRemoteBottomSyncRef.current?.();
     cancelPendingRemoteWheelRef.current?.();
     resetScrollControlStateRef.current?.();
+    mobileBackfillCompletedKeyRef.current = null;
     inFlightRemoteWheelRef.current = null;
     stitcherRef.current.reset();
     lastAltViewportRef.current = null;
@@ -3581,9 +3621,162 @@ export function SinglePaneTerminalView({
       return 0;
     };
 
+    // Auto-backfill short unzoomed split panes (e.g. 106x18) on mobile so opening them fills
+    // the full phone terminal viewport with real stitched history instead of leaving a large
+    // middle blank void, then smoothly restores remote tmux back to its original scroll depth.
+    let mobileBackfillTimer: number | null = null;
+    let mobileBackfillPhase: 'idle' | 'up' | 'down' = 'idle';
+    let mobileBackfillUpTicks = 0;
+    let mobileBackfillUpSteps = 0;
+    let mobileBackfillDownRemaining = 0;
+    const MOBILE_BACKFILL_MAX_UP_TICKS = 10;
+    const MOBILE_BACKFILL_MAX_UP_STEPS = 6;
+    const MOBILE_BACKFILL_STEP_TIMEOUT_MS = 380;
+    const MOBILE_BACKFILL_DOWN_CADENCE_MS = 55;
+
+    const cancelMobileBackfill = () => {
+      if (mobileBackfillTimer !== null) {
+        window.clearTimeout(mobileBackfillTimer);
+        mobileBackfillTimer = null;
+      }
+      mobileBackfillPhase = 'idle';
+      mobileBackfillUpTicks = 0;
+      mobileBackfillUpSteps = 0;
+      mobileBackfillDownRemaining = 0;
+      mobileBackfillActiveRef.current = false;
+      mobileBackfillStartedRemoteScrolledUpRef.current = false;
+    };
+    cancelMobileBackfillRef.current = cancelMobileBackfill;
+
+    const finishMobileBackfill = () => {
+      const startedScrolledUp = mobileBackfillStartedRemoteScrolledUpRef.current;
+      cancelMobileBackfill();
+      if (disposed) return;
+      if (!startedScrolledUp && !stitcherRef.current.isRemoteScrolledUp()) {
+        stitcherRef.current.markRemoteAtBottom();
+      }
+      const atLive = stitcherRef.current.isAtLiveBottom();
+      const unseen = stitcherRef.current.hasUnseenOutput();
+      setIsAtBottom((prev) => (prev === atLive ? prev : atLive));
+      setHasUnseenOutput((prev) => (prev === unseen ? prev : unseen));
+    };
+
+    const startMobileBackfillDownPhase = () => {
+      if (mobileBackfillTimer !== null) {
+        window.clearTimeout(mobileBackfillTimer);
+        mobileBackfillTimer = null;
+      }
+      if (disposed || !mobileBackfillActiveRef.current) return;
+      if (mobileBackfillUpTicks <= 0) {
+        finishMobileBackfill();
+        return;
+      }
+      mobileBackfillPhase = 'down';
+      mobileBackfillDownRemaining = mobileBackfillUpTicks;
+
+      const stepDown = () => {
+        mobileBackfillTimer = null;
+        if (disposed || !mobileBackfillActiveRef.current || mobileBackfillPhase !== 'down') return;
+        const curFrame = lastFrameRef.current;
+        if (!curFrame || !curFrame.alternateOn) {
+          finishMobileBackfill();
+          return;
+        }
+        if (
+          !mobileBackfillStartedRemoteScrolledUpRef.current &&
+          !stitcherRef.current.isRemoteScrolledUp()
+        ) {
+          finishMobileBackfill();
+          return;
+        }
+        if (mobileBackfillDownRemaining <= 0) {
+          mobileBackfillTimer = window.setTimeout(finishMobileBackfill, 140);
+          return;
+        }
+        const batch = Math.min(
+          getMaxSafeRemoteWheelTicks(lastAltViewportRef.current),
+          mobileBackfillDownRemaining,
+        );
+        mobileBackfillDownRemaining -= batch;
+        emitRemoteWheel('down', batch, undefined, undefined, curFrame);
+        if (mobileBackfillDownRemaining > 0) {
+          mobileBackfillTimer = window.setTimeout(stepDown, MOBILE_BACKFILL_DOWN_CADENCE_MS);
+        } else {
+          mobileBackfillTimer = window.setTimeout(finishMobileBackfill, 140);
+        }
+      };
+
+      stepDown();
+    };
+
+    const dispatchMobileBackfillUpStep = () => {
+      if (mobileBackfillTimer !== null) {
+        window.clearTimeout(mobileBackfillTimer);
+        mobileBackfillTimer = null;
+      }
+      if (disposed || !mobileBackfillActiveRef.current || mobileBackfillPhase !== 'up') return;
+      const curFrame = lastFrameRef.current;
+      const curVp = lastAltViewportRef.current;
+      if (!curFrame || !curFrame.alternateOn || !curVp) {
+        finishMobileBackfill();
+        return;
+      }
+      const ticks = Math.min(
+        2,
+        getMaxSafeRemoteWheelTicks(curVp),
+        MOBILE_BACKFILL_MAX_UP_TICKS - mobileBackfillUpTicks,
+      );
+      if (ticks <= 0 || mobileBackfillUpSteps >= MOBILE_BACKFILL_MAX_UP_STEPS) {
+        startMobileBackfillDownPhase();
+        return;
+      }
+      mobileBackfillUpTicks += ticks;
+      mobileBackfillUpSteps += 1;
+      emitRemoteWheel('up', ticks, undefined, undefined, curFrame);
+      mobileBackfillTimer = window.setTimeout(() => {
+        mobileBackfillTimer = null;
+        if (disposed || !mobileBackfillActiveRef.current || mobileBackfillPhase !== 'up') return;
+        // Remote stopped shifting upward (reached top of a genuinely short conversation)
+        startMobileBackfillDownPhase();
+      }, MOBILE_BACKFILL_STEP_TIMEOUT_MS);
+    };
+
+    maybeStartMobileBackfillRef.current = (frame, vp, visibleRows) => {
+      if (disposed || mobileBackfillActiveRef.current) return;
+      const sessionKey = `${paneKeyRef.current}|${frame.width}x${frame.height}`;
+      if (mobileBackfillCompletedKeyRef.current === sessionKey) return;
+      if (vp.totalScrollableRows >= visibleRows) return;
+      mobileBackfillCompletedKeyRef.current = sessionKey;
+      mobileBackfillActiveRef.current = true;
+      mobileBackfillStartedRemoteScrolledUpRef.current = vp.remoteScrolledUp;
+      mobileBackfillPhase = 'up';
+      mobileBackfillUpTicks = 0;
+      mobileBackfillUpSteps = 0;
+      mobileBackfillDownRemaining = 0;
+      mobileBackfillTimer = window.setTimeout(dispatchMobileBackfillUpStep, 45);
+    };
+
+    onMobileBackfillUpProgressRef.current = (vp, visibleRows) => {
+      if (disposed || !mobileBackfillActiveRef.current || mobileBackfillPhase !== 'up') return;
+      if (mobileBackfillTimer !== null) {
+        window.clearTimeout(mobileBackfillTimer);
+        mobileBackfillTimer = null;
+      }
+      if (
+        vp.totalScrollableRows >= visibleRows + 2 ||
+        mobileBackfillUpTicks >= MOBILE_BACKFILL_MAX_UP_TICKS ||
+        mobileBackfillUpSteps >= MOBILE_BACKFILL_MAX_UP_STEPS
+      ) {
+        startMobileBackfillDownPhase();
+        return;
+      }
+      mobileBackfillTimer = window.setTimeout(dispatchMobileBackfillUpStep, 45);
+    };
+
     // Cleanly sync a remotely scrolled-up TUI back to live bottom when user clicks the ↓ button
     let remoteBottomSyncTimer: number | null = null;
     const cancelRemoteBottomSync = () => {
+      cancelMobileBackfill();
       remoteBottomSyncActiveRef.current = false;
       if (remoteBottomSyncTimer !== null) {
         window.clearTimeout(remoteBottomSyncTimer);
@@ -4648,6 +4841,7 @@ export function SinglePaneTerminalView({
         return;
       }
       cancelAllMomentum();
+      cancelRemoteBottomSync();
       cancelPendingRemoteWheel();
       if (ev.touches.length !== 1) {
         touchHadMultiTouch = true;
@@ -5184,6 +5378,7 @@ export function SinglePaneTerminalView({
       lastFrameRef.current = frame;
 
       if (dimsOrModeChanged) {
+        mobileBackfillCompletedKeyRef.current = null;
         cancelScheduledAltSliceDraw();
         cancelAllMomentum();
         cancelRemoteBottomSync();
@@ -5615,6 +5810,9 @@ export function SinglePaneTerminalView({
       forceReconnectRef.current = null;
       syncRemoteToBottomRef.current = null;
       cancelRemoteBottomSyncRef.current = null;
+      cancelMobileBackfillRef.current = null;
+      maybeStartMobileBackfillRef.current = null;
+      onMobileBackfillUpProgressRef.current = null;
       cancelAllMomentumRef.current = null;
       cancelPendingRemoteWheelRef.current = null;
       resetScrollControlStateRef.current = null;
@@ -5721,6 +5919,7 @@ export function SinglePaneTerminalView({
     cancelRemoteBottomSyncRef.current?.();
     cancelPendingRemoteWheelRef.current?.();
     resetScrollControlStateRef.current?.();
+    mobileBackfillCompletedKeyRef.current = null;
     inFlightRemoteWheelRef.current = null;
     stitcherRef.current.reset();
     lastAltViewportRef.current = null;
@@ -5754,6 +5953,7 @@ export function SinglePaneTerminalView({
     cancelRemoteBottomSyncRef.current?.();
     cancelPendingRemoteWheelRef.current?.();
     resetScrollControlStateRef.current?.();
+    mobileBackfillCompletedKeyRef.current = null;
     inFlightRemoteWheelRef.current = null;
     stitcherRef.current.reset();
     lastAltViewportRef.current = null;

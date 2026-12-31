@@ -4723,4 +4723,114 @@ describe('Backend P2 scroll latency & driver optimizations', () => {
       expect(s.getSnapshot().bodyLines.some((b) => b.raw.includes('narrow 100-col'))).toBe(false);
     }
   });
+
+  it('strips ↓ N lines both inline on └ Tip: and standalone between └ Tip: and composer on short 106x18 mobile panes and fills viewport cleanly once backfilled', () => {
+    const W = 106;
+    const H = 18;
+    const DIV = '─'.repeat(W);
+    const strip = (s: string) => s.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '');
+
+    // Case 1: Inline `↓ 9 lines` right-aligned on `└ Tip:` row (host:6.2 mobile screenshot regression)
+    {
+      const lines = [
+        '> 帮我检查下我的阿里云的使用流量是否还在免费的范围内',
+        DIV,
+        '  • 12-26: 158.1 MiB',
+        '  • 12-27: 149.8 MiB',
+        '  • 12-28: 246.8 MiB',
+        '  • 12-29: 93.4 MiB (截至 16:16)',
+        '',
+        '  按目前日均约 160 MiB (约 0.16 GiB/天) 的日常消耗，哪怕跑满一整月 30 天也才 ~5 GB / 月，远低于 20 GB',
+        '  免费上限，放心使用！',
+        '⣿ Reading file...',
+        `└ Tip: Use /context to see what files are in the conversation.${' '.repeat(35)}↓ 9 lines`,
+        DIV,
+        '>',
+        DIV,
+        '  ● Swarm(Kata Portal Android App & Web UI Polish)  Done · 131 posts · alt+s board · alt+x dismiss',
+        DIV,
+        `-- INSERT -- esc to cancel${' '.repeat(W - 45)}Gemini Neon · xhigh`,
+        '',
+      ];
+      const reg = detectAltScreenOverlayRegions(lines, 12, W, true);
+      expect(reg.liveStatusHeaderRow).toBe(9);
+      expect(reg.inlineBottomScrollRow).toBe(10);
+      expect(reg.ephemeralBottomScrollDir).toBe('down');
+      expect(reg.ephemeralBottomScrollCount).toBe(9);
+      expect(reg.bottomChromeStart).toBe(9);
+
+      const s = new AltScrollStitcher();
+      s.ingestFrame({ paneKey: 'local::%159-inline', width: W, height: H, lines, cursorX: 2, cursorY: 12, alternateOn: true });
+      const vp = s.renderViewport({ viewportRows: 35, wrapCols: 50, chromeMode: 'inline', overscanRows: 10 });
+      expect(vp.remoteScrolledUp).toBe(true);
+      expect(vp.lines.some((l) => /↓\s*9\s*lines/i.test(strip(l)))).toBe(false);
+      expect(vp.lines.some((l) => strip(l).includes('Reading file...'))).toBe(true);
+      expect(vp.lines.some((l) => strip(l).includes('Tip: Use /context'))).toBe(true);
+    }
+
+    // Case 2: Standalone `↓ 9 lines` row sandwiched between `└ Tip:` and composer top divider + mobile backfill eliminates blank void
+    {
+      const hist = Array.from(
+        { length: 28 },
+        (_, i) => `  • 12-${String(i + 1).padStart(2, '0')}: ${(120 + i * 3.5).toFixed(1)} MiB daily egress traffic check`
+      );
+      const makeFrame = (start: number, downLines: number) => [
+        '> 帮我检查下我的阿里云的使用流量是否还在免费的范围内',
+        DIV,
+        ...hist.slice(start, start + 7),
+        '⣿ Reading file...',
+        '└ Tip: Use /context to see what files are in the conversation.',
+        ...(downLines > 0 ? [`${' '.repeat(W - 10)}↓ ${downLines} lines`] : ['  • extra line']),
+        DIV,
+        '>',
+        DIV,
+        '  ● Swarm(Kata Portal Android App & Web UI Polish)  Done · 131 posts · alt+s board · alt+x dismiss',
+        DIV,
+        `-- INSERT -- esc to cancel${' '.repeat(W - 45)}Gemini Neon · xhigh`,
+      ];
+
+      const f0 = makeFrame(21, 9);
+      const reg = detectAltScreenOverlayRegions(f0, 13, W, true);
+      expect(reg.liveStatusHeaderRow).toBe(9);
+      expect(reg.ephemeralGapRow).toBe(11);
+      expect(reg.ephemeralBottomScrollDir).toBe('down');
+      expect(reg.ephemeralBottomScrollCount).toBe(9);
+      expect(reg.bodyEndExclusive).toBe(9);
+
+      const s = new AltScrollStitcher();
+      s.ingestFrame({ paneKey: 'local::%159-gap', width: W, height: H, lines: f0, cursorX: 2, cursorY: 13, alternateOn: true });
+      const vp0 = s.renderViewport({ viewportRows: 35, wrapCols: 50, chromeMode: 'inline', overscanRows: 10 });
+      expect(vp0.lines.some((l) => /↓\s*9\s*lines/i.test(strip(l)))).toBe(false);
+      expect(vp0.cursorInViewport).toBe(true);
+      expect(strip(vp0.lines[vp0.cursorViewportRow]).trimStart().startsWith('>')).toBe(true);
+
+      // Simulate mobile upward backfill pulling older history into stitcher, then returning down
+      for (const st of [18, 15, 12, 9, 6, 3, 0, 3, 6, 9, 12, 15, 18, 21]) {
+        s.ingestFrame({
+          paneKey: 'local::%159-gap',
+          width: W,
+          height: H,
+          lines: makeFrame(st, 9 + (21 - st)),
+          cursorX: 2,
+          cursorY: 13,
+          alternateOn: true,
+        });
+      }
+      const vpFull = s.renderViewport({ viewportRows: 35, wrapCols: 50, chromeMode: 'inline', overscanRows: 10 });
+      expect(vpFull.totalScrollableRows).toBeGreaterThanOrEqual(35);
+      // Zero blank padding void between body and bottomChrome once backfilled
+      const visibleSlice = vpFull.lines.slice(10, 45).map((l) => strip(l).trim());
+      let maxBlankRun = 0;
+      let curBlank = 0;
+      for (const line of visibleSlice) {
+        if (line.length === 0) {
+          curBlank += 1;
+          if (curBlank > maxBlankRun) maxBlankRun = curBlank;
+        } else {
+          curBlank = 0;
+        }
+      }
+      expect(maxBlankRun).toBeLessThanOrEqual(2);
+    }
+  });
 });

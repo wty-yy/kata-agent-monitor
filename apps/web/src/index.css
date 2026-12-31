@@ -388,6 +388,19 @@
   clip-path: inset(4px 0 4px 0);
 }
 
+/* Mobile terminal owns scrolling (GPU overscan for alt-screen, touch controller for normal buffer):
+   never let xterm's internal .xterm-viewport display a stray right-edge native scrollbar. */
+.am-xterm-host.am-xterm-host-mobile .xterm-viewport {
+  overflow: hidden !important;
+  scrollbar-width: none;
+}
+
+.am-xterm-host.am-xterm-host-mobile .xterm-viewport::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 .am-xterm-host-mobile .xterm-screen {
   transform-origin: 0 0;
   backface-visibility: hidden;
