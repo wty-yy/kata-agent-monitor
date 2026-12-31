@@ -361,6 +361,26 @@ export function useMonitorStore({
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const pauseToastDismiss = useCallback((id: string) => {
+    const existing = toastTimersRef.current.get(id);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      toastTimersRef.current.delete(id);
+    }
+  }, []);
+
+  const resumeToastDismiss = useCallback(
+    (id: string) => {
+      if (deferredToastIdsRef.current.has(id)) return;
+      if (!isUserActivelyPresent()) {
+        deferredToastIdsRef.current.add(id);
+        return;
+      }
+      scheduleToastDismiss(id);
+    },
+    [isUserActivelyPresent, scheduleToastDismiss],
+  );
+
   const pushToast = useCallback(
     (toast: Omit<ToastNotification, 'id' | 'timestamp'>) => {
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -1117,6 +1137,8 @@ export function useMonitorStore({
     wsState,
     toasts,
     dismissToast,
+    pauseToastDismiss,
+    resumeToastDismiss,
     pushToast,
     focusPane,
     subscribePane,

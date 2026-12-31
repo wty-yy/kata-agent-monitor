@@ -53,7 +53,7 @@ import {
 import { OverviewStage } from './components/OverviewStage';
 import { PaneWorkspace } from './components/PaneWorkspace';
 import { MobileBottomTabs, type MobileTab } from './components/MobileBottomTabs';
-import { ToastStack } from './components/ToastStack';
+import { SwipeableToastCard, ToastStack } from './components/ToastStack';
 import { HostManagerModal } from './components/HostManagerModal';
 import { SettingsModal } from './components/SettingsModal';
 import { NewWindowModal } from './components/NewWindowModal';
@@ -681,6 +681,23 @@ export function App() {
       archiveUndoTimerRef.current = null;
     }
     setArchiveUndoToast(null);
+  }, []);
+
+  const pauseArchiveUndoToast = useCallback(() => {
+    if (archiveUndoTimerRef.current !== null) {
+      window.clearTimeout(archiveUndoTimerRef.current);
+      archiveUndoTimerRef.current = null;
+    }
+  }, []);
+
+  const resumeArchiveUndoToast = useCallback(() => {
+    if (archiveUndoTimerRef.current !== null) {
+      window.clearTimeout(archiveUndoTimerRef.current);
+    }
+    archiveUndoTimerRef.current = window.setTimeout(() => {
+      archiveUndoTimerRef.current = null;
+      setArchiveUndoToast(null);
+    }, 6500);
   }, []);
 
   const handleSetPaneArchived = useCallback(
@@ -1892,62 +1909,74 @@ export function App() {
         toasts={store.toasts}
         isMobile={isMobile}
         onDismiss={store.dismissToast}
+        onPauseDismiss={store.pauseToastDismiss}
+        onResumeDismiss={store.resumeToastDismiss}
         onSelectPane={handleSelectPane}
       />
 
       {/* Archive Undo Toast */}
-      <AnimatePresence>
-        {archiveUndoToast && (
-          <motion.div
-            key={archiveUndoToast.nonce}
-            data-archive-undo-toast="true"
-            initial={{ opacity: 0, y: isMobile ? -12 : 16, scale: 0.97 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: isMobile ? -8 : 10, scale: 0.96 }}
-            transition={{ type: 'spring', stiffness: 460, damping: 34 }}
-            className={clsx(
-              'fixed z-[55] overflow-hidden rounded-lg border border-[var(--border-hover)] bg-[var(--bg-surface-1)]',
-              isMobile ? 'inset-x-3 top-14' : 'bottom-4 left-1/2 w-[380px] max-w-[calc(100vw-2rem)] -translate-x-1/2',
-            )}
-            style={{ boxShadow: 'var(--shadow-floating)' }}
-            role="status"
-            aria-live="polite"
-          >
-            <div className="flex items-center gap-2.5 px-3.5 py-2.5">
-              <Archive className="h-4 w-4 shrink-0 text-[var(--color-accent)]" strokeWidth={1.8} />
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
-                  {t('archive.undoTitle', { title: archiveUndoToast.title })}
-                </div>
-                <div className="truncate text-[11px] text-[var(--text-muted)]">
-                  {t('archive.undoHint')}
-                </div>
-              </div>
-              <button
-                type="button"
-                data-archive-undo-btn="true"
-                onClick={() => {
-                  const key = archiveUndoToast.paneKey;
-                  dismissArchiveUndoToast();
-                  void handleSetPaneArchived(key, false);
-                }}
-                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[var(--border-accent)] bg-[var(--bg-accent-tint)] px-2.5 text-[11.5px] font-semibold text-[var(--color-accent)] transition-colors hover:bg-[var(--color-accent)] hover:text-[var(--color-accent-fg)]"
-              >
-                <Undo2 className="h-3.5 w-3.5" />
-                <span>{t('archive.undoBtn')}</span>
-              </button>
-              <button
-                type="button"
-                onClick={dismissArchiveUndoToast}
-                className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                aria-label={t('toast.dismiss')}
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          </motion.div>
+      <div
+        className={clsx(
+          'pointer-events-none fixed z-[55]',
+          isMobile
+            ? 'inset-x-3 top-14 mx-auto max-w-[440px]'
+            : 'bottom-4 left-1/2 w-[380px] max-w-[calc(100vw-2rem)] -translate-x-1/2',
         )}
-      </AnimatePresence>
+      >
+        <AnimatePresence>
+          {archiveUndoToast && (
+            <SwipeableToastCard
+              key={archiveUndoToast.nonce}
+              enabled={isMobile}
+              isMobile={isMobile}
+              dataAttributes={{ 'data-archive-undo-toast': 'true' }}
+              role="status"
+              ariaLive="polite"
+              onDismiss={dismissArchiveUndoToast}
+              onDragStateChange={(dragging) => {
+                if (dragging) {
+                  pauseArchiveUndoToast();
+                } else {
+                  resumeArchiveUndoToast();
+                }
+              }}
+            >
+              <div className="flex items-center gap-2.5 px-3.5 py-2.5">
+                <Archive className="h-4 w-4 shrink-0 text-[var(--color-accent)]" strokeWidth={1.8} />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                    {t('archive.undoTitle', { title: archiveUndoToast.title })}
+                  </div>
+                  <div className="truncate text-[11px] text-[var(--text-muted)]">
+                    {t('archive.undoHint')}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-archive-undo-btn="true"
+                  onClick={() => {
+                    const key = archiveUndoToast.paneKey;
+                    dismissArchiveUndoToast();
+                    void handleSetPaneArchived(key, false);
+                  }}
+                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-[var(--border-accent)] bg-[var(--bg-accent-tint)] px-2.5 text-[11.5px] font-semibold text-[var(--color-accent)] transition-colors hover:bg-[var(--color-accent)] hover:text-[var(--color-accent-fg)]"
+                >
+                  <Undo2 className="h-3.5 w-3.5" />
+                  <span>{t('archive.undoBtn')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={dismissArchiveUndoToast}
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  aria-label={t('toast.dismiss')}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </SwipeableToastCard>
+          )}
+        </AnimatePresence>
+      </div>
 
       {/* Modals */}
       <HostManagerModal
