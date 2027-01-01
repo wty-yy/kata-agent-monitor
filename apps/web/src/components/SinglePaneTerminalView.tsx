@@ -27,6 +27,7 @@ import {
   shouldUseAtomicPaste,
   trimMobileTuiFooterLines,
   type AltScrollChromeMode,
+  type AltScrollIngestResult,
   type AltScrollStepResult,
   type AltScrollViewportResult,
   type ClientPaneTermMessage,
@@ -629,6 +630,9 @@ export function SinglePaneTerminalView({
   const activeScrollUntilRef = useRef(0);
   const remoteBottomSyncActiveRef = useRef(false);
   const syncRemoteToBottomRef = useRef<((totalBelowLines: number) => void) | null>(null);
+  const onRemoteBottomSyncFrameRef = useRef<
+    ((ingest: AltScrollIngestResult, vp: AltScrollViewportResult) => void) | null
+  >(null);
   const cancelRemoteBottomSyncRef = useRef<(() => void) | null>(null);
   const mobileBackfillActiveRef = useRef(false);
   const mobileBackfillStartedRemoteScrolledUpRef = useRef(false);
@@ -2290,7 +2294,9 @@ export function SinglePaneTerminalView({
         // keep `pendingRemoteScrollUpRef === null` so `anchorLineId` stays frozen with 0 jump!).
         if (ingest.outcome === 'reset') {
           cancelAllMomentumRef.current?.();
-          cancelRemoteBottomSyncRef.current?.();
+          if (!remoteBottomSyncActiveRef.current) {
+            cancelRemoteBottomSyncRef.current?.();
+          }
           cancelPendingRemoteWheelRef.current?.();
           resetScrollControlStateRef.current?.();
           inFlightRemoteWheelRef.current = null;
@@ -2366,6 +2372,10 @@ export function SinglePaneTerminalView({
         const unseenNow = hideTransientBottomBadge ? false : vp.hasUnseenOutput;
         setIsAtBottom((prev) => (prev === atLiveBottom ? prev : atLiveBottom));
         setHasUnseenOutput((prev) => (prev === unseenNow ? prev : unseenNow));
+
+        if (remoteBottomSyncActiveRef.current) {
+          onRemoteBottomSyncFrameRef.current?.(ingest, vp);
+        }
 
         if (mobileBackfillActiveRef.current) {
           if (ingest.outcome === 'scrolled_up' && ingest.prependedLines > 0) {
@@ -2828,6 +2838,7 @@ export function SinglePaneTerminalView({
     const term = termRef.current;
     cancelScheduledAltSliceDraw();
     cancelAllMomentumRef.current?.();
+    cancelMobileBackfillRef.current?.();
     cancelPendingRemoteWheelRef.current?.();
     resetScrollControlStateRef.current?.();
     inFlightRemoteWheelRef.current = null;
@@ -2843,7 +2854,10 @@ export function SinglePaneTerminalView({
       const wasRemoteScrolledUp = stitcher.isRemoteScrolledUp();
       const wasLocalScrolled = !stitcher.isAtLocalBottom() || Math.abs(subRowPxRef.current) > 0.5;
       const snap = stitcher.getSnapshot();
-      const totalBelow = stitcher.getLinesBelowRemoteWindow() + snap.evictedNewerCount;
+      const totalBelow = Math.max(
+        stitcher.getLinesBelowRemoteWindow() + snap.evictedNewerCount,
+        stitcher.getRemoteDownScrollCount(),
+      );
 
       resetOverscanTransform();
       stitcher.scrollToBottom();
@@ -3210,7 +3224,10 @@ export function SinglePaneTerminalView({
       }
     };
 
-    const sendInput = (data: string, options?: { snapToBottom?: boolean }) => {
+    const sendInput = (
+      data: string,
+      options?: { snapToBottom?: boolean; fastScroll?: boolean },
+    ) => {
       const activeWs = wsRef.current;
       if (!data || !activeWs || activeWs.readyState !== WebSocket.OPEN) return;
       const shouldSnap = options?.snapToBottom !== false;
@@ -3221,7 +3238,10 @@ export function SinglePaneTerminalView({
         snapToBottomForInput();
       }
       try {
-        activeWs.send(JSON.stringify({ type: 'input', data } satisfies ClientPaneTermMessage));
+        const msg: ClientPaneTermMessage = options?.fastScroll
+          ? { type: 'input', data, fastScroll: true }
+          : { type: 'input', data };
+        activeWs.send(JSON.stringify(msg));
       } catch {
         // Ignore transient error
       }
@@ -3414,6 +3434,7 @@ export function SinglePaneTerminalView({
       clientX: number | undefined,
       clientY: number | undefined,
       frame: PaneTerminalFrame,
+      options?: { fastScroll?: boolean },
     ) => {
       if (steps <= 0) return;
       const cell =
@@ -3446,7 +3467,10 @@ export function SinglePaneTerminalView({
       } else {
         unitSeq = dir === 'up' ? '\x1b[A' : '\x1b[B';
       }
-      sendInput(unitSeq.repeat(steps), { snapToBottom: false });
+      sendInput(unitSeq.repeat(steps), {
+        snapToBottom: false,
+        ...(options?.fastScroll ? { fastScroll: true } : {}),
+      });
     };
 
     // Coalesce bursty remote wheel steps (capped by pane body height & in-flight frame budget so
@@ -3811,17 +3835,203 @@ export function SinglePaneTerminalView({
       mobileBackfillTimer = window.setTimeout(dispatchMobileBackfillUpStep, 45);
     };
 
-    // Cleanly sync a remotely scrolled-up TUI back to live bottom when user clicks the ↓ button
+    // Closed-loop fast sync back to live bottom when user clicks the ↓ button, even after
+    // scrolling up hundreds or thousands of lines on mobile or slow SSH links.
+    // Sends single-op `fastScroll` wheel-down bursts and drives each next burst from actual
+    // arriving frames (`↓ N lines` badge count / downward shifts / confirmation probe) so it
+    // never stops early after a fixed tick cap, server queue drop, or non-overlapping `reset`.
+    const MAX_BOTTOM_SYNC_ROUNDS = 45;
+    const BOTTOM_SYNC_MIN_BURST_TICKS = 12;
+    const BOTTOM_SYNC_MAX_BURST_TICKS = 80;
+    const BOTTOM_SYNC_CONFIRM_TICKS = 16;
+    const BOTTOM_SYNC_MAX_QUIET_RETRIES = 2;
     let remoteBottomSyncTimer: number | null = null;
-    const cancelRemoteBottomSync = () => {
-      cancelMobileBackfill();
-      remoteBottomSyncActiveRef.current = false;
+    let remoteBottomSyncNextStepTimer: number | null = null;
+    let remoteBottomSyncPhase: 'idle' | 'descending' | 'confirming' = 'idle';
+    let remoteBottomSyncRounds = 0;
+    let remoteBottomSyncQuietRetries = 0;
+    let remoteBottomSyncLastBurstSentAt = 0;
+    let remoteBottomSyncObservedProgress = false;
+
+    const clearRemoteBottomSyncTimers = () => {
       if (remoteBottomSyncTimer !== null) {
         window.clearTimeout(remoteBottomSyncTimer);
         remoteBottomSyncTimer = null;
       }
+      if (remoteBottomSyncNextStepTimer !== null) {
+        window.clearTimeout(remoteBottomSyncNextStepTimer);
+        remoteBottomSyncNextStepTimer = null;
+      }
+    };
+
+    const cancelRemoteBottomSync = () => {
+      cancelMobileBackfill();
+      remoteBottomSyncActiveRef.current = false;
+      remoteBottomSyncPhase = 'idle';
+      remoteBottomSyncRounds = 0;
+      remoteBottomSyncQuietRetries = 0;
+      remoteBottomSyncLastBurstSentAt = 0;
+      remoteBottomSyncObservedProgress = false;
+      clearRemoteBottomSyncTimers();
     };
     cancelRemoteBottomSyncRef.current = cancelRemoteBottomSync;
+
+    const finishRemoteBottomSync = (confirmedAtBottom: boolean) => {
+      if (disposed || !remoteBottomSyncActiveRef.current) return;
+      clearRemoteBottomSyncTimers();
+      remoteBottomSyncActiveRef.current = false;
+      remoteBottomSyncPhase = 'idle';
+      remoteBottomSyncRounds = 0;
+      remoteBottomSyncQuietRetries = 0;
+      remoteBottomSyncObservedProgress = false;
+      if (confirmedAtBottom) {
+        stitcherRef.current.markRemoteAtBottom();
+      }
+      stitcherRef.current.scrollToBottom();
+      const atLive = stitcherRef.current.isAtLiveBottom();
+      const unseen = stitcherRef.current.hasUnseenOutput();
+      setIsAtBottom((prev) => (prev === atLive ? prev : atLive));
+      setHasUnseenOutput((prev) => (prev === unseen ? prev : unseen));
+      const meta = lastAltRenderMetaRef.current;
+      if (
+        lastFrameRef.current?.alternateOn &&
+        meta &&
+        meta.rows === term.rows &&
+        meta.cols === term.cols
+      ) {
+        const vp = stitcherRef.current.renderViewport({
+          viewportRows: meta.visibleRows,
+          wrapCols: meta.wrapCols,
+          chromeMode: meta.chromeMode,
+          prefetchThresholdRows: ALT_PREFETCH_THRESHOLD_ROWS,
+          overscanRows: meta.overscanRows,
+        });
+        lastAltViewportRef.current = vp;
+        visualRowMapRef.current = vp.visualRowMap;
+        renderedScrollBoundsRef.current = {
+          rowsAbove: vp.edgePrefetch.rowsAboveViewport,
+          rowsBelow: vp.edgePrefetch.rowsBelowViewport,
+        };
+        paintStitchedAltViewport(0);
+      }
+    };
+
+    const computeFastDownBatchTicks = (linesEstimate: number): number =>
+      Math.max(
+        BOTTOM_SYNC_MIN_BURST_TICKS,
+        Math.min(
+          BOTTOM_SYNC_MAX_BURST_TICKS,
+          Math.ceil(Math.max(1, linesEstimate) / 2.2) + 8,
+        ),
+      );
+
+    const dispatchBottomSyncBurst = (
+      ticks: number,
+      phase: 'descending' | 'confirming',
+    ) => {
+      clearRemoteBottomSyncTimers();
+      if (disposed || !remoteBottomSyncActiveRef.current) return;
+      const curFrame = lastFrameRef.current;
+      if (!curFrame || !curFrame.alternateOn) {
+        finishRemoteBottomSync(true);
+        return;
+      }
+      if (remoteBottomSyncRounds >= MAX_BOTTOM_SYNC_ROUNDS) {
+        const badgeBelow = lastAltViewportRef.current?.remoteDownScrollCount ?? 0;
+        finishRemoteBottomSync(badgeBelow === 0);
+        return;
+      }
+
+      remoteBottomSyncPhase = phase;
+      remoteBottomSyncRounds += 1;
+      remoteBottomSyncLastBurstSentAt = performance.now();
+      emitRemoteWheel('down', ticks, undefined, undefined, curFrame, { fastScroll: true });
+
+      const isRemoteHost = pane.hostId !== 'local';
+      const quietWaitMs =
+        phase === 'confirming'
+          ? isRemoteHost
+            ? 460
+            : 300
+          : isRemoteHost
+            ? 950
+            : 620;
+
+      remoteBottomSyncTimer = window.setTimeout(() => {
+        remoteBottomSyncTimer = null;
+        if (disposed || !remoteBottomSyncActiveRef.current) return;
+        const badgeBelow = lastAltViewportRef.current?.remoteDownScrollCount ?? 0;
+        if (badgeBelow > 0) {
+          if (remoteBottomSyncQuietRetries < BOTTOM_SYNC_MAX_QUIET_RETRIES) {
+            remoteBottomSyncQuietRetries += 1;
+            dispatchBottomSyncBurst(computeFastDownBatchTicks(badgeBelow), 'descending');
+            return;
+          }
+          // Still visibly scrolled up: stop without falsely clearing `remoteScrolledUp`
+          finishRemoteBottomSync(false);
+          return;
+        }
+        // Server suppressed duplicate frame after wheel-down burst -> proven at physical bottom
+        finishRemoteBottomSync(true);
+      }, quietWaitMs);
+    };
+
+    onRemoteBottomSyncFrameRef.current = (ingest, vp) => {
+      if (disposed || !remoteBottomSyncActiveRef.current) return;
+      const badgeBelow = vp.remoteDownScrollCount;
+      const snap = stitcherRef.current.getSnapshot();
+      const knownBelow =
+        stitcherRef.current.getLinesBelowRemoteWindow() + snap.evictedNewerCount;
+      const elapsedSinceBurst = performance.now() - remoteBottomSyncLastBurstSentAt;
+      const movedDown = ingest.outcome === 'scrolled_down' || ingest.outcome === 'reset';
+
+      // Ignore spinner/clock-only ticks landing right before our just-sent burst executes in tmux
+      if (!movedDown && badgeBelow === 0 && knownBelow === 0 && elapsedSinceBurst < 45) {
+        return;
+      }
+
+      clearRemoteBottomSyncTimers();
+      remoteBottomSyncQuietRetries = 0;
+      if (movedDown) {
+        remoteBottomSyncObservedProgress = true;
+      }
+
+      if (remoteBottomSyncRounds >= MAX_BOTTOM_SYNC_ROUNDS) {
+        finishRemoteBottomSync(badgeBelow === 0 && knownBelow === 0);
+        return;
+      }
+
+      if (badgeBelow > 0 || knownBelow > 0) {
+        const nextTicks = computeFastDownBatchTicks(Math.max(badgeBelow, knownBelow));
+        remoteBottomSyncNextStepTimer = window.setTimeout(() => {
+          remoteBottomSyncNextStepTimer = null;
+          dispatchBottomSyncBurst(nextTicks, 'descending');
+        }, 18);
+        return;
+      }
+
+      if (movedDown) {
+        // If our confirmation probe STILL moved the screen down (e.g. non-badge TUI like Claude),
+        // resume full-speed descent; otherwise run one confirmation probe to prove we hit bottom.
+        const nextPhase: 'descending' | 'confirming' =
+          remoteBottomSyncPhase === 'confirming' ? 'descending' : 'confirming';
+        const nextTicks =
+          nextPhase === 'descending' ? BOTTOM_SYNC_MAX_BURST_TICKS : BOTTOM_SYNC_CONFIRM_TICKS;
+        remoteBottomSyncNextStepTimer = window.setTimeout(() => {
+          remoteBottomSyncNextStepTimer = null;
+          dispatchBottomSyncBurst(nextTicks, nextPhase);
+        }, 18);
+        return;
+      }
+
+      if (
+        remoteBottomSyncPhase === 'confirming' ||
+        remoteBottomSyncObservedProgress ||
+        elapsedSinceBurst >= 45
+      ) {
+        finishRemoteBottomSync(true);
+      }
+    };
 
     const syncRemoteToBottom = (totalBelowLines: number) => {
       cancelRemoteBottomSync();
@@ -3831,70 +4041,13 @@ export function SinglePaneTerminalView({
         return;
       }
       remoteBottomSyncActiveRef.current = true;
-      let remainingTicks = Math.max(
-        4,
-        Math.min(30, Math.ceil(Math.max(1, totalBelowLines) / 3) + 4),
+      const initialEst = Math.max(
+        totalBelowLines,
+        stitcherRef.current.getRemoteDownScrollCount(),
       );
-
-      const finishSync = () => {
-        remoteBottomSyncTimer = null;
-        if (disposed || !remoteBottomSyncActiveRef.current) return;
-        remoteBottomSyncActiveRef.current = false;
-        stitcherRef.current.markRemoteAtBottom();
-        const atLive = stitcherRef.current.isAtLiveBottom();
-        const unseen = stitcherRef.current.hasUnseenOutput();
-        setIsAtBottom((prev) => (prev === atLive ? prev : atLive));
-        setHasUnseenOutput((prev) => (prev === unseen ? prev : unseen));
-        const meta = lastAltRenderMetaRef.current;
-        if (
-          lastFrameRef.current?.alternateOn &&
-          meta &&
-          meta.rows === term.rows &&
-          meta.cols === term.cols
-        ) {
-          const vp = stitcherRef.current.renderViewport({
-            viewportRows: meta.visibleRows,
-            wrapCols: meta.wrapCols,
-            chromeMode: meta.chromeMode,
-            prefetchThresholdRows: ALT_PREFETCH_THRESHOLD_ROWS,
-            overscanRows: meta.overscanRows,
-          });
-          lastAltViewportRef.current = vp;
-          visualRowMapRef.current = vp.visualRowMap;
-          renderedScrollBoundsRef.current = {
-            rowsAbove: vp.edgePrefetch.rowsAboveViewport,
-            rowsBelow: vp.edgePrefetch.rowsBelowViewport,
-          };
-          paintStitchedAltViewport(0);
-        }
-      };
-
-      const stepSync = () => {
-        remoteBottomSyncTimer = null;
-        if (disposed || !remoteBottomSyncActiveRef.current) return;
-        const curFrame = lastFrameRef.current;
-        if (!curFrame || !curFrame.alternateOn || !stitcherRef.current.isRemoteScrolledUp()) {
-          finishSync();
-          return;
-        }
-        if (remainingTicks <= 0) {
-          remoteBottomSyncTimer = window.setTimeout(finishSync, 140);
-          return;
-        }
-        const batch = Math.min(
-          getMaxSafeRemoteWheelTicks(lastAltViewportRef.current),
-          remainingTicks,
-        );
-        remainingTicks -= batch;
-        emitRemoteWheel('down', batch, undefined, undefined, curFrame);
-        if (remainingTicks > 0) {
-          remoteBottomSyncTimer = window.setTimeout(stepSync, 45);
-        } else {
-          remoteBottomSyncTimer = window.setTimeout(finishSync, 140);
-        }
-      };
-
-      stepSync();
+      const initialTicks =
+        initialEst > 0 ? computeFastDownBatchTicks(initialEst) : BOTTOM_SYNC_CONFIRM_TICKS;
+      dispatchBottomSyncBurst(initialTicks, initialEst > 0 ? 'descending' : 'confirming');
     };
     syncRemoteToBottomRef.current = syncRemoteToBottom;
 
@@ -5854,6 +6007,7 @@ export function SinglePaneTerminalView({
       sendPasteRef.current = null;
       forceReconnectRef.current = null;
       syncRemoteToBottomRef.current = null;
+      onRemoteBottomSyncFrameRef.current = null;
       cancelRemoteBottomSyncRef.current = null;
       cancelMobileBackfillRef.current = null;
       maybeStartMobileBackfillRef.current = null;

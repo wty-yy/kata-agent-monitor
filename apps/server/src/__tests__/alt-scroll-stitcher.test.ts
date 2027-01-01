@@ -26,6 +26,7 @@ import { MonitorEngine } from '../engine/monitor.js';
 import { createServer } from '../server.js';
 import {
   MAX_COALESCED_WHEEL_TICKS_PER_OP,
+  MAX_FAST_SCROLL_WHEEL_TICKS_PER_OP,
   enqueuePaneTermInputOp,
   splitMouseWheelInputTicks,
   type PendingInputOp,
@@ -3835,6 +3836,34 @@ describe('Backend P2 scroll latency & driver optimizations', () => {
     enqueuePaneTermInputOp(ops, 'y\r');
     enqueuePaneTermInputOp(ops, 'y\r');
     expect(ops[ops.length - 1]).toEqual({ kind: 'input', data: '\ry\ry\r' });
+
+    // fastScroll bursts (used by scroll-to-bottom button) supersede stale slow wheel ops,
+    // keep up to MAX_FAST_SCROLL_WHEEL_TICKS_PER_OP (100) ticks in ONE single op without
+    // eviction, and preserve non-wheel keyboard/paste barriers.
+    const fastOps: PendingInputOp[] = [];
+    enqueuePaneTermInputOp(fastOps, up.repeat(18)); // 6 queued slow wheel ops
+    enqueuePaneTermInputOp(fastOps, 'hello\nworld'); // paste barrier
+    enqueuePaneTermInputOp(fastOps, down.repeat(80), MAX_COALESCED_WHEEL_TICKS_PER_OP, {
+      fastScroll: true,
+    });
+    expect(fastOps.length).toBe(2);
+    expect(fastOps[0]).toEqual({ kind: 'paste', data: 'hello\nworld' });
+    expect(fastOps[1]).toMatchObject({
+      kind: 'input',
+      isWheel: true,
+      fastScroll: true,
+      wheelTicks: 80,
+    });
+
+    // Excess fastScroll bursts > 100 ticks split cleanly without dropping earlier fast chunks
+    const hugeOps: PendingInputOp[] = [];
+    enqueuePaneTermInputOp(hugeOps, down.repeat(135), MAX_COALESCED_WHEEL_TICKS_PER_OP, {
+      fastScroll: true,
+    });
+    expect(hugeOps.map((o) => o.wheelTicks)).toEqual([
+      MAX_FAST_SCROLL_WHEEL_TICKS_PER_OP,
+      35,
+    ]);
   });
 
   it('runs adaptive fast-poll burst on /ws/pane-term and cancels early once frameHash changes', async () => {
@@ -4832,5 +4861,66 @@ describe('Backend P2 scroll latency & driver optimizations', () => {
       }
       expect(maxBlankRun).toBeLessThanOrEqual(2);
     }
+  });
+
+  it('tracks exact remoteDownScrollCount across deep non-overlapping scroll-to-bottom reset jumps', () => {
+    const W = 100;
+    const H = 18;
+    const divider = '─'.repeat(W);
+    const makeScrolledFrame = (startLine: number, downLines: number) => [
+      ...Array.from({ length: 10 }, (_, idx) => `History line #${startLine + idx}`),
+      ...(downLines > 0 ? [`↓ ${downLines} lines`] : ['']),
+      divider,
+      '> ',
+      divider,
+      '● Swarm(Test) Done',
+      divider,
+      '-- INSERT --',
+      '',
+    ];
+
+    const s = new AltScrollStitcher();
+    // Deeply scrolled up 480 lines
+    s.ingestFrame({
+      paneKey: 'local::%deep',
+      width: W,
+      height: H,
+      lines: makeScrolledFrame(0, 480),
+      cursorX: 2,
+      cursorY: 12,
+      alternateOn: true,
+    });
+    expect(s.isRemoteScrolledUp()).toBe(true);
+    expect(s.getRemoteDownScrollCount()).toBe(480);
+    expect(s.renderViewport({ viewportRows: 35, wrapCols: 50, chromeMode: 'inline' }).remoteDownScrollCount).toBe(480);
+
+    // Non-overlapping jump down 240 lines (`outcome === 'reset'`): still tracks remaining 240 lines
+    const mid = s.ingestFrame({
+      paneKey: 'local::%deep',
+      width: W,
+      height: H,
+      lines: makeScrolledFrame(240, 240),
+      cursorX: 2,
+      cursorY: 12,
+      alternateOn: true,
+    });
+    expect(mid.outcome).toBe('reset');
+    expect(s.isRemoteScrolledUp()).toBe(true);
+    expect(s.getRemoteDownScrollCount()).toBe(240);
+
+    // Final jump to true bottom (0 lines remaining)
+    const bot = s.ingestFrame({
+      paneKey: 'local::%deep',
+      width: W,
+      height: H,
+      lines: makeScrolledFrame(480, 0),
+      cursorX: 2,
+      cursorY: 12,
+      alternateOn: true,
+    });
+    expect(bot.outcome).toBe('reset');
+    expect(s.getRemoteDownScrollCount()).toBe(0);
+    expect(s.isRemoteScrolledUp()).toBe(false);
+    expect(s.renderViewport({ viewportRows: 35, wrapCols: 50, chromeMode: 'inline' }).isAtLiveBottom).toBe(true);
   });
 });

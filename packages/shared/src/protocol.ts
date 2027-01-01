@@ -306,7 +306,7 @@ export type ServerPaneTermMessage =
   | { type: 'pong'; ts?: number };
 
 export type ClientPaneTermMessage =
-  | { type: 'input'; data: string }
+  | { type: 'input'; data: string; fastScroll?: boolean }
   | { type: 'paste'; data: string }
   | { type: 'refresh' }
   | { type: 'pause' }

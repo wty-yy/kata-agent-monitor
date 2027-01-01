@@ -39,6 +39,7 @@ function clampInputPayload(data: string): string {
 }
 
 export const MAX_COALESCED_WHEEL_TICKS_PER_OP = 3;
+export const MAX_FAST_SCROLL_WHEEL_TICKS_PER_OP = 100;
 export const MAX_QUEUED_WHEEL_OPS = 6;
 export const LOCAL_FAST_POLL_BURST_OFFSETS_MS = [35, 85, 160] as const;
 export const SSH_FAST_POLL_FOLLOW_UP_MS = 90;
@@ -50,6 +51,7 @@ export interface PendingInputOp {
   data: string;
   isWheel?: boolean;
   wheelTicks?: number;
+  fastScroll?: boolean;
 }
 
 /**
@@ -83,7 +85,8 @@ export function splitMouseWheelInputTicks(data: string): string[] | null {
 export function enqueuePaneTermInputOp(
   pendingOps: PendingInputOp[],
   clamped: string,
-  maxWheelTicksPerOp = MAX_COALESCED_WHEEL_TICKS_PER_OP
+  maxWheelTicksPerOp = MAX_COALESCED_WHEEL_TICKS_PER_OP,
+  options?: { fastScroll?: boolean }
 ): void {
   if (!clamped) return;
   if (shouldUseAtomicPaste(clamped)) {
@@ -93,10 +96,32 @@ export function enqueuePaneTermInputOp(
 
   const wheelTicks = splitMouseWheelInputTicks(clamped);
   if (wheelTicks !== null) {
+    const isFastScroll = options?.fastScroll === true;
+    if (isFastScroll) {
+      // Fast jump-to-bottom bursts supersede any stale slow/opposite wheel ticks already queued
+      for (let i = pendingOps.length - 1; i >= 0; i--) {
+        if (pendingOps[i].isWheel && !pendingOps[i].fastScroll) {
+          pendingOps.splice(i, 1);
+        }
+      }
+      const fastCap = Math.max(1, Math.floor(MAX_FAST_SCROLL_WHEEL_TICKS_PER_OP));
+      for (let idx = 0; idx < wheelTicks.length; idx += fastCap) {
+        const chunk = wheelTicks.slice(idx, idx + fastCap);
+        pendingOps.push({
+          kind: 'input',
+          data: chunk.join(''),
+          isWheel: true,
+          wheelTicks: chunk.length,
+          fastScroll: true,
+        });
+      }
+      return;
+    }
+
     const cap = Math.max(1, Math.floor(maxWheelTicksPerOp));
     let idx = 0;
     const tail = pendingOps[pendingOps.length - 1];
-    if (tail && tail.kind === 'input' && tail.isWheel) {
+    if (tail && tail.kind === 'input' && tail.isWheel && !tail.fastScroll) {
       const existingTicks = tail.wheelTicks ?? 1;
       const room = Math.max(0, cap - existingTicks);
       if (room > 0) {
@@ -107,10 +132,13 @@ export function enqueuePaneTermInputOp(
       }
     }
     while (idx < wheelTicks.length) {
-      const queuedWheelOps = pendingOps.reduce((n, op) => n + (op.isWheel ? 1 : 0), 0);
+      const queuedWheelOps = pendingOps.reduce(
+        (n, op) => n + (op.isWheel && !op.fastScroll ? 1 : 0),
+        0
+      );
       if (queuedWheelOps >= MAX_QUEUED_WHEEL_OPS) {
         // Bound runaway trackpad/touch backlog on slow SSH links while preserving latest direction
-        const firstWheelIdx = pendingOps.findIndex((op) => op.isWheel);
+        const firstWheelIdx = pendingOps.findIndex((op) => op.isWheel && !op.fastScroll);
         if (firstWheelIdx >= 0) {
           pendingOps.splice(firstWheelIdx, 1);
         } else {
@@ -567,7 +595,9 @@ export function registerPaneTermWs(
           // Inspect BEFORE coalescing so fast keystrokes (`y\r` + `y\r`) never get misclassified as paste,
           // pure wheel bursts stay capped at <= 3 ticks per op for intermediate frames, and bulk legacy
           // `input` payloads still route atomically through paste-buffer.
-          enqueuePaneTermInputOp(pendingOps, clamped);
+          enqueuePaneTermInputOp(pendingOps, clamped, MAX_COALESCED_WHEEL_TICKS_PER_OP, {
+            fastScroll: msg.fastScroll === true,
+          });
           void flushPendingInput();
         }
       } catch {

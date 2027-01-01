@@ -176,6 +176,8 @@ export interface AltScrollViewportResult {
   /** True only when BOTH local viewport AND remote TUI are anchored at the live bottom. */
   isAtLiveBottom: boolean;
   remoteScrolledUp: boolean;
+  /** Exact remaining lines reported by a remote TUI scroll-down indicator (e.g. `↓ 482 lines`), or `0` when absent. */
+  remoteDownScrollCount: number;
   hasUnseenOutput: boolean;
   effectiveChromeMode: 'pinned' | 'inline';
   topChromeRows: number;
@@ -2092,6 +2094,7 @@ export class AltScrollStitcher {
   private hasEmpiricalChrome = false;
 
   private remoteHasDownScrollBadge = false;
+  private remoteDownScrollBadgeCount = 0;
   private liveBottomHadStickyOverlay = false;
   private headStickyHeader: StickyPromptHeader | null = null;
   private lastStickyDividerRaw: string | null = null;
@@ -2152,6 +2155,7 @@ export class AltScrollStitcher {
     this.prevEphemeralGapRow = null;
     this.hasEmpiricalChrome = false;
     this.remoteHasDownScrollBadge = false;
+    this.remoteDownScrollBadgeCount = 0;
     this.liveBottomHadStickyOverlay = false;
     this.headStickyHeader = null;
     this.lastStickyDividerRaw = null;
@@ -2230,8 +2234,11 @@ export class AltScrollStitcher {
     this.prevStickyTopCount = regions.stickyTopCount;
     this.prevEphemeralBottomCount = regions.ephemeralBottomCount;
     this.prevEphemeralGapRow = regions.ephemeralGapRow ?? null;
-    this.remoteHasDownScrollBadge =
-      regions.ephemeralBottomScrollDir === 'down' && regions.ephemeralBottomScrollCount > 0;
+    this.remoteDownScrollBadgeCount =
+      regions.ephemeralBottomScrollDir === 'down' && regions.ephemeralBottomScrollCount > 0
+        ? regions.ephemeralBottomScrollCount
+        : 0;
+    this.remoteHasDownScrollBadge = this.remoteDownScrollBadgeCount > 0;
 
     if (regions.stickyTopDividerRaw) {
       this.lastStickyDividerRaw = regions.stickyTopDividerRaw;
@@ -2368,6 +2375,10 @@ export class AltScrollStitcher {
     );
   }
 
+  public getRemoteDownScrollCount(): number {
+    return this.remoteDownScrollBadgeCount;
+  }
+
   public isAtLocalBottom(): boolean {
     return this.isPinnedToBottom;
   }
@@ -2425,6 +2436,7 @@ export class AltScrollStitcher {
   public markRemoteAtBottom(): void {
     this.evictedNewerCount = 0;
     this.remoteHasDownScrollBadge = false;
+    this.remoteDownScrollBadgeCount = 0;
     this.liveBottomHadStickyOverlay = this.prevStickyTopCount > 0;
     const remoteEnd =
       this.remoteWindowStart + this.remoteBodyHeight + this.bottomChromeCoveredCount;
@@ -4524,6 +4536,7 @@ export class AltScrollStitcher {
       isAtLocalBottom,
       isAtLiveBottom,
       remoteScrolledUp,
+      remoteDownScrollCount: this.remoteDownScrollBadgeCount,
       hasUnseenOutput: this.unseenOutput,
       effectiveChromeMode: layout.effectiveMode,
       topChromeRows: layout.effectiveMode === 'pinned' ? effectiveTopUnits.length : 0,
